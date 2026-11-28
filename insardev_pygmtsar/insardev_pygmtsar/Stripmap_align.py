@@ -9,8 +9,71 @@
 # ----------------------------------------------------------------------------
 from .PRM import PRM
 # the mission-agnostic xcorr estimator of NISAR, as it is
-from .Nisar_align import _xcorr_pc, _xcorr_recentre, _xcorr_area_error, XCORR_RECENTRE_PASSES
+from .Nisar_align import _xcorr_pc, _xcorr_recentre, XCORR_RECENTRE_PASSES
+from .Nisar_align import _xcorr_area_error as _nisar_xcorr_area_error
 from insardev_toolkit.utils_pool import release_workers
+
+
+class XcorrAreaError(RuntimeError):
+    """
+    The xcorr area of a repeat date is too small for the window: fewer accepted patches than the fit needs (a RuntimeError).
+
+    Stripmap_transform.transform skips the date with a NOTE that gives `reason` (how many patches were found).
+    """
+
+    def __init__(self, message: str, reason: str):
+        """
+        The error with its text and its reason.
+
+        Parameters
+        ----------
+        message : str
+            The text of the error.
+        reason : str
+            How many patches were found, as the text gives it.
+
+        Examples
+        --------
+        >>> XcorrAreaError('ERROR: the area is too small ...', '3 of the 96 patches inside both SLCs are accepted')
+        """
+        super().__init__(message)
+        self.reason = reason
+
+    def __reduce__(self):
+        """
+        Pickle the error with its reason (the default keeps the message alone).
+
+        Examples
+        --------
+        >>> XcorrAreaError('ERROR: the area is too small ...', '3 of the 96 patches').__reduce__()
+        """
+        return (type(self), (str(self), self.reason))
+
+
+def _xcorr_area_error(scene: str, patch_size: int, found: str) -> XcorrAreaError:
+    """
+    The error of an SLC area too small for the xcorr window: the text of Nisar_align._xcorr_area_error as an XcorrAreaError,
+    `found` its reason.
+
+    Parameters
+    ----------
+    scene : str
+        The repeat scene.
+    patch_size : int
+        Edge length of the square xcorr window in pixels.
+    found : str
+        How many patches were found.
+
+    Returns
+    -------
+    XcorrAreaError
+        The error, not raised.
+
+    Examples
+    --------
+    >>> _xcorr_area_error('ER2_399_2781_IS2_20020121_VV', 256, '7 of the 96 patches inside both SLCs are accepted (response > 0.2)')
+    """
+    return XcorrAreaError(str(_nisar_xcorr_area_error(scene, patch_size, found)), found)
 
 
 def _xcorr_grid(shape: tuple, patch_size: int) -> tuple:

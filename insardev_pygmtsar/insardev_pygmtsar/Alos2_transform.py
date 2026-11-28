@@ -93,9 +93,9 @@ class Alos2_transform(Stripmap_transform, Alos2_align):
             Xcorr window (square patch) in pixels, as (height, width) or one int; the height sets the size.
             Default (256, 256). The grid covers the whole reference IMG file, every other window on each axis; each
             accepted patch is re-centred 3 times, and a patch whose re-centring stops early is skipped. The correction
-            is a constant shift (rank 1). When that area is too small for the window (fewer than 8 accepted patches), a
-            RuntimeError asks for a smaller window, e.g. xcorr=192 or xcorr=128. None disables the refinement: the
-            geometry alone.
+            is a constant shift (rank 1). When that area is too small for the window (fewer than 8 accepted patches), the
+            date is skipped with a NOTE; a smaller window, e.g. xcorr=192 or xcorr=128, may keep it. None disables the
+            refinement: the geometry alone.
         bbox : list | tuple | None, optional
             Bounding box [lon_min, lat_min, lon_max, lat_max] in WGS84 to crop
             output grid. Useful when input data was downloaded for a subregion.

@@ -38,14 +38,23 @@ Sources and access (measured 2026-11-23):
   archive record IDs (the 15 s records ESA.search lists) to an ESA EO Sign In account (SAML sign-in). The first request of a
   product not yet processed answers HTTP 202 with Retry-After while ESA processes it on request (1.7-17 min; the ERS extra
   records 2-3 min), then 206 to Range requests. ESA drops kept-alive connections: every request sends Connection: close
-  (PLAN.md, the measured ESA facts). A standard account may request 20 L1 scenes per day and collection (OTF user manual
-  v2.5); no counter is shown, and whether Range reads or 202 polls count is not established (U2a_report_r3.md,
+  (PLAN.md, the measured ESA facts). The OTF user manual v2.5 limits a standard account to 20 L1 scenes per day and
+  collection; no counter is shown, and whether Range reads or 202 polls count is not established (U2a_report_r3.md,
   U2c_report_final.md, U2d_report.md).
-- Each product request costs one of the 20 per day: ESA.download first reads the scene's precise orbit (ersorbits.insar.dev, no
-  ESA request) and skips, with no request, a scene whose orbit is refused or whose delivered scene the bbox misses in time or
-  in the swath's range (_precheck; U2bD4_report.md). ESA.search itself reads no orbit: its selection is the nominal model's.
+- Without an account ESA.download reads the products through the cache proxy esar-cache-esa.insar.dev (_ESA_CACHE_PROXY),
+  which signs in to ESA with its own account: one block per request, <proxy>/<collection>/<productId>/<offset>/<length>.bin,
+  answered 200 with the bytes and ESA's Content-Range in X-Upstream-Range, 202 with Retry-After while ESA processes the
+  product, 502 with ESA's own HTTP 500 for a product ESA cannot serve ("ERROR The requested product ..."; ESA's notices name
+  such products as not processable from their raw data and withdraw them), 429 at its daily limit. Through it the units
+  IDX0d-IDX0h (session/patches/esa_alos1/scratch) read the headers of 437 Envisat and 445 ERS products (1,033 and 1,337
+  requests, 2026-11-25..26) with no refusal; their 202 waits had medians of 3-10 min. With ESA(username, password) the downloads sign in to ESA
+  directly, as before the proxy.
+- ESA processes every product requested: ESA.download first reads the scene's precise orbit (ersorbits.insar.dev, no ESA
+  request) and skips, with no request, a scene whose orbit is refused or whose delivered scene the bbox misses in time or in
+  the swath's range (_precheck; U2bD4_report.md). ESA.search itself reads no orbit: its selection is the nominal model's.
 - No ESA module reads ~/.netrc: the catalogue queries, the orbit reads and the downloads go through sessions that never look
-  it up (utils_esa_orbit._NetrcFreeSession); the account of the downloads is the one given to ESA(username, password).
+  it up (utils_esa_orbit._NetrcFreeSession); the account of the direct downloads is the one given to ESA(username, password),
+  and the proxy route sends none.
 - CDSE lists ASA_IMS_1P only offline (Online false, no size, no S3 path) and no ERS SLC (PLAN.md, U2e_report.md).
 - ASF took ERS-1 and ERS-2 out of its search and download tools on 2026-10-01; its files still answer a direct URL with an
   Earthdata login, but nothing lists them (U2d_report.md, U2e_report.md).
@@ -87,6 +96,11 @@ _SOCAT_WIDEN_ERS = 1.2
 _OADS_URL = 'https://esar-ds.eo.esa.int/oads/data/{}/{}{}'
 _OADS_LOGIN = 'https://esar-ds.eo.esa.int/oads/access/login'
 _OADS_ACCESS = 'https://esar-ds.eo.esa.int/oads/access/'
+# the cache proxy of the same products for the downloads without an account (it signs in to ESA with its own): GET
+# <proxy>/<collection>/<productId>/<offset>/<length>.bin, a length of at most 128 MB (the reads of _fetch_scene are at most
+# _BLOCK_BYTES, 64 MiB); 200 with the bytes and ESA's Content-Range in X-Upstream-Range, 202 with Retry-After passed through,
+# 502 with X-Upstream-Status 500 and ESA's text for a product ESA cannot serve, 429 at its daily limit
+_ESA_CACHE_PROXY = 'https://esar-cache-esa.insar.dev'
 # ESA's limit for a standard account: 20 L1 products per day and collection (ESA OTF manual v2.5; no counter is shown)
 _QUOTA = 20
 # The largest block of MDS1 line records read and written at once (64 MiB), as the ALOS-2 and NISAR downloaders do
@@ -140,6 +154,23 @@ _SWATH_LOOK = {'ENVISAT': {'IS1': (12.57, 19.87), 'IS2': (16.62, 23.19), 'IS3': 
 _SWATH_MARGIN = 0.5
 # the heights of the AOI in the checks before a request, as the crop takes them (utils_envisat.aoi_window), metres
 _HEIGHTS = (-500.0, 9000.0)
+# the smallest crop of a bbox, in lines and in range samples: a smaller block is practically an empty crop, a header only, and
+# cannot be processed (the user, 2026-11-26: "we have to set some minimal block say 512x512px"; "so user can search by any
+# block - but cannot download crops less than 512px"). ESA.search keeps no minimum
+_MIN_CROP_PIXELS = 512
+# the largest PRF (Hz) of each satellite and swath, for the bbox's own extent in lines before a request (_precheck): the
+# largest PRF gives the most lines, so a bbox is refused only when it is too small on every scene of its swath. Envisat: the
+# largest over the two phases (2 and 3) of the 437 headers decoded by IDX0h (session/patches/esa_alos1/scratch/IDX0h_verify/
+# own_decode.json; phase 3 holds the largest of every swath); ERS: the largest of the 408 ERS headers of IDX1b
+# (session/patches/esa_alos1/scratch/IDX1b/look.json; 90 ERS-1, 318 ERS-2), rounded up to 1 mHz (ERS-1 1694.9176, ERS-2
+# 1679.9023 Hz measured)
+_PRF_MAX = {'ENVISAT': {'IS1': 1746.153, 'IS2': 1686.067, 'IS3': 2149.472, 'IS4': 1729.175, 'IS5': 2128.511, 'IS6': 1741.719,
+                        'IS7': 2116.316},
+            'ERS-1': {'IS2': 1694.918}, 'ERS-2': {'IS2': 1679.903}}
+# the range sampling rate (Hz) of each satellite: the MAIN PROCESSING PARAMS range_sampling_rate of the stored test inputs
+# (utils_envisat.read_header; raw/esa_envisat_wells: 4 Envisat IS2 products of 2007-2008, raw/esa_ers_wells: 1 ERS-1 and 3 ERS-2
+# products of 1995-2002, each value the same in every product)
+_RANGE_RATE = {'ENVISAT': 19207680.0, 'ERS-1': 18962468.0, 'ERS-2': 18962468.0}
 # the slowest product transfer accepted (HTTP.iter_body), bytes per second over 60 s: a slower one is read again from where
 # it stopped. ESA served 22-45 KB/s per connection for minutes on 2026-11-23 (U2b-D2: a 50 KB/s floor cut one transfer 7
 # times, each new connection as slow), so the floor only catches a stalled connection
@@ -1193,8 +1224,9 @@ def _listing(records, geometry, wanted):
 
 def _bbox(bbox):
     """
-    The bbox of ESA.download: None, or four numbers (west, south, east, north) in WGS84 degrees with west < east and
-    south < north, not crossing 180 degrees (_check_aoi).
+    The bbox of ESA.download: None, or four numbers (west, south, east, north) in WGS84 degrees, not empty, in any
+    spelling across 180 degrees (-180..180, 0..360, a west edge below -180, or wrapped with west > east), returned in
+    its canonical frame (utils_grid.normalize_bbox: -180..180, or 0..360 when it crosses 180).
 
     Parameters
     ----------
@@ -1204,29 +1236,35 @@ def _bbox(bbox):
     Returns
     -------
     tuple of float or None
-        (west, south, east, north) as floats.
+        (west, south, east, north) as floats, in the bbox's canonical frame.
 
     Raises
     ------
     ValueError
-        A bbox of another form, an empty one, or one beyond the longitude and latitude ranges.
+        A bbox of another form, an empty one (zero width or height), or one that normalize_bbox refuses (a pole
+        inside, wider than 180 degrees).
 
     Examples
     --------
     >>> _bbox((14.34, 40.323, 14.4, 40.363))
     (14.34, 40.323, 14.4, 40.363)
+    >>> _bbox((179.8, -17.0, -179.8, -16.6))
+    (179.8, -17.0, 180.2, -16.6)
     """
     import math
-    from shapely.geometry import box
+    from .utils_grid import normalize_bbox
     if bbox is None:
         return None
     try:
         values = tuple(float(value) for value in bbox)
     except (TypeError, ValueError):
         values = ()
-    if len(values) != 4 or not all(math.isfinite(v) for v in values) or not (values[0] < values[2] and values[1] < values[3]):
+    if len(values) != 4 or not all(math.isfinite(v) for v in values):
         raise ValueError(f'ESA bbox {bbox!r}: expected (west, south, east, north) in degrees, west < east and south < north.')
-    _check_aoi(box(*values))
+    # any spelling across 180 degrees into its canonical frame, where west < east
+    values = normalize_bbox(values)
+    if not (values[0] < values[2] and values[1] < values[3]):
+        raise ValueError(f'ESA bbox {bbox!r}: expected (west, south, east, north) in degrees, west < east and south < north.')
     return values
 
 
@@ -1362,6 +1400,10 @@ class _NotServed(Exception):
     """A product that ESA does not serve within _PROCESSING_WAIT (HTTP 202 on every request)."""
 
 
+class _ProductError(Exception):
+    """A product that ESA cannot serve: the cache proxy's HTTP 502 carrying ESA's HTTP 500 (never retried)."""
+
+
 class _Block:
     """
     The sink of _ranged for one block of MDS1 records: a buffer allocated once per scene and filled in place, so a block is
@@ -1420,17 +1462,23 @@ def _ranged(task, start, stop, sink, state):
     (ESA processes the product on the request) is waited for as its Retry-After asks, up to the scene's _PROCESSING_WAIT in
     all; those waits are not attempts.
 
+    Through the cache proxy (task['proxy'], no account) each request is the block <url>/<offset>/<length>.bin of the bytes
+    still to read, answered 200, with ESA's Content-Range in X-Upstream-Range; its 202 is waited for as above, and its 502
+    carrying ESA's HTTP 500 (X-Upstream-Status 500: a product ESA cannot serve) raises _ProductError at once, never retried.
+    Every other answer is handled as on the direct route.
+
     Parameters
     ----------
     task : dict
-        The scene's task (_fetch_scene): url, session, retries, timeout_second, wait, debug.
+        The scene's task (_fetch_scene): url (the product's URL, or <proxy>/<collection>/<productId> through the proxy),
+        proxy (optional, default False), session, retries, timeout_second, wait, debug.
     start, stop : int
         The byte range, stop excluded.
     sink : bytearray or _Block
         The bytes read are appended to it (``sink += chunk``; ``len(sink)`` counts them).
     state : dict
         The scene's counters: 'gets' (requests sent), 'bytes' (bytes read), 'waited' (seconds), 'total' (the product's
-        size, from Content-Range).
+        size, from Content-Range, or X-Upstream-Range through the proxy).
 
     Returns
     -------
@@ -1440,6 +1488,8 @@ def _ranged(task, start, stop, sink, state):
     ------
     _NotServed
         Every answer within the scene's wait is 202.
+    _ProductError
+        Through the proxy: ESA cannot serve the product (the proxy's 502 with ESA's HTTP 500).
     Exception
         A failure a retry cannot change (HTTP.final), or the last failure.
 
@@ -1448,9 +1498,9 @@ def _ranged(task, start, stop, sink, state):
     >>> _ranged(task, 0, 65536, bytearray(), dict(gets=0, bytes=0, waited=0.0, total=None))
     """
     import time
-    from .HTTP import attempts, final, iter_body, raise_for_status, returned, send
+    from .HTTP import attempts, final, iter_body, raise_for_status, reply, returned, send
 
-    session, url = task['session'], task['url']
+    session, url, proxy = task['session'], task['url'], task.get('proxy', False)
     n = attempts(task['retries'])
     attempt, base = 0, len(sink)
     while base + (stop - start) > len(sink):
@@ -1458,8 +1508,15 @@ def _ranged(task, start, stop, sink, state):
         before = len(sink)
         try:
             state['gets'] += 1
-            with send(session.get, url, headers={'Range': f'bytes={offset}-{stop - 1}', 'Connection': 'close'}, stream=True,
-                      timeout=(30, 300), check=False) as response:
+            if proxy:
+                # the cache proxy: the bytes still to read as one block, its offset and length in the path
+                target, headers = f'{url}/{offset}/{stop - offset}.bin', {'Accept-Encoding': 'identity'}
+            else:
+                target, headers = url, {'Range': f'bytes={offset}-{stop - 1}', 'Connection': 'close'}
+            with send(session.get, target, headers=headers, stream=True, timeout=(30, 300), check=False) as response:
+                if proxy and response.status_code == 502 and response.headers.get('X-Upstream-Status') == '500':
+                    raise _ProductError(f'ESA cannot serve the product (the cache proxy answered HTTP 502 with ESA\'s HTTP 500: '
+                                        f'{reply(response)})')
                 if response.status_code == 202:
                     text = response.headers.get('Retry-After', '')
                     wait = float(text) if text.strip().isdigit() else _RETRY_AFTER
@@ -1473,18 +1530,27 @@ def _ranged(task, start, stop, sink, state):
                     state['waited'] += wait
                     continue
                 raise_for_status(response, url)
-                if response.status_code != 206:
-                    raise IOError(f'{url}: HTTP {response.status_code} for a Range request, 206 expected')
-                found = re.match(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range', ''))
-                if not found or int(found.group(1)) != offset or int(found.group(2)) > stop - 1:
-                    raise IOError(f'{url}: Content-Range {response.headers.get("Content-Range")!r} for bytes {offset}-{stop - 1}')
+                if proxy:
+                    # the proxy answers a block as a whole resource (200), ESA's Content-Range in X-Upstream-Range
+                    if response.status_code != 200:
+                        raise IOError(f'{target}: HTTP {response.status_code} from the cache proxy, 200 expected')
+                    found = re.match(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('X-Upstream-Range', ''))
+                    if not found or int(found.group(1)) != offset or int(found.group(2)) > stop - 1:
+                        raise IOError(f'{target}: X-Upstream-Range {response.headers.get("X-Upstream-Range")!r} for bytes '
+                                      f'{offset}-{stop - 1}')
+                else:
+                    if response.status_code != 206:
+                        raise IOError(f'{url}: HTTP {response.status_code} for a Range request, 206 expected')
+                    found = re.match(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range', ''))
+                    if not found or int(found.group(1)) != offset or int(found.group(2)) > stop - 1:
+                        raise IOError(f'{url}: Content-Range {response.headers.get("Content-Range")!r} for bytes {offset}-{stop - 1}')
                 state['total'] = int(found.group(3))
                 for chunk in iter_body(response, min_rate=_MIN_RATE):
                     sink += chunk[:max(0, base + (stop - start) - len(sink))]
                     state['bytes'] += len(chunk)
                 if len(sink) == before:
                     raise IOError(f'{url}: an empty body for bytes {offset}-{stop - 1}')
-        except _NotServed:
+        except (_NotServed, _ProductError):
             raise
         except Exception as e:
             stop_now = final(e)
@@ -1565,6 +1631,11 @@ def _precheck(task, session, cache):
     ranges at the scene's middle (_swath_ranges). The crop's own window on the served header is taken after the request
     (_fetch_scene), as before.
 
+    A scene to request also gets the bbox's own extent on it (utils_envisat.bbox_extent, clip=False: the bbox itself, not the
+    transform's region, wherever it lies): in lines at the largest PRF of the satellite and swath (_PRF_MAX: the most lines, so a
+    bbox too small here is too small on every scene of its swath) and in range samples at the satellite's range sampling rate
+    (_RANGE_RATE); ESA.download refuses the call when it is under _MIN_CROP_PIXELS.
+
     Parameters
     ----------
     task : dict
@@ -1578,14 +1649,16 @@ def _precheck(task, session, cache):
     Returns
     -------
     tuple
-        (status, reason): (None, None) to request the scene; ('no_orbit', the refusal), ('outside_time', the reason) or
-        ('outside_swath', the reason) to skip it with no product request.
+        (status, reason, extent): (None, None, extent) to request the scene, extent the bbox's own (lines, range samples) on
+        it, or None without a bbox or when the bbox reaches beyond the orbit's span with a part only (the crop decides);
+        ('no_orbit', the refusal, None), ('outside_time', the reason, None) or ('outside_swath', the reason, None) to skip it
+        with no product request.
 
     Examples
     --------
     >>> _precheck(dict(scene='ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000', satellite='ENVISAT',
-    ...                begin=1200516433.0, swath='IS2', bbox=(14.34, 40.323, 14.4, 40.363)), _NetrcFreeSession(), {})
-    (None, None)
+    ...                begin=1200516433.0, swath='IS2', bbox=(14.28, 40.32, 14.46, 40.365)), _NetrcFreeSession(), {})
+    (None, None, (2033, 803))
     """
     import numpy as np
     from . import utils_envisat, utils_esa_orbit
@@ -1599,24 +1672,32 @@ def _precheck(task, session, cache):
     try:
         vectors = utils_esa_orbit.orbit_vectors(task['satellite'], first, last, session=session, cache=cache)
     except ValueError as e:
-        return 'no_orbit', str(e)
+        return 'no_orbit', str(e), None
     bbox = task['bbox']
     if bbox is None:
-        return None, None
+        return None, None, None
     orbit = utils_envisat.orbit_dict(vectors)
     region = transform_region(tuple(bbox), {get_utm_epsg(0.5 * (bbox[1] + bbox[3]), 0.5 * (bbox[0] + bbox[2]))})
     if utils_envisat._beyond(orbit, region, _HEIGHTS):
-        return 'outside_time', 'the precise orbit puts the bbox outside its delivered scene in time'
+        return 'outside_time', 'the precise orbit puts the bbox outside its delivered scene in time', None
     day = np.datetime64(orbit['date'], 'D').astype('datetime64[ns]')
     time0 = (first - day) / second
     span = (last - first) / second
+    # the bbox's own extent on the scene: the most lines (the largest PRF of the swath) and the range samples
+    prf_max = _PRF_MAX[task['satellite']][task['swath']]
+    image = dict(lines=int(np.ceil(span * prf_max)) + 1, pixels=1, time=time0, prf=prf_max, near_range=0.0, date=orbit['date'])
+    try:
+        extent = utils_envisat.bbox_extent(orbit, image, _RANGE_RATE[task['satellite']], bbox, _HEIGHTS, clip=False)
+    except ValueError:
+        # the bbox reaches beyond the orbit's span with a part only: the crop decides
+        extent = None
     prf = 100.0
     lines = int(np.ceil(span * prf)) + 1
     looks = _SWATH_LOOK[task['satellite']][task['swath']]
     position, velocity = orbit_state(orbit, time0 + span / 2)
     near, far = _swath_ranges(position, velocity, (looks[0] - _SWATH_MARGIN, looks[1] + _SWATH_MARGIN))
     if not (np.isfinite(near) and np.isfinite(far)):
-        return None, None
+        return None, None, extent
     # range bins of 10 m: the time span alone (every slant range up to 4000 km), then the swath
     rate = 299792458.0 / 20.0
     for status, label, low, high in (('outside_time', 'in time', 0.0, 4.0e6), ('outside_swath', 'in range: outside its swath', near, far)):
@@ -1626,10 +1707,10 @@ def _precheck(task, session, cache):
             window = bbox_window(orbit, image, rate, region, _HEIGHTS)
         except ValueError:
             # the bbox reaches beyond the orbit's span with a part only: the crop decides
-            return None, None
+            return None, None, extent
         if window is None:
-            return status, f'the precise orbit puts the bbox outside its delivered scene {label}'
-    return None, None
+            return status, f'the precise orbit puts the bbox outside its delivered scene {label}', None
+    return None, None, extent
 
 
 def _fetch_scene(task):
@@ -1642,18 +1723,23 @@ def _fetch_scene(task):
     request per block of whole records of at most _BLOCK_BYTES (resumed within the block after a drop) into one buffer
     (_Block) and each block is written in one call, and the precise-orbit dataset (utils_envisat.crop_orbit) ends the file.
     The records i and j are read back from the file and must equal their first reads. ESA may serve the scene under another
-    name than the one requested (U2a): the served product is cropped.
+    name than the one requested (U2a): the served product is cropped. A served scene that holds less of the bbox than
+    min_pixels lines or range samples (utils_envisat.bbox_extent of the bbox clipped to the served product) is not stored: no
+    record is read after the header.
 
     Parameters
     ----------
     task : dict
-        scene (the productId), satellite, url, path (the file), bbox (or None), session, retries, timeout_second, wait
-        (seconds of 202 processing accepted), debug.
+        scene (the productId), satellite, url, proxy (optional: True reads every range through the cache proxy, url then
+        <proxy>/<collection>/<productId>, and session a plain one with no sign-in; _ranged), path (the file), bbox (or None),
+        session, retries, timeout_second, wait (seconds of 202 processing accepted), min_pixels (the smallest overlap of the
+        bbox and the served scene stored, lines and range samples: _MIN_CROP_PIXELS), debug.
 
     Returns
     -------
     dict
-        scene, status ('stored', 'no_orbit', 'no_aoi', 'not_served' or 'failed'), reason (None or the text of the reason),
+        scene, status ('stored', 'no_orbit', 'no_aoi', 'small', 'not_served' or 'failed', the last also for a product ESA
+        cannot serve through the proxy, _ProductError), reason (None or the text of the reason),
         requested (whether a product request was sent), served (the served product's name), lines ((i, j) or None),
         gets, bytes (read from ESA), seconds, file (the file stored or None).
 
@@ -1700,6 +1786,14 @@ def _fetch_scene(task):
             window = utils_envisat.aoi_window(header, task['bbox'], orbit)
             if window is None:
                 out.update(status='no_aoi', reason=f'its served scene {out["served"]} holds no line of the bbox')
+                return out
+            # the part of the bbox the served scene holds: a smaller one is practically an empty crop
+            held = utils_envisat.bbox_extent(utils_envisat.orbit_dict(orbit), utils_envisat.product_image(header),
+                                             main['range_sampling_rate'], task['bbox'], _HEIGHTS, clip=True)
+            minimum = task['min_pixels']
+            if held[0] < minimum or held[1] < minimum:
+                out.update(status='small', reason=f'its served scene {out["served"]} holds {held[0]} lines and {held[1]} range '
+                                                  f'samples of the bbox, under the minimum {minimum} x {minimum}')
                 return out
         i, j = window
         out['lines'] = window
@@ -1756,17 +1850,19 @@ class ESA(progressbar_joblib):
     Envisat ASAR and ERS-1/ERS-2 SAR single-look complex scenes (ASA_IMS_1P, SAR_IMS_1P) of the ESA (A)SAR Online Dissemination
     service.
 
-    ESA.search needs no account. Downloads need an ESA EO Sign In account until a cache proxy exists.
+    ESA.search needs no account. Downloads without an account go through the cache proxy esar-cache-esa.insar.dev
+    (_ESA_CACHE_PROXY); with an ESA EO Sign In account they sign in to ESA directly.
     """
 
     def __init__(self, username=None, password=None):
         """
-        Keep the ESA EO Sign In account of the downloads; no network call is made.
+        Keep the ESA EO Sign In account of the downloads; no network call is made. Without an account (username and
+        password both None) the downloads go through the cache proxy esar-cache-esa.insar.dev, and a NOTE line says so.
 
         Parameters
         ----------
         username : str, optional
-            ESA EO Sign In username. ESA.search needs none; downloads need one until a cache proxy exists.
+            ESA EO Sign In username. ESA.search needs none; without one the downloads use the cache proxy.
         password : str, optional
             ESA EO Sign In password.
 
@@ -1776,6 +1872,8 @@ class ESA(progressbar_joblib):
         """
         self.username = username
         self.password = password
+        if not (username and password):
+            print("NOTE: Using insar.dev Cache API. Free for non-commercial use; license required for funded academic, institutional, or professional use.")
 
     @staticmethod
     def _parse_id(productId):
@@ -2073,14 +2171,25 @@ class ESA(progressbar_joblib):
         s after, _DELIVERED; from ersorbits.insar.dev, no ESA request) is read: a refused orbit, or a bbox that the orbit puts
         outside the delivered scene in time or outside the swath's slant range (the swath's near and far look angles, ESA's
         Envisat swath table and the measured ERS headers, widened by 0.5 degree, _SWATH_LOOK), skips the scene with no
-        product request. The crop's lines are then taken from the served header, as below.
+        product request. On each scene left, the bbox's own extent is taken on the same orbit (utils_envisat.bbox_extent): in
+        lines at the largest PRF measured for the satellite and swath (_PRF_MAX), in range samples at its range sampling rate
+        (_RANGE_RATE). When it is under 512 lines or 512 range samples (_MIN_CROP_PIXELS) on any of them, the call is refused
+        with one ValueError before any product request, file or folder: a smaller crop is practically empty and cannot be
+        processed, and the bbox is not enlarged. ESA.search has no such minimum. The crop's lines are then taken from the
+        served header, as below.
 
-        Each product is requested with the account of ESA(username, password): a browser-like sign-in to the service once per
+        Without an account (ESA() and no session) every product read goes through the cache proxy esar-cache-esa.insar.dev
+        (_ESA_CACHE_PROXY), which signs in to ESA with its own account: no sign-in here, each read the block
+        <proxy>/<collection>/<productId>/<offset>/<length>.bin of the same byte range as the direct route, the product's
+        size from the proxy's X-Upstream-Range. A product ESA cannot serve (the proxy's HTTP 502 carrying ESA's HTTP 500,
+        "ERROR The requested product ...") is not retried: its scene is not stored, with one WARNING line naming it. With
+        ESA(username, password) each product is requested with that account: a browser-like sign-in to the service once per
         call, unless session is given; the account is never read from ~/.netrc. ESA processes a scene on its first request
-        (HTTP 202 with Retry-After, 1.7-17 min measured; the ERS extra records 2-3 min) and keeps it; the wait is capped at 30
-        minutes per scene. ESA serves the scene of a 15 s archive record as its 18 s scene, under another name (the served name
-        is the PRODUCT field of the file): the served product is cropped. Every product request is a Range request with
-        Connection: close (ESA drops kept-alive connections), resumed from the last byte read when it fails.
+        (HTTP 202 with Retry-After, 1.7-17 min measured; the ERS extra records 2-3 min; through the proxy the median waits
+        were 3-10 min) and keeps it; the wait is capped at 30 minutes per scene. ESA serves the scene of a 15 s archive record
+        as its 18 s scene, under another name (the served name is the PRODUCT field of the file): the served product is
+        cropped. Every direct product request is a Range request with Connection: close (ESA drops kept-alive connections),
+        and every read is resumed from the last byte read when it fails.
 
         The file is the Envisat format of the product (MPH, SPH, DSDs, ADS, MDS1) with the MDS1 line records of the bbox,
         unchanged: the lines of the transform's UTM grid of the bbox at every height from -500 to 9000 m, from the precise
@@ -2095,14 +2204,19 @@ class ESA(progressbar_joblib):
         'PRECISE ORBIT STATE VECTORS', about +-14 min around the scene (Envisat 60 s, ERS 30 s steps), its FILENAME the
         source orbit files (utils_envisat.read_precise_orbit reads it). GMTSAR's envi_slc_decode reads the file.
 
-        A scene is not stored, with a WARNING naming the reason, and the call goes on: the precise orbit puts the bbox outside
-        its delivered scene (no request); its orbit is refused (no orbit, a jump between joined arcs, a window of the
-        repository's no_orbit.csv, a leap second inside the orbit's nodes; before the request, and again for the served
-        scene's times); its served scene holds no line of the bbox; ESA does not serve it within 30 minutes; it fails after
-        its attempts. One WARNING line counts the scenes not stored with their reasons. One line counts the product requests
-        of the call per collection, with ESA's limit for a standard account: 20 L1 products per day and collection (no counter
-        is shown by ESA), and the scenes skipped with no request by the precise orbit, counted apart: outside the bbox in time,
-        outside its swath, and with a refused orbit (the WARNING line counts the same three kinds).
+        A scene is not stored, with a WARNING naming the reason, and the call goes on: the precise orbit puts the bbox
+        outside its delivered scene (no request); its orbit is refused (no orbit, a jump between joined arcs, a window
+        of the repository's no_orbit.csv, a leap second inside the orbit's nodes; before the request, and again for the
+        served scene's times); its served scene holds no line of the bbox; its served scene holds less than 512 lines or
+        512 range samples of the bbox (utils_envisat.bbox_extent clipped to the served product, after its header, no
+        record read); ESA does not serve it within 30 minutes; it fails after its attempts; ESA cannot serve it (through
+        the proxy). One WARNING line counts the scenes not stored with their reasons. One line counts the product
+        requests of the call per collection: with an account (or a session), with ESA's limit for a standard account, 20
+        L1 products per day and collection (no counter is shown by ESA); through the cache proxy, marked as such and
+        with no limit quoted (through the proxy's one account the units IDX0d-IDX0h read the headers of 437 Envisat and
+        445 ERS products with no refusal). The same line counts the scenes skipped with no request by the precise orbit,
+        apart: outside the bbox in time, outside its swath, and with a refused orbit (the WARNING line counts the same
+        three kinds).
 
         Parameters
         ----------
@@ -2117,7 +2231,8 @@ class ESA(progressbar_joblib):
             (west, south, east, north) in WGS84 degrees, the bbox of the search (its codes are those of the search over it).
             None downloads the whole products. Default None.
         session : requests.Session, optional
-            A signed-in session; None signs in with ESA(username, password). Default None.
+            A signed-in session; None signs in with ESA(username, password), or uses the cache proxy without an account.
+            Default None.
         n_jobs : int or None, optional
             Parallel scene downloads, at most two per CPU this process may use (HTTP.download_jobs); negative values follow
             joblib. None uses 3 (the count measured without a slower connection). debug=True downloads one after another.
@@ -2146,14 +2261,16 @@ class ESA(progressbar_joblib):
         ------
         ValueError
             Before any request: no scene, a malformed sceneName or code, a row's code of another satellite, date or track, one scene
-            given with two codes, a malformed bbox, or no ESA EO Sign In account (and no session) when a scene is to be
-            downloaded. A refused sign-in.
+            given with two codes, or a malformed bbox. Before any product request (after the catalogue query and the precise-orbit
+            checks): a bbox under 512 x 512 radar pixels on a scene to request. A refused sign-in (with an account).
 
         Examples
         --------
-        >>> esa = ESA('user', 'pass')
-        >>> # one Envisat scene, the lines of a 5 x 4 km bbox
-        >>> esa.download('data', 'ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000', bbox=(14.34, 40.323, 14.4, 40.363))
+        >>> # no account: through the cache proxy
+        >>> esa = ESA()
+        >>> # one Envisat scene, the lines of a bbox of about 15 x 5 km at the middle of its served product, at most 2,033 lines
+        >>> # and 803 range samples (a bbox of 5 x 4.4 km there, at most 1,362 lines and 297 range samples, is refused)
+        >>> esa.download('data', 'ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000', bbox=(14.28, 40.32, 14.46, 40.365))
         >>> # the rows of a search
         >>> esa.download('data', ESA.search(geometry=AOI, startTime='2008-01-01', stopTime='2008-12-31'), bbox=AOI.bounds)
         """
@@ -2203,8 +2320,8 @@ class ESA(progressbar_joblib):
         pending = [scene for scene in scenes if existing.get(scene) is None]
         if not pending:
             return None
-        if session is None and not (self.username and self.password):
-            raise ValueError('ESA downloads need an ESA EO Sign In account: ESA(username, password).')
+        # no account and no session: every product read goes through the cache proxy, with no sign-in
+        proxy = session is None and not (self.username and self.password)
 
         # the codes of the search: the rows given, or the search's selection from the catalogue
         if given:
@@ -2223,32 +2340,52 @@ class ESA(progressbar_joblib):
             start = rows[scene].get('startTime')
             # the catalogue begin; the productId's start (whole seconds) widened by one second when the row has none
             begin = _epoch(str(start)) if isinstance(start, str) and start else info['start'].timestamp()
-            tasks.append(dict(scene=scene, satellite=info['platform'], collection=info['collection'],
-                              url=_OADS_URL.format(info['collection'], scene, _EXTENSION[_PREFIX[info['platform']]]),
+            url = (f'{_ESA_CACHE_PROXY}/{info["collection"]}/{scene}' if proxy
+                   else _OADS_URL.format(info['collection'], scene, _EXTENSION[_PREFIX[info['platform']]]))
+            tasks.append(dict(scene=scene, satellite=info['platform'], collection=info['collection'], url=url, proxy=proxy,
                               path=path, bbox=bbox, retries=retries, timeout_second=timeout_second, wait=_PROCESSING_WAIT,
-                              debug=debug, begin=begin, swath=ESA._parse_code(rows[scene]['code'])['swath']))
+                              min_pixels=_MIN_CROP_PIXELS, debug=debug, begin=begin,
+                              swath=ESA._parse_code(rows[scene]['code'])['swath']))
             if not (isinstance(start, str) and start):
                 tasks[-1]['begin_late'] = 1.0
 
         # the precise orbit of each scene before its request: a refused orbit, or a bbox outside the delivered scene, is
         # skipped with no product request
-        skipped = {}
+        skipped, extents = {}, {}
         if tasks:
             cache = {}
             with _NetrcFreeSession() as orbit_session:
                 for task in tasks:
                     t0 = time.monotonic()
-                    status, reason = _precheck(task, orbit_session, cache)
+                    status, reason, extent = _precheck(task, orbit_session, cache)
                     if debug:
-                        print(f'ESA {task["scene"]}: precise orbit check {status or "requested"} in {time.monotonic() - t0:.1f} s')
+                        print(f'ESA {task["scene"]}: precise orbit check {status or "requested"}'
+                              f'{"" if extent is None else f", the bbox {extent[0]} lines x {extent[1]} range samples"} '
+                              f'in {time.monotonic() - t0:.1f} s')
                     if status is not None:
                         skipped[task['scene']] = status
                         reasons[task['scene']] = (status, reason)
+                    elif extent is not None:
+                        extents[task['scene']] = extent
             tasks = [task for task in tasks if task['scene'] not in skipped]
+        # a bbox smaller than the minimum crop on a scene to request: one refusal before any product request, file or folder
+        small = [(min(extents[task['scene']]), task) for task in tasks
+                 if task['scene'] in extents and min(extents[task['scene']]) < _MIN_CROP_PIXELS]
+        if small:
+            task = min(small, key=lambda item: item[0])[1]
+            lines, samples = extents[task['scene']]
+            raise ValueError(f'ESA bbox {tuple(float(v) for v in bbox)} is too small to crop: at most {lines} lines and {samples} '
+                             f'range samples on scene {task["scene"]} ({task["swath"]}). The minimum is {_MIN_CROP_PIXELS} x '
+                             f'{_MIN_CROP_PIXELS} radar pixels: smaller crops cannot be processed, and the bbox is not enlarged '
+                             f'automatically. Pass a larger bbox here; a smaller processing bbox can still be passed to the '
+                             f'preprocessor. Nothing was downloaded.')
 
         results = []
         if tasks:
-            if session is None:
+            if proxy:
+                # the proxy signs in to ESA itself: a plain session (no ~/.netrc lookup), no account sent
+                session = _NetrcFreeSession()
+            elif session is None:
                 session = _login(self.username, self.password, retries=retries, timeout_second=timeout_second)
             for task in tasks:
                 task['session'] = session
@@ -2274,8 +2411,11 @@ class ESA(progressbar_joblib):
         for task, result in zip(tasks, results):
             counts[task['collection']] += bool(result['requested'])
         kinds = list(skipped.values())
-        print(f'ESA product requests in this call: {", ".join(f"{c} {n}" for c, n in counts.items())} (ESA allows a standard '
-              f'account {_QUOTA} L1 products per day and collection); skipped with no request by the precise orbit: '
+        # ESA's limit of a standard account applies to the caller's account only: through the cache proxy it is not quoted
+        requested = ", ".join(f"{c} {n}" for c, n in counts.items())
+        requested = (f'{requested} (through the cache proxy)' if proxy
+                     else f'{requested} (ESA allows a standard account {_QUOTA} L1 products per day and collection)')
+        print(f'ESA product requests in this call: {requested}; skipped with no request by the precise orbit: '
               f'{kinds.count("outside_time")} outside the bbox in time, {kinds.count("outside_swath")} outside its swath, '
               f'{kinds.count("no_orbit")} with a refused orbit.')
         if reasons:
@@ -2284,7 +2424,8 @@ class ESA(progressbar_joblib):
                   f'for the {"bbox" if bbox else "footprint"}, {kinds.count("outside_time")} skipped with no request as the '
                   f'precise orbit puts the bbox outside them in time, {kinds.count("outside_swath")} outside their swath, '
                   f'{kinds.count("no_orbit")} without an orbit, {kinds.count("no_aoi")} '
-                  f'without a line of the bbox, {kinds.count("not_served")} not served by ESA within {_PROCESSING_WAIT / 60:g} '
+                  f'without a line of the bbox, {kinds.count("small")} with less than {_MIN_CROP_PIXELS} x {_MIN_CROP_PIXELS} '
+                  f'radar pixels of the bbox, {kinds.count("not_served")} not served by ESA within {_PROCESSING_WAIT / 60:g} '
                   f'min, {kinds.count("failed")} failed to download): {", ".join(s for s in pending if s in reasons)}.')
         stored = [(task['scene'], rows[task['scene']]['code'], result['file'])
                   for task, result in zip(tasks, results) if result['status'] == 'stored']
@@ -2298,7 +2439,8 @@ class ESA(progressbar_joblib):
         Search the ESA catalogue (SO-Cat, no login) for the Envisat and ERS scenes that the AOI may reach.
 
         One row per scene that the AOI may reach, per orbit, swath and polarization. Every scene is downloaded and cropped on its own
-        and stored as its own file; the core library merges them. The scenes are the regular scenes (U2a: the archive records
+        and stored as its own file; the core library merges them. The AOI may be of any size: the search has no minimum (ESA.download
+        refuses a bbox under 512 x 512 radar pixels). The scenes are the regular scenes (U2a: the archive records
         of 15 s, with one record of each group of records that start together) and, for ERS, the extra records (the records whose
         catalogue span is 1 s longer than the acquisition) that fill a part of the AOI that no regular scene covers, such as a slot
         whose regular record is missing from the catalogue. A record is an archive record of a scene when it is not a delivery

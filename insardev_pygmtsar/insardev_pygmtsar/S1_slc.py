@@ -185,9 +185,11 @@ class S1_slc(Satellite):
         Returns
         -------
         dict
-            Flat dict with metadata fields and geometry.
+            Flat dict with metadata fields and geometry, the burst footprint continuous in its canonical frame (-180..180,
+            or 0..360 when it crosses 180).
         """
         import xml.etree.ElementTree as ET
+        from insardev_toolkit.utils_grid import footprint_window, normalize_geometry
         from shapely.geometry import LineString, Polygon, MultiPolygon
 
         tree = ET.parse(filename)
@@ -225,5 +227,6 @@ class S1_slc(Satellite):
                 bursts.append(Polygon([*prev_coords, *coords[::-1]]))
             prev_coords = coords
 
-        result['geometry'] = MultiPolygon(bursts)
+        # the annotation's longitudes are in -180..180: a footprint across 180 is read in 0..360, where it does not wrap
+        result['geometry'] = normalize_geometry(footprint_window(MultiPolygon(bursts)))
         return result

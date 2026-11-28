@@ -286,7 +286,12 @@ class Tiles(datagrid, progressbar_joblib):
             Format of the served tile: 'netcdf' (an HDF5 NetCDF4 tile, checked by its magic bytes), any other value
             expects a GeoTIFF, and the body is read as a GeoTIFF or, otherwise, as an HGT tile.
         geometry : object
-            The Shapely geometry, GeoPandas or Xarray object whose bounds select the 1-degree tiles to download.
+            The Shapely geometry, GeoPandas or Xarray object, or the bounds tuple, whose bounds select the 1-degree
+            tiles to download. An AOI across 180 degrees is written with continuous longitudes (179.6..180.4 or
+            -180.4..-179.6), as a MultiPolygon split at 180, or as a bbox tuple with west > east; a polygon whose
+            vertices jump across 180 is refused. The bounds are taken in the AOI's canonical frame
+            (datagrid.get_bounds), -180..180, or 0..360 when the AOI crosses 180 degrees. An AOI with a pole inside or
+            wider than 180 degrees raises ValueError.
         file_id : str or None
             Name of the raster inside the archive: the zip member read, and the stored name of the tile. None: the
             stored name is the tile_id name, without the archive suffix when archive is set; its extension is replaced
@@ -332,7 +337,14 @@ class Tiles(datagrid, progressbar_joblib):
         Returns
         -------
         xarray.DataArray
-            The grid cropped to the geometry, lazy when it is stored in a file.
+            The grid cropped to the geometry, lazy when it is stored in a file, in the AOI's frame: an AOI across 180
+            degrees gives a grid on continuous longitudes such as 179.6..180.4.
+
+        Notes
+        -----
+        Each tile is requested and stored under the source's own name (W180..E179): the cell at 180..181 of an AOI in
+        0..360 is the tile W180. The VRT index over the folder is written in the frame of the AOI of this call
+        (utils_tiles.write_vrt), so a later AOI in the other frame indexes the same tiles again in its own frame.
         """
         import os
         import shutil
@@ -358,7 +370,11 @@ class Tiles(datagrid, progressbar_joblib):
             raise ValueError(f'ERROR: filename must end with .vrt, the index over the tiles stored next to it: '
                              f'{filename}')
 
+        # WGS84 bounds in the AOI's canonical frame (west <= east, a point or a line has zero size): -180..180, or
+        # 0..360 across 180 degrees
         bounds = self.get_bounds(geometry)
+        # the frame of the VRT and of the crop: its west end
+        frame = 0.0 if bounds[2] > 180.0 else -180.0
 
         # it produces 4 tiles for cases like (39.5, 39.5, 40.0, 40.0)
         #left, right = int(np.floor(lon_start)), int(np.floor(lon_end))
@@ -399,7 +415,8 @@ class Tiles(datagrid, progressbar_joblib):
             for name in os.listdir(tiles_dir):
                 if name.endswith('.nc'):
                     exists(os.path.join(tiles_dir, name))
-            cells = [(x, y) for x in range(left, right + 1) for y in range(bottom, top + 1)]
+            # the cells over the bounds, each named by the source's convention W180..E179 (the cell at 180 is W180)
+            cells = [(((x + 180) % 360) - 180, y) for x in range(left, right + 1) for y in range(bottom, top + 1)]
             with self.progressbar_joblib(tqdm(desc=f'Downloading Raster Tiles'.ljust(25), total=len(cells))) as progress_bar:
                 results = joblib.Parallel(n_jobs=n_jobs, backend=joblib_backend)(joblib.delayed(self._download_tile)\
                                     (base_url, path_id, tile_id, file_id, archive, filetype, product, x, y,
@@ -440,7 +457,7 @@ class Tiles(datagrid, progressbar_joblib):
                 print(f'NOTE: {len(skipped)} files in {tiles_dir} are not tiles of {provider} and are not indexed: '
                       f'{", ".join(os.path.basename(p) for p in skipped)}')
             try:
-                utils_tiles.write_vrt(vrt, tiles, crs=crs)
+                utils_tiles.write_vrt(vrt, tiles, crs=crs, frame=frame)
             except ValueError as e:
                 raise ValueError(f'{e}. Copernicus DEM tiles above 50 degrees of latitude have coarser longitude '
                                  f'spacing than the tiles below; consider using the SRTM DEM instead.') from None

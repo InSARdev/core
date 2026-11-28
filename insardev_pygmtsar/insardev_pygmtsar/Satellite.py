@@ -552,6 +552,12 @@ class Satellite(progressbar_joblib, datagrid):
         """
         Load and preprocess digital elevation model (DEM) data.
 
+        The geometry is one continuous geometry: with none, the footprints of the records as one set
+        (insardev_toolkit.utils_grid.footprint_window), so a scan across 180 degrees is one window; a given geometry in its
+        canonical frame (utils_grid.normalize_geometry: a split at 180 joined, continuous longitudes as written; a geometry
+        in a projected CRS as it is). The buffer is added to that geometry, and the crop reads its bounds in the DEM's frame
+        (-180..180 or 0..360).
+
         Parameters
         ----------
         geometry : geopandas.GeoDataFrame, optional
@@ -562,18 +568,25 @@ class Satellite(progressbar_joblib, datagrid):
         Returns
         -------
         xarray.DataArray
-            The DEM data array.
+            The DEM data array, its longitudes in the DEM's frame.
         """
         import xarray as xr
         import numpy as np
         import pandas as pd
         import os
 
+        from insardev_toolkit import utils_grid
+
         if self.DEM is None:
             raise ValueError('ERROR: DEM is not specified.')
 
+        # one continuous geometry: the records of the scan as ONE set, read in the window (-180..180 or 0..360) in which it
+        # does not wrap; a given lon/lat geometry in its canonical frame (a split at 180 joined, continuous longitudes as
+        # written); a geometry in a projected CRS is continuous by construction and goes to get_bounds as it is
         if geometry is None:
-            geometry = self.df
+            geometry = utils_grid.footprint_window(self.df.geometry)
+        elif not getattr(getattr(geometry, 'crs', None), 'is_projected', False):
+            geometry = utils_grid.normalize_geometry(geometry)
 
         if isinstance(self.DEM, xr.Dataset):
             ortho = self.DEM[list(self.DEM.data_vars)[0]]
@@ -599,7 +612,8 @@ class Satellite(progressbar_joblib, datagrid):
         with warnings.catch_warnings():
             warnings.filterwarnings('ignore', message='.*geographic CRS.*')
             bounds = self.get_bounds(geometry.buffer(buffer_degrees))
-        # the same crop rule as the window readers: a bound on a pixel centre keeps that pixel
+        # the bounds in the canonical frame of the continuous geometry; the crop reads them in the DEM's frame (-180..180
+        # or 0..360). The same crop rule as the window readers: a bound on a pixel centre keeps that pixel
         from insardev_toolkit import utils_tiles
         ortho = utils_tiles.crop(ortho, (bounds[0], bounds[1], bounds[2], bounds[3]))
 
@@ -646,12 +660,16 @@ class Satellite(progressbar_joblib, datagrid):
         Returns
         -------
         numpy.ndarray
-            Array containing the topography coordinates (lon, lat, z), NaN filtered.
+            Array containing the topography coordinates (lon, lat, z), NaN filtered. The longitudes are in the frame of the
+            record's footprint (unwrap_lon about its centre), whatever the frame of the DEM.
         """
         import numpy as np
 
+        from insardev_toolkit import utils_grid
+
         record = self.get_record(record_id)
-        geometry = record.geometry
+        # the record's footprint, continuous (its rows read as one set in the window where they do not wrap)
+        geometry = utils_grid.footprint_window(record.geometry)
 
         # Get bounds with buffer. The buffer is in degrees on purpose, so silence the
         # warning about buffering a geographic CRS.
@@ -661,6 +679,9 @@ class Satellite(progressbar_joblib, datagrid):
             warnings.filterwarnings('ignore', message='.*geographic CRS.*')
             bounds = geometry.buffer(buffer_degrees).total_bounds  # [minx, miny, maxx, maxy]
         lon_min, lat_min, lon_max, lat_max = bounds
+        # the centre of the footprint: the points are returned in its frame
+        west, _, east, _ = geometry.total_bounds
+        centre = 0.5 * (float(west) + float(east))
 
         # Open DEM file directly (never loads full array!); a missing file is reported by the reader
         dem_path = self.DEM
@@ -677,6 +698,9 @@ class Satellite(progressbar_joblib, datagrid):
         if window is None:
             raise ValueError(f'DEM does not cover bounds: {bounds}')
         z_vals, lat_vals, lon_vals = window
+        # the window is read in the DEM's frame (-180..180 or 0..360): its longitudes moved by whole turns into the record's
+        # frame, so that every consumer (the ECEF conversion, the footprint tests) sees one frame
+        lon_vals = utils_grid.unwrap_lon(lon_vals, centre)
 
         if debug:
             print(f'DEBUG: DEM decimation factor={dec_factor}, decimated region={z_vals.shape[0]}x{z_vals.shape[1]}')

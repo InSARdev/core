@@ -680,12 +680,15 @@ class BatchWrap(BatchCore):
             from .utils_dask import union_check
             for _b in phase.values():
                 # the grids the solve reads, each with its own chunks: a Dataset's chunksizes raises when its variables
-                # differ on a dimension, which is not the single-block case (notebook_chains T1)
+                # differ on a dimension, which is not the single-block case (notebook_chains T1); the grid's own data
+                # (variable.chunksizes): DataArray.chunksizes reads its coordinates too and raises on the per-pair
+                # coordinates of pairs().interferogram() (dask, one chunk) against one pair per chunk (CHUNKCOORD)
                 for _g in (_b.data_vars.values() if isinstance(_b, xr.Dataset) else (_b,)):
                     if 'y' in _g.dims and 'x' in _g.dims:
+                        _own = _g.variable.chunksizes
                         for _dim in ('pair', 'date'):
-                            if _dim in _g.chunksizes:
-                                union_check(_g.chunksizes[_dim], 'unwrap2d')
+                            if _dim in _own:
+                                union_check(_own[_dim], 'unwrap2d')
         _first = next(iter(phase.values()), None) if _batch_in else None
         _name = _first.name if isinstance(_first, xr.DataArray) else None
         # an unnamed phase is named for the merge only, as an unnamed weight is: to_dataset()
@@ -775,7 +778,8 @@ class BatchWrap(BatchCore):
             w_data = None
             if weight_da is not None:
                 for dim in ('pair', 'date'):
-                    p_ch, w_ch = phase_da.chunksizes.get(dim), weight_da.chunksizes.get(dim)
+                    # the grids' own chunks (variable.chunksizes), not their coordinates' (CHUNKCOORD)
+                    p_ch, w_ch = phase_da.variable.chunksizes.get(dim), weight_da.variable.chunksizes.get(dim)
                     if p_ch is not None and w_ch is not None and p_ch != w_ch:
                         raise ValueError(f"unwrap2d(union=True): the weight's {dim} chunks {w_ch} differ from the phase's "
                                          f"{p_ch}: chunk the weight as the phase")

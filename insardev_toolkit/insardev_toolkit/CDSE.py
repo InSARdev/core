@@ -447,10 +447,18 @@ class CDSE(progressbar_joblib):
                platform='SENTINEL-1', polarization=None, beamMode='IW'):
         """Search for Sentinel-1 bursts in CDSE catalog.
 
+        An AOI across 180 degrees of longitude is taken as utils_grid.normalize_geometry takes it (continuous longitudes
+        past 180 or below -180, or a MultiPolygon split at 180) and normalized first. As in ASF.search, a crossing AOI
+        is searched as two requests, the part west of 180 and the part east of it moved into -180..180, and their rows
+        are merged by fileID (the row of the west part first). The rows are the catalog's as it returns them, their
+        footprints unchanged in the catalog's longitudes (-180..180: the footprint of a burst across 180 is a
+        MultiPolygon split at 180, one part ending on 180 and the other starting on -180).
+
         Parameters
         ----------
         geometry : GeoDataFrame, GeoSeries, or shapely geometry
-            Area of interest.
+            Area of interest; across 180 degrees, continuous longitudes or a MultiPolygon split at 180 (a polygon
+            whose vertices jump across 180 is refused).
         startTime : str
             Start date (YYYY-MM-DD or ISO format).
         stopTime : str
@@ -469,9 +477,16 @@ class CDSE(progressbar_joblib):
         -------
         GeoDataFrame
             Search results with ASF-compatible schema.
+
+        Raises
+        ------
+        ValueError
+            For an AOI that normalize_geometry refuses (a pole inside, wider than 180 degrees).
         """
         import geopandas as gpd
         import shapely
+        from shapely import affinity
+        from .utils_grid import normalize_geometry
 
         # Normalize time format
         if startTime and len(startTime) == 10:
@@ -485,27 +500,45 @@ class CDSE(progressbar_joblib):
         elif flightDirection == 'A':
             flightDirection = 'ASCENDING'
 
-        # Convert geometry
+        # Convert geometry, its rows first moved into one frame across 180 degrees
         if isinstance(geometry, (gpd.GeoDataFrame, gpd.GeoSeries)):
-            geometry = geometry.geometry.union_all()
+            geometry = normalize_geometry(geometry).geometry.union_all()
         if geometry.geom_type == 'LineString' and geometry.coords[0] == geometry.coords[-1]:
             geometry = shapely.geometry.Polygon(geometry.coords)
+        # any spelling across 180 degrees into the AOI's canonical frame (0..360 when it crosses 180)
+        geometry = normalize_geometry(geometry)
         if geometry.geom_type == 'Polygon':
             geometry = shapely.geometry.polygon.orient(geometry, sign=1.0)
+        # the catalog requests: the AOI itself, or for an AOI across 180 its part west of 180 and its part east of 180
+        # moved into -180..180 (the catalog reads a wrapped polygon the long way round)
+        west, south, east, north = geometry.bounds
+        if east > 180.0:
+            parts = [geometry.intersection(shapely.geometry.box(west, south, 180.0, north)),
+                     affinity.translate(geometry.intersection(shapely.geometry.box(180.0, south, east, north)),
+                                        xoff=-360.0)]
+            parts = [shapely.geometry.polygon.orient(p, sign=1.0) if p.geom_type == 'Polygon' else p
+                     for p in parts if not p.is_empty]
+        else:
+            parts = [geometry]
 
-        # Search CDSE
-        results = _cdse_search(
+        # Search CDSE, and convert to GeoJSON features
+        requests = [[_cdse_to_geojson_feature(r) for r in _cdse_search(
             start=startTime,
             end=stopTime,
             flightDirection=flightDirection,
-            intersectsWith=geometry.wkt,
+            intersectsWith=part.wkt,
             polarization=polarization,
             beamMode=beamMode,
             platform=platform,
-        )
-
-        # Convert to GeoJSON features
-        features = [_cdse_to_geojson_feature(r) for r in results]
+        )] for part in parts]
+        if len(requests) == 1:
+            features = requests[0]
+        else:
+            # the rows of both parts merged by fileID, unchanged (a burst on 180 is listed by both)
+            merged = {}
+            for feature in (f for request in requests for f in request):
+                merged.setdefault(feature['properties'].get('fileID'), feature)
+            features = list(merged.values())
 
         gdf = gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
         if 'burst' in gdf.columns:

@@ -2057,6 +2057,9 @@ class BatchCore(dict):
         """
         Crop each burst to the bounding rectangle of a geometry.
 
+        A geometry in another CRS is projected edge by edge (every edge densified), so the rectangle is that of the
+        projected geometry, not of its projected lon/lat bounding box.
+
         Unlike mask() which clips to the exact geometry shape, crop() selects
         the bounding box (rectangular extent) of the geometry.
 
@@ -2085,27 +2088,30 @@ class BatchCore(dict):
         # Extract bounds from geometry
         if isinstance(geometry, gpd.GeoDataFrame):
             bounds = geometry.total_bounds  # (minx, miny, maxx, maxy)
+            geoms = geometry.geometry.values
             geom_crs = geometry.crs
         elif isinstance(geometry, gpd.GeoSeries):
             bounds = geometry.total_bounds
+            geoms = geometry.values
             geom_crs = geometry.crs
         elif isinstance(geometry, Geometry):
             bounds = geometry.bounds  # (minx, miny, maxx, maxy)
+            geoms = [geometry]
             geom_crs = None
         else:
             raise TypeError(f"geometry must be GeoDataFrame, GeoSeries, or Shapely Geometry, got {type(geometry).__name__}")
 
         minx, miny, maxx, maxy = bounds
 
-        # Reproject bounds to batch CRS if needed: the four EDGES of the bounding box, densely
-        # (BBOX_EDGE_POINTS each, as the preprocessors' bbox_grid_bounds()), not its four corners.
-        # A lon/lat rectangle is not a rectangle in the batch CRS, and its extreme x/y can lie
-        # inside a curved edge: a parallel across a UTM central meridian bulges south of both its
-        # corners, and the corners alone lost that strip (50 m for the Mexico City notebook AOI).
+        # Reproject to batch CRS if needed: EVERY EDGE of the geometry, densely (BBOX_EDGE_POINTS each, as the
+        # preprocessors' bbox_grid_bounds()), not its vertices nor its lon/lat bounding box. A lon/lat edge is
+        # curved in the batch CRS, and its extreme x/y can lie inside it: a parallel across a UTM central meridian
+        # bulges south of both its corners, and the corners alone lost that strip (50 m for the Mexico City notebook
+        # AOI). A box gives the points of reproject_bbox; a polygon its own extent; each point is projected on its own.
         crs = self.crs
         if crs is not None and geom_crs is not None and geom_crs != crs:
             from . import utils_geometry as ug
-            minx, miny, maxx, maxy = ug.reproject_bbox((minx, miny, maxx, maxy), geom_crs, crs, BBOX_EDGE_POINTS)
+            minx, miny, maxx, maxy = ug.reproject_bounds(geoms, geom_crs, crs, BBOX_EDGE_POINTS)
 
         out = {}
         for key, ds in self.items():
@@ -4363,6 +4369,11 @@ class BatchCore(dict):
                 if 'rep' in datas[0].coords:
                     result = result.assign_coords(rep=(stackvar, datas[0].coords['rep'].values))
             result = datagrid.spatial_ref(result, datas)
+            # the 'coordinates' attribute spatial_ref() sets conflicts with xarray's zarr serialization of the non-dimension
+            # coordinates (ref, rep, BPR): a result split back from this merge by from_dataset() (unwrap2d(union=True) of two or
+            # more bursts) carried it, and its snapshot reopened them as data variables (TODATTR; as interferogram2 in
+            # insardev_polsar drops it)
+            result.attrs.pop('coordinates', None)
             if stackvar == 'fake':
                 # a 2-D grid: no scalar 'fake' coordinate left on it
                 result = result.isel({stackvar: 0}, drop=True)

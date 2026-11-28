@@ -1649,7 +1649,9 @@ class ASF(progressbar_joblib):
             - 'B': frequencyB (5MHz bandwidth, ~25m range resolution, ~1.5GB per scene)
             - ['A', 'B']: Both frequencies in same file (~14GB per scene)
         bbox : tuple or None, optional (NISAR only)
-            Bounding box in WGS84 coordinates: (west, south, east, north).
+            Bounding box in WGS84 coordinates: (west, south, east, north). A bbox across 180 degrees is taken in
+            any spelling (-180..180, 0..360, a west edge below -180, or wrapped with west > east) and normalized
+            once (utils_grid.normalize_bbox); the windows of every mission are computed in its canonical frame.
             When provided, only the part of the frame covering the bbox is downloaded: the exact radar extent
             of the bbox over every height layer of the product's geolocation grid (such as -500 to 9000 m),
             with no margin added, rounded out to the file's chunk grid (such as 512 x 512 pixels).
@@ -1824,15 +1826,16 @@ class ASF(progressbar_joblib):
 
         # NISAR bbox crop: checked for the granules that will be downloaded, before any network call (session, S1
         # and both NISAR paths); a granule skipped as existing is not checked
+        # and the bbox passed on in its canonical frame (any spelling across 180 degrees is normalized once here)
         if nisar_needed and bbox is not None:
-            self._nisar_check_bbox(bbox)
+            bbox = self._nisar_check_bbox(bbox)
         # the same minimum for the ALOS-2 subswaths that will be downloaded
         if alos2_needed and bbox is not None:
-            self._nisar_check_bbox(bbox, mission='ALOS-2')
+            bbox = self._nisar_check_bbox(bbox, mission='ALOS-2')
         # and for the ALOS-1 products that will be downloaded (directly with an account, through the cache proxy
         # without one)
         if alos1_needed and bbox is not None:
-            self._nisar_check_bbox(bbox, mission='ALOS-1')
+            bbox = self._nisar_check_bbox(bbox, mission='ALOS-1')
 
         # Return early if nothing to download (no network call!)
         if not s1_needed and not nisar_needed and not alos2_needed and not alos1_needed:
@@ -2608,33 +2611,45 @@ class ASF(progressbar_joblib):
 
     @staticmethod
     def _nisar_check_bbox(bbox, mission='NISAR'):
-        """Validate a NISAR crop bbox (west, south, east, north) in WGS84 degrees before any download.
+        """Validate a NISAR crop bbox (west, south, east, north) in WGS84 degrees before any download, and return it in
+        its canonical frame.
 
-        Each side must be at least _NISAR_MIN_CROP_KM long on the WGS84 ellipsoid: the south and north sides
-        along their parallels, the west and east sides along the meridian. The bbox is never enlarged.
+        The bbox is taken in any spelling across 180 degrees (-180..180, 0..360, a west edge below -180, or wrapped with
+        west > east) and normalized first (utils_grid.normalize_bbox, which refuses a pole inside and a width above
+        180 degrees). Each side must be at least _NISAR_MIN_CROP_KM long on the WGS84 ellipsoid: the south and north
+        sides along their parallels over the bbox's width, the west and east sides along the meridian. The bbox is never
+        enlarged.
 
         Parameters
         ----------
         bbox : tuple
-            (west, south, east, north) in WGS84 degrees.
+            (west, south, east, north) in WGS84 degrees, in any spelling across 180 degrees.
         mission : str
             The mission name of the message; the check is the same for every mission.
+
+        Returns
+        -------
+        tuple of float
+            The bbox in its canonical frame (normalize_bbox): -180..180, or 0..360 when it crosses 180.
 
         Raises
         ------
         ValueError
             For a malformed bbox, or a side shorter than the minimum.
+
+        Examples
+        --------
+        >>> ASF._nisar_check_bbox((179.8, -17.0, -179.8, -16.6))
+        (179.8, -17.0, 180.2, -16.6)
         """
         import numpy as np
         from pyproj import Geod
+        from .utils_grid import normalize_bbox
 
         if len(bbox) != 4:
             raise ValueError("bbox must be (west, south, east, north) in WGS84 coordinates")
-        west, south, east, north = bbox
-        if west >= east or south >= north:
-            raise ValueError("Invalid bbox: west must be < east and south must be < north")
-        if not (-180 <= west <= 180 and -180 <= east <= 180 and -90 <= south <= 90 and -90 <= north <= 90):
-            raise ValueError("bbox coordinates must be valid WGS84 (lon: -180 to 180, lat: -90 to 90)")
+        # any spelling across 180 degrees into its canonical frame: east - west is the width
+        west, south, east, north = normalize_bbox(bbox)
 
         geod = Geod(ellps='WGS84')
 
@@ -2656,6 +2671,7 @@ class ASF(progressbar_joblib):
                 f"Pass a bbox of at least {_NISAR_MIN_CROP_KM} x {_NISAR_MIN_CROP_KM} km here; a smaller "
                 f"processing bbox can still be passed to the preprocessor, which can use the whole downloaded "
                 f"area for alignment. Nothing was downloaded.")
+        return west, south, east, north
 
     @staticmethod
     def _nisar_bbox_to_pixel_indices(h5, bbox, chunk_info_a, chunk_info_b=None):
@@ -2670,12 +2686,16 @@ class ASF(progressbar_joblib):
         layers. No margin is added: the window ends at the pixels nearest to the extreme outline points. The
         callers round the window out to the file's chunk grid.
 
+        The bbox is taken in any spelling across 180 degrees and normalized first (utils_grid.normalize_bbox), and the
+        grid's longitudes (stored in -180..180) are moved into the bbox's frame, within 180 degrees of its centre
+        (utils_grid.unwrap_lon), so a scene across 180 is continuous over it.
+
         Parameters
         ----------
         h5 : h5py.File
             Open HDF5 file with geolocationGrid
         bbox : tuple
-            (west, south, east, north) in WGS84 degrees
+            (west, south, east, north) in WGS84 degrees, in any spelling across 180 degrees
         chunk_info_a : dict or None
             Chunk info for frequencyA (has shape), None when only frequencyB is requested
         chunk_info_b : dict, optional
@@ -2695,6 +2715,7 @@ class ASF(progressbar_joblib):
             inside the swath count) or a window would be empty.
         """
         import numpy as np
+        from .utils_grid import normalize_bbox, unwrap_lon
 
         def interp(x, xp, fp):
             """Linear interpolation over increasing xp, extrapolated linearly beyond both ends."""
@@ -2708,13 +2729,16 @@ class ASF(progressbar_joblib):
             """Pixels nearest to the extreme fractional positions, clamped to [0, n)."""
             return max(0, int(np.floor(pixels.min() + 0.5))), min(n, int(np.floor(pixels.max() + 0.5)) + 1)
 
-        # Bbox format: (west, south, east, north) = (lon_min, lat_min, lon_max, lat_max)
+        # Bbox format: (west, south, east, north) = (lon_min, lat_min, lon_max, lat_max), in its canonical frame
+        bbox = normalize_bbox(bbox)
         west, south, east, north = bbox
         geo = h5['science/LSAR/RSLC/metadata/geolocationGrid']
 
         # All height layers, (n_height, n_az_geo, n_rg_geo)
-        # NISAR EPSG 4326 convention: coordinateX = longitude, coordinateY = latitude
+        # NISAR EPSG 4326 convention: coordinateX = longitude, coordinateY = latitude; the longitudes (-180..180) within
+        # 180 degrees of the bbox centre, continuous over 180 for a scene across it
         lon = geo['coordinateX'][:]
+        lon = unwrap_lon(lon, 0.5 * (west + east)).astype(lon.dtype, copy=False)
         lat = geo['coordinateY'][:]
         n_layers, n_az_geo, n_rg_geo = lon.shape
 
@@ -3922,11 +3946,14 @@ class ASF(progressbar_joblib):
         of the bbox centre; the transform takes the zone of the centroid of the stored footprint, so the prefixes of the
         window's first and last lines are read (JAXA's lon/lat of their first, mid and last pixel) and, when their span
         reaches another UTM zone or hemisphere, the window is computed again over the grids of all those zones (once).
+        The bbox is taken in any spelling across 180 degrees and normalized first (utils_grid.normalize_bbox), and the
+        prefix longitudes are moved within 180 degrees of its centre (utils_grid.unwrap_lon), so the lines of a scene
+        across 180 span the zones on both sides of it (32760 and 32701 at 17 S), not the whole globe.
 
         Parameters
         ----------
         bbox : tuple
-            (west, south, east, north) in WGS84 degrees.
+            (west, south, east, north) in WGS84 degrees, in any spelling across 180 degrees.
         orbit : dict
             The LED orbit (utils_alos2_orbit.led_orbit).
         image : dict
@@ -3961,12 +3988,16 @@ class ASF(progressbar_joblib):
         import numpy as np
         from .utils_alos2_orbit import bbox_window
         from .utils_alos2_ceos import prefix_lonlat
-        from .utils_grid import get_utm_epsg, transform_region
+        from .utils_grid import get_utm_epsg, transform_region, normalize_bbox, unwrap_lon
+
+        # the bbox in its canonical frame
+        bbox = normalize_bbox(bbox)
 
         def span_zones(window):
             """The UTM EPSG codes of every zone and hemisphere between the minimum and maximum of JAXA's lon/lat of the
             first, mid and last pixel of the window's first and last lines (one prefix read each): the span of the stored
-            footprint, which holds its centroid.
+            footprint, which holds its centroid. The longitudes are taken within 180 degrees of the bbox centre, so a
+            footprint across 180 spans the zones on both sides of it.
 
             Examples
             --------
@@ -3977,8 +4008,10 @@ class ASF(progressbar_joblib):
                 line_lon, line_lat = prefix_lonlat(prefix(line), prefix_length)
                 lon.extend(line_lon)
                 lat.extend(line_lat)
+            # JAXA's longitudes (-180..180) in the bbox's frame, continuous over 180
+            lon = unwrap_lon(np.asarray(lon, dtype=float), 0.5 * (bbox[0] + bbox[2]))
             # a longitude every 6 degrees from the west end, and the east end: one in every zone between
-            lons = np.r_[np.arange(min(lon), max(lon), 6.0), max(lon)]
+            lons = np.r_[np.arange(lon.min(), lon.max(), 6.0), lon.max()]
             return {get_utm_epsg(y, x) for y in (min(lat), max(lat)) for x in lons}
 
         # the transform's UTM grid of the bbox: first in the zone of the bbox centre, then (once) in every zone the stored
@@ -4376,7 +4409,8 @@ class ASF(progressbar_joblib):
             The requested polarizations; those the product lacks get a WARNING and are skipped (ASF._alos1_pols).
             None: every one the product has.
         bbox : tuple or None
-            (west, south, east, north) in WGS84 degrees: only the lines of the image that the transform's UTM grid of
+            (west, south, east, north) in WGS84 degrees, in any spelling across 180 degrees (normalized first,
+            utils_grid.normalize_bbox): only the lines of the image that the transform's UTM grid of
             the bbox reaches at any height from -500 to 9000 m are stored, rounded outward to multiples of
             _ALOS2_LINE_BLOCK lines (512) and ending at the image's last line at most: the rule of ALOS-2
             (ASF._crop_window), with the image's Doppler centroid of the LED (ALOS-1 L1.1 is not zero-Doppler) and the
@@ -4384,7 +4418,8 @@ class ASF(progressbar_joblib):
             from its start). A raw (L1.0) frame keeps the lines whose own time tags (the line headers) fall in the time
             span of utils_alos2_orbit.raw_window: the beam-centre times of the transform's region
             (utils_grid.transform_region of the bbox in every UTM zone of the frame's longitude span, the catalog
-            footprint: the raw line prefixes hold no ground coordinates) at the beam-centre Doppler of the raw leader
+            footprint with its longitudes within 180 degrees of the bbox centre: the raw line prefixes hold no ground
+            coordinates) at the beam-centre Doppler of the raw leader
             file's own yaw and orbit (utils_alos2_orbit.raw_doppler: the raw leader files hold no Doppler centroid),
             widened on each side by half the synthetic aperture and by the margin of the frame's steering state, from
             JAXA's yaw steering mode flag of the leader file (utils_alos2_orbit.raw_margin: ALOS1_DOPPLER_MARGIN steered,
@@ -4443,9 +4478,12 @@ class ASF(progressbar_joblib):
         from .utils_alos2_orbit import (led_orbit, led_sampling_rate, led_attitude, raw_doppler, raw_margin, raw_window,
                                         _record, _field, ALOS1_FRAME_END_SLACK)
         from .utils_alos2_ceos import image_info, write_crop, select_lines, crop_lines, DESCRIPTOR, PREFIX_ALOS1
-        from .utils_grid import get_utm_epsg, transform_region
+        from .utils_grid import get_utm_epsg, transform_region, normalize_bbox, unwrap_lon
 
         products = {i: ASF._alos1_parse(i) for i in dict.fromkeys(ids)}
+        # the bbox in its canonical frame (any spelling across 180 degrees)
+        if bbox is not None:
+            bbox = normalize_bbox(bbox)
 
         # the catalog entries (a product missing from the catalog raises there, before any product is downloaded)
         if catalog is None:
@@ -4573,7 +4611,11 @@ class ASF(progressbar_joblib):
                 # zone of the focused image's footprint is one of them
                 if not footprint:
                     raise ValueError(f"ALOS-1 product {fileID}: the catalog gives no footprint")
-                west, south, east, north = shapely.geometry.shape(footprint).bounds
+                # the catalog footprint's longitudes in the bbox's frame (the catalog wraps a footprint across 180)
+                points = shapely.get_coordinates(shapely.geometry.shape(footprint))
+                lons = unwrap_lon(points[:, 0], 0.5 * (bbox[0] + bbox[2]))
+                west, east = float(lons.min()), float(lons.max())
+                south, north = float(points[:, 1].min()), float(points[:, 1].max())
                 epsgs = {get_utm_epsg(y, x) for y in (south, north) for x in np.r_[np.arange(west, east, 6.0), east]}
                 # the time span of the echoes of the region; the lines are selected by their own time tags while the
                 # first image streams (below), so the line rate of the frame (a PLR frame's lines come at half its
@@ -5200,22 +5242,29 @@ class ASF(progressbar_joblib):
         track by the measured reach of the subswaths beyond the start and end edges of the scene polygon. The work is
         done in the tangent plane at the scene centre (WGS84), so it holds near the poles and across the antimeridian.
         A catalog polygon that is not a scene outline (its sides or angles out of the measured ranges, or not 4 corners)
-        lists all 5 subswaths without the AOI filter, with one WARNING naming the fileID.
+        lists all 5 subswaths without the AOI filter, with one WARNING naming the fileID. The AOI is read first by
+        utils_grid.normalize_geometry: in -180..180 as given, so an AOI across 180 is written with continuous longitudes
+        (179.6..180.4 or -180.4..-179.6) or as a MultiPolygon split at 180, and a single polygon whose vertices jump
+        across 180 is refused. A catalog polygon across 180 is measured in the tangent plane, so its vertices may be
+        continuous or on both sides of 180.
 
         Parameters
         ----------
         features : list of dict
             The GeoJSON features of ALOS-2 scenes as the catalog returns them (properties with fileID, Polygon geometry).
         geometry : shapely geometry
-            The AOI in longitude and latitude (degrees).
+            The AOI in longitude and latitude (degrees): in -180..180, in continuous longitudes, or a MultiPolygon split
+            at 180 (utils_grid.normalize_geometry).
 
         Returns
         -------
         geopandas.GeoDataFrame
             One row per kept subswath, in scene order and then F1..F5: the scene's catalog properties, `subswath`
             ('F1'..'F5'), `sceneName` = `<fileID>-F<n>` (the ID ASF.download takes), `fileID` unchanged, and the
-            subswath footprint as geometry (the scene polygon for a scene listed without the AOI filter). Footprint
-            longitudes are kept continuous around the scene centre, so near the antimeridian they may pass 180 or -180.
+            subswath footprint as geometry (the scene polygon of the catalog, unchanged, for a scene listed without the
+            AOI filter). The subswath footprints are in the AOI's frame: their longitudes within 180 degrees of the
+            AOI centre (utils_grid.unwrap_lon), so for an AOI across 180 (the frame 0..360) they are continuous over
+            180, and near the antimeridian they may pass 180 or -180.
 
         Examples
         --------
@@ -5229,9 +5278,13 @@ class ASF(progressbar_joblib):
         import numpy as np
         import shapely
         import geopandas as gpd
+        from .utils_grid import normalize_geometry, unwrap_lon
 
         a, e2 = 6378137.0, 6.69437999014e-3
         table = _ALOS2_FOOTPRINT
+        # the AOI in its canonical frame; the footprints computed here go to the frame of its centre
+        geometry = normalize_geometry(geometry)
+        around = 0.5 * (geometry.bounds[0] + geometry.bounds[2])
 
         def ecef(lonlat):
             """WGS84 ECEF (m) of longitude/latitude points (degrees) at h = 0, shape (n, 3)."""
@@ -5262,7 +5315,7 @@ class ASF(progressbar_joblib):
 
         def to_lonlat(points, origin, east, north, up, lon0):
             """Longitude/latitude of tangent-plane points: the ellipsoid point (h = 0) on the plane normal through each,
-            the inverse of to_plane; longitudes continuous around lon0."""
+            the inverse of to_plane; longitudes within 180 degrees of lon0."""
             q = origin + 1000.0 * (points[:, :1] * east + points[:, 1:2] * north)
             w = np.array([1 / a ** 2, 1 / a ** 2, 1 / (a ** 2 * (1 - e2))])
             qa, qb, qc = (up * up * w).sum(), (q * up * w).sum(axis=1), (q * q * w).sum(axis=1) - 1
@@ -5273,7 +5326,7 @@ class ASF(progressbar_joblib):
             r = q + s[:, None] * up
             lon = np.degrees(np.arctan2(r[:, 1], r[:, 0]))
             lat = np.degrees(np.arctan2(r[:, 2], (1 - e2) * np.hypot(r[:, 0], r[:, 1])))
-            lon = lon0 + (lon - lon0 + 180.0) % 360.0 - 180.0
+            lon = unwrap_lon(lon, lon0)
             return np.stack([lon, lat], axis=1)
 
         def unit(v):
@@ -5301,7 +5354,7 @@ class ASF(progressbar_joblib):
             if corners is not None and m is not None:
                 xyz = ecef(corners)
                 origin = xyz.mean(axis=0)
-                east, north, up, lon0 = plane(origin)
+                east, north, up, _ = plane(origin)
                 c = to_plane(corners, origin, east, north)
                 sides = [c[(k + 1) % 4] - c[k] for k in range(4)]
                 lengths = [float(np.linalg.norm(s)) for s in sides]
@@ -5343,7 +5396,7 @@ class ASF(progressbar_joblib):
                         for k, other in ((0, 3), (1, 2), (2, 1), (3, 0)):
                             selection[k] = selection[k] + along * unit(outline[k] - outline[other])
                         if aoi_plane.intersects(shapely.geometry.Polygon(selection)):
-                            lonlat = to_lonlat(np.array(outline), origin, east, north, up, lon0)
+                            lonlat = to_lonlat(np.array(outline), origin, east, north, up, around)
                             footprints[name] = shapely.geometry.polygon.orient(shapely.geometry.Polygon(lonlat), sign=1.0)
                 else:
                     corners = None
@@ -5504,10 +5557,19 @@ class ASF(progressbar_joblib):
         are ranked by the config PR (production) above any other (such as UR, urgent response), then the five digits of
         the CRID as a number (P05036 > P05023 > X05010 > X05009), then the product counter as a number.
 
+        An AOI across 180 degrees of longitude is taken as utils_grid.normalize_geometry takes it (continuous longitudes
+        past 180 or below -180, or a MultiPolygon split at 180) and normalized first. The catalog reads a polygon across
+        180 the long way round (one polygon or a MULTIPOLYGON), so a crossing AOI is searched as two requests, the part
+        west of 180 and the part east of it moved into -180..180, and their rows are merged by fileID (the row of the
+        west part first). The rows are the catalog's as it returns them, their footprints unchanged in the catalog's
+        longitudes: ASF clips the footprint of a Sentinel-1 burst that crosses 180 at 180 (its west part only). The
+        ALOS-2 subswath footprints, which are computed here, are in the AOI's frame (ASF._alos2_subswath_rows).
+
         Parameters
         ----------
         geometry : shapely geometry, geopandas.GeoDataFrame or geopandas.GeoSeries
-            The AOI in longitude and latitude; a closed LineString is taken as its Polygon.
+            The AOI in longitude and latitude; across 180 degrees, continuous longitudes or a MultiPolygon split at
+            180 (a polygon whose vertices jump across 180 is refused); a closed LineString is taken as its Polygon.
         startTime, stopTime : str, optional
             The time interval; a date 'YYYY-MM-DD' covers the whole day.
         flightDirection : str, optional
@@ -5540,8 +5602,9 @@ class ASF(progressbar_joblib):
         Raises
         ------
         ValueError
-            For a platform list that names ALOS-2 or ALOS and other platforms, or an ALOS search with processingLevel
-            None or naming both 'L1.0' and 'L1.1'.
+            For a platform list that names ALOS-2 or ALOS and other platforms, an ALOS search with processingLevel
+            None or naming both 'L1.0' and 'L1.1', or an AOI that normalize_geometry refuses (a pole inside, wider than
+            180 degrees).
 
         Examples
         --------
@@ -5551,6 +5614,8 @@ class ASF(progressbar_joblib):
         """
         import geopandas as gpd
         import shapely
+        from shapely import affinity
+        from .utils_grid import normalize_geometry
 
         # cover defined time interval
         if len(startTime)==10:
@@ -5563,16 +5628,29 @@ class ASF(progressbar_joblib):
         elif flightDirection == 'A':
             flightDirection = 'ASCENDING'
 
-        # convert to a single geometry
+        # convert to a single geometry, its rows first moved into one frame across 180 degrees
         if isinstance(geometry, (gpd.GeoDataFrame, gpd.GeoSeries)):
-            geometry = geometry.geometry.union_all()
+            geometry = normalize_geometry(geometry).geometry.union_all()
         # convert closed linestring to polygon
         if geometry.geom_type == 'LineString' and geometry.coords[0] == geometry.coords[-1]:
             geometry = shapely.geometry.Polygon(geometry.coords)
+        # any spelling across 180 degrees into the AOI's canonical frame (0..360 when it crosses 180)
+        geometry = normalize_geometry(geometry)
         if geometry.geom_type == 'Polygon':
             # force counterclockwise orientation.
             geometry = shapely.geometry.polygon.orient(geometry, sign=1.0)
         #print ('wkt', geometry.wkt)
+        # the catalog requests: the AOI itself, or for an AOI across 180 its part west of 180 and its part east of 180
+        # moved into -180..180 (the catalog reads one polygon or a MULTIPOLYGON across 180 the long way round)
+        west, south, east, north = geometry.bounds
+        if east > 180.0:
+            parts = [geometry.intersection(shapely.geometry.box(west, south, 180.0, north)),
+                     affinity.translate(geometry.intersection(shapely.geometry.box(180.0, south, east, north)),
+                                        xoff=-360.0)]
+            parts = [shapely.geometry.polygon.orient(p, sign=1.0) if p.geom_type == 'Polygon' else p
+                     for p in parts if not p.is_empty]
+        else:
+            parts = [geometry]
 
         # one platform name, a comma-separated string or a list; the catalog takes several as a comma-separated string
         from .utils_S1 import S1_PLATFORMS, platform_names
@@ -5608,21 +5686,28 @@ class ASF(progressbar_joblib):
 
         # search bursts; the ALOS-2 and ALOS-1 polarizations are filtered on the rows (the catalog's 'HH+HV' filter
         # returns no ALOS-2 product; for ALOS-1 it matches the whole value)
-        results = asf_search.search(
+        requests = [[product.geojson() for product in asf_search.search(
             start=startTime,
             end=stopTime,
             flightDirection=flightDirection,
-            intersectsWith=geometry.wkt,
+            intersectsWith=part.wkt,
             platform=','.join(names) if names else platform,
             processingLevel=processingLevel,
             polarization=None if (alos2 or alos1) else polarization,
             beamMode=beamMode,
-        )
+        )] for part in parts]
+        if len(requests) == 1:
+            features = requests[0]
+        else:
+            # the rows of both parts merged by fileID, unchanged (a product on 180 is listed by both)
+            merged = {}
+            for feature in (f for request in requests for f in request):
+                merged.setdefault(feature['properties'].get('fileID'), feature)
+            features = list(merged.values())
         if alos1:
-            return ASF._alos1_rows([product.geojson() for product in results], polarization)
+            return ASF._alos1_rows(features, polarization)
         if alos2:
             import re
-            features = [product.geojson() for product in results]
             # the products ASF.download takes: the 5-subswath ScanSAR products in HH (WBS) and HH+HV (WBD)
             supported = [f for f in features
                          if re.match(r'^ALOS2\d{9}-\d{6}-(WBD|WBS)[RL]1\.1__[AD]$', f['properties'].get('fileID') or '')]
@@ -5638,7 +5723,6 @@ class ASF(progressbar_joblib):
                     return requested <= {p.strip().upper() for p in pols}
                 supported = [f for f in supported if held(f)]
             return ASF._alos2_subswath_rows(supported, geometry)
-        features = [product.geojson() for product in results]
         # NISAR: per acquisition the most recent production product (the versions are written to the same file)
         if names and all(name.upper() == 'NISAR' for name in names):
             features = ASF._nisar_latest(features)

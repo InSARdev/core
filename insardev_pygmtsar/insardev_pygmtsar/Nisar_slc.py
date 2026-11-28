@@ -24,6 +24,9 @@ class Nisar_slc(Satellite):
         """
         Scan directory for Nisar RSLC HDF5 files and build metadata DataFrame.
 
+        The record footprint (the geolocation grid's corners) is continuous in its canonical frame: -180..180, or 0..360
+        when it crosses 180.
+
         Parameters
         ----------
         datadir : str
@@ -140,6 +143,7 @@ class Nisar_slc(Satellite):
                     # Get geolocation grid for approximate footprint (WGS84 EPSG:4326)
                     import numpy as np
                     from shapely.geometry import Polygon
+                    from insardev_toolkit.utils_grid import footprint_window, normalize_geometry
                     geoloc = f['science/LSAR/RSLC/metadata/geolocationGrid']
                     # coordinateX = longitude, coordinateY = latitude (EPSG 4326)
                     # Shape: (height_layers, azimuth, range) - use first height layer
@@ -154,7 +158,8 @@ class Nisar_slc(Satellite):
                         (lons[-1, 0], lats[-1, 0]),    # bottom-left
                         (lons[0, 0], lats[0, 0]),      # close polygon
                     ]
-                    geometry = Polygon(corners)
+                    # corner longitudes in -180..180: a footprint across 180 is read in 0..360, where it does not wrap
+                    geometry = normalize_geometry(footprint_window(Polygon(corners)))
 
                     # Create scene ID: track_frame
                     scene_id = f'{track:03d}_{frame:03d}'

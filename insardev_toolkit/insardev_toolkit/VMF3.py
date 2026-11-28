@@ -334,6 +334,8 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
 
         Each scene takes its two bracketing 6-hour epochs, and a tile file that exists is kept. A VRT that lists every item means all done: None at once.
 
+        A scene footprint (the geometry of a DataFrame or .df row) is read in the window, -180..180 or 0..360, in which it does not wrap (utils_grid.footprint_window): a catalogue footprint across 180, its vertices on both sides of 180, is one footprint across 180; the rows are not changed. The geometry= given with scene names is the user's area, an AOI, read by utils_grid.normalize_geometry alone: in -180..180 as given, so an area across 180 is written with continuous longitudes (179.6..180.4) or as a MultiPolygon split at 180. The extent is taken in its canonical frame, so a scene across 180 gives the tiles on both sides of 180, never the whole width. A footprint or an area with a pole inside or wider than 180 degrees raises ValueError.
+
         Parameters
         ----------
         basedir : str - The download folder.
@@ -361,10 +363,13 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
         import numpy as np
         from .HTTP import NotFound
         from .utils_epochs import bracket, tile_cells, store
+        from .utils_grid import footprint_window, normalize_geometry
 
         if product not in self.products:
             raise ValueError(f'ERROR: VMF3 product must be one of {", ".join(self.products)}, got {product!r}')
-        if isinstance(scenes, pd.DataFrame) or hasattr(scenes, 'df'):
+        # scene footprints (DataFrame or .df rows), or the user's area given with scene names
+        footprints = isinstance(scenes, pd.DataFrame) or hasattr(scenes, 'df')
+        if footprints:
             df = scenes if isinstance(scenes, pd.DataFrame) else scenes.df
             if not {'startTime', 'geometry'} <= set(df.columns):
                 raise ValueError('ERROR: the scenes need startTime and geometry columns')
@@ -387,7 +392,9 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
         for start, geom in pairs:
             if getattr(geom, 'bounds', None) is None:
                 raise ValueError('ERROR: a scene has no geometry')
-            west, south, east, north = geom.bounds
+            # a footprint in its no-wrap window, then the extent in the canonical frame: a scene across 180 spans
+            # 179.6 .. 180.4, not -179.6 .. 179.6
+            west, south, east, north = normalize_geometry(footprint_window(geom) if footprints else geom).bounds
             tiles = tile_cells(west, south, east, north, origin=0.5)
             for epoch in bracket(start, 6):
                 rows.update((epoch, lon0, lat0) for lon0, lat0 in tiles)

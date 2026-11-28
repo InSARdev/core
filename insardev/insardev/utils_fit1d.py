@@ -4613,7 +4613,9 @@ def _fit3d_union(self, threshold, window, cell, baseline, level,
         for _ds in self.values():
             for _v in _ds.data_vars:
                 if _ds[_v].dtype.kind == 'c' and 'y' in _ds[_v].dims and 'date' in _ds[_v].dims:
-                    union_check(_ds[_v].chunksizes.get('date', ()), 'fit1d_network')
+                    # the grid's own chunks: DataArray.chunksizes reads its coordinates too and raises on a per-date dask
+                    # coordinate of other chunks (CHUNKCOORD)
+                    union_check(_ds[_v].variable.chunksizes.get('date', ()), 'fit1d_network')
     _s = _fit3d_scan(self, threshold, window, cell, baseline, level,
                           max_dh, max_dv, step_dh, step_dv, max_seasonal,
                           consensus, err_dh, err_dv, iterations, debug,

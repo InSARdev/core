@@ -645,6 +645,9 @@ class Nisar_transform(Nisar_align):
         bbox : list | tuple | None, optional
             Bounding box [lon_min, lat_min, lon_max, lat_max] in WGS84 to crop
             output grid. Useful when input data was downloaded for a subregion.
+            Across 180 degrees any spelling gives the same result: continuous longitudes (179.6..180.4 or -180.4..-179.6)
+            or the wrapped form (west > east, 179.6..-179.6); it is read once in its canonical frame
+            (insardev_toolkit.utils_grid.normalize_bbox).
         overwrite : bool, optional
             Overwrite existing results. Default True (it was False before): a completed target is removed and
             processed again, with a NOTE; overwrite=False keeps the completed target.
@@ -684,6 +687,11 @@ class Nisar_transform(Nisar_align):
         if epsg is not None and not isinstance(epsg, str) and epsg == 0:
             raise ValueError("ERROR: epsg=0 (radar coordinates) is not supported, geocoding is always enabled. "
                              "Use epsg='auto' (default) or an explicit EPSG code.")
+
+        # the bbox in its canonical frame, once (-180..180, or 0..360 across 180; any spelling, wrapped west > east too)
+        if bbox is not None:
+            from insardev_toolkit.utils_grid import normalize_bbox
+            bbox = normalize_bbox(bbox)
 
         # Validate reference_height vs remove_topo_phase
         if remove_topo_phase and reference_height is not None:

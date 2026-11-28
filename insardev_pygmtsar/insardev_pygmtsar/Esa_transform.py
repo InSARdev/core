@@ -1,0 +1,145 @@
+# ----------------------------------------------------------------------------
+# insardev_pygmtsar
+#
+# This file is part of the InSARdev project: https://github.com/AlexeyPechnikov/InSARdev
+#
+# Copyright (c) 2026, Alexey Pechnikov
+#
+# See the LICENSE file in the insardev_pygmtsar directory for license terms.
+# ----------------------------------------------------------------------------
+from .Stripmap_transform import Stripmap_transform
+from .Esa_align import Esa_align
+
+
+class Esa_transform(Stripmap_transform, Esa_align):
+    """
+    Envisat-format transform: the zero-Doppler IMS SLC geocoded as stripmap, demodulated about the date's Doppler centroid for
+    the interpolation.
+
+    The stripmap transform (Stripmap_transform) with the Envisat-format hooks and the default resolution of its transform.
+    """
+
+    # value = int16 x 0.25 (measured, unit E0 of the SLC preprocessor plan, item 3, by the ALOS-2 rule: the round scale whose
+    # clipped fraction of |I| or |Q| is well below 1e-5; it clips at most 3.6e-6 of the samples (Naples) and 0 at Wells, and
+    # puts the median amplitude at 206-526 quanta; the source is int16 with a quantum of 1)
+    _int16_scale = 0.25
+    # the stack attributes: pathNumber from the PRM key 'track', the band; the mission is set by the mission class
+    _path_attr = 'track'
+    _band = 'C'
+    _mission: str
+
+    def transform(self,
+                  target: str,
+                  ref: str,
+                  epsg: str | int | None = 'auto',
+                  resolution: tuple[int, int] = (4, 16),
+                  chunk: tuple[int, int] | None = None,
+                  remove_topo_phase: bool = True,
+                  remove_tidal_phase: bool = True,
+                  reference_height: float | None = None,
+                  dem_vertical_accuracy: float = 0.5,
+                  alignment_spacing: float = 12.0 / 3600,
+                  xcorr: tuple | int | None = (256, 256),
+                  bbox: list | tuple | None = None,
+                  overwrite: bool = True,
+                  append: bool = False,
+                  n_jobs: int | None = None,
+                  scheduler: str | None = None,
+                  tmpdir: str | None = None,
+                  debug: bool = False):
+        """
+        Transform Envisat ASAR IMS or ERS-1 / ERS-2 SAR IMS SLC data to geographic coordinates.
+
+        The image of a date is focused at zero Doppler (utils_esa): each output pixel is mapped into it by the zero-Doppler
+        geometry of the embedded precise orbit, and the SLC is demodulated about the date's ADS Doppler centroid at mid swath
+        for the interpolation (_doppler_centroid; Envisat -0.39 cycles per line at Naples, +0.10 at Wells; ERS +0.06 .. +0.24
+        at Wells, and +3.87 on the ERS-2 date of 2002-01-21, after the gyroscope failures, whose ADS centroid carries its
+        ambiguity number). No GMTSAR range or time bias is applied (decision D-H): the per-date azimuth offsets of the image
+        against its zero-Doppler geometry, measured at -2.78 .. +0.18 line between Envisat dates and up to 18.4 lines between
+        ERS dates, are absorbed by the rank-1 xcorr shift. The stack attribute 'mission' is the record's own (ENVISAT, ERS-1
+        or ERS-2). The closest-approach search of
+        the baselines uses half the record's own duration (a crop does not carry its scene's duration; decision D3), as a
+        Sentinel-1 burst.
+
+        What cannot be used is skipped with a NOTE, as Sentinel-1 skips a burst (scene and crop footprints vary between
+        dates): a scene whose reference misses the bbox (its footprint or its output grid) is skipped; a repeat date too
+        little overlapping the reference to align (fewer accepted xcorr patches than the fit needs) is skipped, nothing of it
+        written; a date with no valid output cell in the bbox (its radar data is NaN there) is removed; a scene with no date
+        left is removed. Raises ValueError if no scene is left.
+
+        Parameters
+        ----------
+        target : str
+            The output directory where the results are saved.
+        ref : str
+            The reference scene date (YYYY-MM-DD).
+        epsg : str|int|None, optional
+            The EPSG code to use for the output data. Use 'auto' for automatic.
+            With None, each scene uses the UTM zone of its own centroid.
+            Geocoding is always enabled: epsg=0 (radar coordinates) is not supported and raises ValueError.
+        resolution : tuple[int, int], optional
+            The resolution to use in meters per pixel (y, x). Default (4, 16) (decision D-D): Envisat's azimuth pixel spacing
+            is 4.045 m (ground speed 6,685 m/s over the PRF 1,652.4 Hz) and the IS2 ground range 23.9 m at near, 19.8 m at
+            mid and 17.5 m at far swath (slant range spacing 7.80 m at 19.21 MHz range sampling, incidence 19.0 .. 26.5 deg);
+            ERS's 3.98 m (6,682 m/s over 1,679.9 Hz) and 23.3, 19.7 and 17.6 m (7.90 m at 18.96 MHz, incidence 19.3 .. 26.4
+            deg at the tie points of the ERS products, which lie at 0 m); from the headers and the embedded orbits of
+            raw/esa_envisat_wells and raw/esa_ers_wells, at the terrain height 1,900 m. A multiple of 4 m as the grids of
+            the other missions.
+        chunk : None, optional
+            Not used, kept for backward compatibility (a WARNING is printed when it is set). The stored chunks
+            are those of the S1 rule and a worker processes 2 x 2 of them; rechunk a loaded stack with chunk2d().
+        remove_topo_phase : bool, optional
+            Remove the topographic phase from SLC data for interferometric processing. Set to False
+            when creating a DEM from interferograms so the topo phase remains: the flat-earth phase of the
+            WGS84 ellipsoid at reference_height (and the tide) is removed instead, like Sentinel-1.
+        remove_tidal_phase : bool, optional
+            Remove solid Earth tidal displacement phase.
+        reference_height : float or None, optional
+            Reference height (meters above WGS84 ellipsoid) for flat-earth phase removal.
+            All scenes use this same value.
+            Set to the elevation of your area of interest for best precision and fewer fringes.
+            Default is None (sea level, i.e. 0). Only used when remove_topo_phase=False.
+            Raises ValueError if set when remove_topo_phase=True.
+        dem_vertical_accuracy : float, optional
+            The DEM vertical accuracy in meters.
+        alignment_spacing : float, optional
+            The alignment spacing in decimal degrees.
+        xcorr : tuple | int | None, optional
+            Xcorr window (square patch) in pixels, as (height, width) or one int; the height sets the size.
+            Default (256, 256). The grid covers the whole reference crop, every other window on each axis; each
+            accepted patch is re-centred 3 times, and a patch whose re-centring stops early is skipped. The correction
+            is a constant shift (rank 1). When that area is too small for the window (fewer than 8 accepted patches), the
+            date is skipped with a NOTE; a smaller window, e.g. xcorr=192 or xcorr=128, may keep it. None disables the
+            refinement: the geometry alone.
+        bbox : list | tuple | None, optional
+            Bounding box [lon_min, lat_min, lon_max, lat_max] in WGS84 to crop
+            output grid. Useful when input data was downloaded for a subregion.
+        overwrite : bool, optional
+            Overwrite existing results. Default True: a completed target is removed and processed again, with a NOTE;
+            overwrite=False keeps the completed target.
+        append : bool, optional
+            Append new scenes to existing results. Requires overwrite=True: the existing target is kept and extended
+            (the consolidated zarr.json is written again). With overwrite=False an existing target is never modified and
+            the call skips it, with or without append.
+        n_jobs : int, optional
+            Number of parallel workers of every internal step: the geocoding tiles, the alignment
+            (SAT_llt2rat and xcorr) and the SLC chunks. None or -1 (default): all cores.
+            Each chunk worker holds one processing chunk of every polarization, 2 x 2 zarr chunks of at most 32 MiB of
+            complex64 each (the S1 rule): lower n_jobs to use less RAM.
+        scheduler : str, optional
+            Not used for Envisat and ERS (kept for API compatibility).
+        tmpdir : str, optional
+            Not used for Envisat and ERS (kept for API compatibility).
+        debug : bool, optional
+            Whether to print debug information.
+
+        Examples
+        --------
+        >>> envisat.transform('stack', ref='2007-08-13')
+        >>> ers.transform('stack', ref='1995-10-29')
+        """
+        return super().transform(target, ref, resolution=resolution, epsg=epsg, chunk=chunk,
+                                 remove_topo_phase=remove_topo_phase, remove_tidal_phase=remove_tidal_phase,
+                                 reference_height=reference_height, dem_vertical_accuracy=dem_vertical_accuracy,
+                                 alignment_spacing=alignment_spacing, xcorr=xcorr, bbox=bbox, overwrite=overwrite,
+                                 append=append, n_jobs=n_jobs, scheduler=scheduler, tmpdir=tmpdir, debug=debug)

@@ -646,16 +646,18 @@ def alos2_footprint(img_path: str):
     -------
     shapely.geometry.Polygon
         Longitude, latitude of the first line's first, mid and last pixel and of the last line's last, mid and first pixel,
-        closed.
+        closed, continuous in its canonical frame (-180..180, or 0..360 when it crosses 180).
 
     Examples
     --------
     >>> alos2_footprint('129_4450_F4/AL2_129_4450_F4_20150404_HH.img').bounds
     """
     from shapely.geometry import Polygon
+    from insardev_toolkit.utils_grid import footprint_window, normalize_geometry
 
     info = alos2_image(img_path)
     prefix = alos2_prefix(img_path, [0, info['lines'] - 1])
     lon, lat = prefix['lon'], prefix['lat']
     points = [(lon[0, j], lat[0, j]) for j in (0, 1, 2)] + [(lon[1, j], lat[1, j]) for j in (2, 1, 0)]
-    return Polygon(points + [points[0]])
+    # the prefix longitudes are in -180..180: a footprint across 180 is read in 0..360, where it does not wrap
+    return normalize_geometry(footprint_window(Polygon(points + [points[0]])))

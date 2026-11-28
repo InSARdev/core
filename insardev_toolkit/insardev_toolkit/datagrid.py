@@ -384,20 +384,103 @@ class datagrid:
 
     @staticmethod
     def get_bounds(geometry, epsg=4326):
+        """
+        The bounds (west, south, east, north) of a geometry: a Shapely geometry, a GeoSeries or GeoDataFrame, an S1 or
+        Nisar object (its records .df), an Xarray object on lat/lon or on projected y/x with a CRS, or a bounds tuple.
+
+        With epsg=4326 (the default) the bounds are WGS84 longitudes and latitudes in the AOI's canonical frame
+        (utils_grid.normalize_bbox): -180..180, or 0..360 when the AOI crosses +-180. A tuple may be wrapped across 180
+        (west > east) or in 0..360. A lon/lat geometry is read by utils_grid.normalize_geometry: in -180..180 as given,
+        so an AOI across 180 is written with continuous longitudes (179.6..180.4) or as a MultiPolygon split at 180; a
+        single polygon whose vertices jump across 180 is refused. The lon/lat rows of an object's .df are the scene
+        footprints of one scan, not an AOI: the set of rows is first read in ONE window, -180..180 or 0..360, in which it
+        does not wrap (utils_grid.footprint_window), so footprints west of 180, across it (their vertices jump across
+        180, or clipped at 180) and wholly east of it (-179.x) are one set across 180; the rows of .df are not changed.
+        The lon coordinates of an Xarray object on lat/lon are
+        unwrapped about its first longitude (utils_grid.unwrap_lon). A raster on projected y/x or a GeoDataFrame or
+        GeoSeries in a projected CRS is continuous by construction: its longitude range is measured on its envelope box
+        sampled densely in the projected CRS (about 1000 points along its longest extent, so a world grid in EPSG:3857 is
+        refused as wider than 180 degrees), and every vertex of every row is unwrapped about the centre of that range, so
+        all rows lie in one frame; an empty projected GeoDataFrame or GeoSeries has no envelope and raises ValueError.
+        A lon/lat geometry in continuous longitudes is read as written, so its width is east - west of its vertices. An
+        AOI with a pole inside or wider than 180 degrees raises ValueError.
+        Another epsg gives the bounds in that CRS as they are.
+
+        Examples
+        --------
+        >>> datagrid.get_bounds((179.6, -17.0, -179.6, -16.5))
+        (179.6, -17.0, 180.4, -16.5)
+        """
         import geopandas as gpd
+        import numpy as np
         import xarray as xr
-        from shapely.geometry import Polygon
-    
-        # an S1 or Nisar object holds its records in .df, accept it as the geometry itself.
+        from shapely.geometry import Polygon, box
+        from .utils_grid import footprint_window, normalize_bbox, normalize_geometry, unwrap_lon
+
+        # WGS84 bounds: the AOI's canonical frame
+        lonlat = epsg is not None and str(epsg).upper().replace('EPSG:', '') == '4326'
+
+        def one_frame(envelope, crs, frame):
+            """The lon/lat of a projected input in one frame: PROJ gives -180..180, while a projected input is continuous
+            by construction. Its true longitude range [Lmin, Lmax] is measured on its envelope box in the projected CRS
+            (a Polygon: the corner box of a raster, the total_bounds box of a GeoSeries or GeoDataFrame), every edge cut
+            into pieces of at most 1/1000 of the largest extent (a piece at most 0.36 degree of longitude for a CRS that
+            is linear in longitude, as EPSG:3857 is: consecutive points never differ by a half turn, which would hide the
+            way round), transformed to lon/lat and unwrapped about the predecessor point along the ring; wider than 180
+            degrees raises ValueError. Every vertex of every row of frame (the input projected to lon/lat) is then
+            unwrapped about the one centre (Lmin + Lmax) / 2: it lies inside the envelope, so within 90 degrees of it.
+
+            >>> one_frame(box(*source.total_bounds), source.crs, source.to_crs(4326))
+            """
+            import shapely
+            xmin, ymin, xmax, ymax = envelope.bounds
+            if not np.all(np.isfinite([xmin, ymin, xmax, ymax])):
+                # no vertex to move
+                return frame
+            ring = envelope
+            extent = max(xmax - xmin, ymax - ymin)
+            if extent > 0.0:
+                ring = shapely.segmentize(ring, extent / 1000.0)
+            lon = shapely.get_coordinates(gpd.GeoSeries([ring], crs=crs).to_crs(4326).values)[:, 0]
+            steps = np.diff(lon)
+            lon = lon + 360.0 * np.concatenate([[0.0], np.cumsum(-np.round(steps / 360.0) * (np.abs(steps) > 180.0))])
+            lmin, lmax = float(lon.min()), float(lon.max())
+            if lmax - lmin > 180.0:
+                raise ValueError(f'ERROR: the geometry is {lmax - lmin:g} degrees wide, more than the 180 supported')
+            centre = (lmin + lmax) / 2.0
+
+            def unwrap(coords):
+                if coords.shape[0]:
+                    coords = coords.copy()
+                    coords[:, 0] = unwrap_lon(coords[:, 0], centre)
+                return coords
+            moved = shapely.transform(np.asarray(frame.geometry.values, dtype=object), unwrap)
+            if isinstance(frame, gpd.GeoSeries):
+                return gpd.GeoSeries(moved, index=frame.index, crs=frame.crs, name=frame.name)
+            out = frame.copy()
+            out[frame.geometry.name] = gpd.GeoSeries(moved, index=frame.index, crs=frame.crs)
+            return out
+
+        # an S1 or Nisar object (or a stripmap mission's scans) holds its records in .df, accept it as the geometry itself.
         # Checked on .df rather than on a to_dataframe() method, which Xarray objects have too.
         if isinstance(getattr(geometry, 'df', None), (gpd.GeoDataFrame, gpd.GeoSeries)):
-            geometry = geometry.df
-    
+            footprints = geometry.df
+            geometry = footprints
+            if lonlat and not (footprints.crs is not None and footprints.crs.is_projected):
+                # the rows are the footprints of one scan: the set is read in ONE window, -180..180 or 0..360, in which
+                # it does not wrap (utils_grid.footprint_window), moved on a copy, the rows of .df unchanged; a projected
+                # .df keeps its path
+                geometry = footprint_window(footprints)
+
         if isinstance(geometry, (xr.DataArray, xr.Dataset)) and ('lat' in geometry.dims and 'lon' in geometry.dims):
             # WGS84 coordinates expected
-            lon_start = geometry.lon.min().item()
+            lon = geometry.lon.values
+            if lonlat and lon.size:
+                # a lon axis that wraps across 180 (179.9, -180.0, ...) is continuous about its first longitude
+                lon = unwrap_lon(np.asarray(lon, dtype=np.float64).ravel(), float(np.asarray(lon).ravel()[0]))
+            lon_start = float(np.min(lon)) if lonlat else geometry.lon.min().item()
             lat_start = geometry.lat.min().item()
-            lon_end   = geometry.lon.max().item()
+            lon_end   = float(np.max(lon)) if lonlat else geometry.lon.max().item()
             lat_end   = geometry.lat.max().item()
             bounds = lon_start, lat_start, lon_end, lat_end
         elif isinstance(geometry, (xr.DataArray, xr.Dataset)):
@@ -416,27 +499,51 @@ class datagrid:
                 (xmin, ymin),
             ]
             geom = gpd.GeoDataFrame({'geometry': [Polygon(corners)]})
+            # projected x/y are lon/lat only when they were reprojected to EPSG:4326
+            projected = True
             if epsg is not None:
                 try:
                     epsg_code = int(geometry.rio.crs.to_epsg())
-                    geom = geom.set_crs(epsg_code).to_crs(epsg)
+                    source = geom.set_crs(epsg_code)
+                    geom = source.to_crs(epsg)
+                    projected = False
                 except Exception:
                     pass
+            if lonlat and not projected:
+                # the true width (the corners alone read a grid wider than 180 as a narrower one), then the corners
+                # projected to -180..180 in one frame, moved into the AOI's frame
+                geom = normalize_geometry(one_frame(Polygon(corners), source.crs, geom))
             bounds = geom.dissolve().envelope.item().bounds
+            if projected:
+                return bounds
         elif isinstance(geometry, (gpd.GeoDataFrame, gpd.GeoSeries)):
             #print ('Geometry is a GeoDataFrame')
             geom = geometry
+            projected = False
             if epsg is not None:
                 try:
                     geom = geometry.to_crs(epsg)
+                    projected = bool(geometry.crs.is_projected)
                 except:
                     pass
+            if lonlat and projected:
+                # a projected CRS: its true width, then every row in one frame
+                envelope = tuple(float(v) for v in geometry.total_bounds)
+                if not np.all(np.isfinite(envelope)):
+                    # an empty frame has no envelope
+                    raise ValueError(f'ERROR: the bbox {envelope} holds a value that is not finite')
+                geom = one_frame(box(*envelope), geometry.crs, geom)
+            if lonlat:
+                # into the canonical frame: projected rows, already in one frame, and a lon/lat geometry as
+                # normalize_geometry reads it (in -180..180 as given, continuous longitudes as written, a split joined)
+                geom = normalize_geometry(geom)
             bounds = geom.union_all().envelope.bounds if isinstance(geometry, gpd.GeoSeries) else geom.dissolve().envelope.item().bounds 
         elif isinstance(geometry, tuple):
             # geometry is already bounds
             bounds = geometry
         else:
-            bounds = geometry.bounds
+            bounds = (normalize_geometry(geometry) if lonlat else geometry).bounds
         #print ('bounds', bounds)
         #lon_start, lat_start, lon_end, lat_end
-        return bounds
+        # WGS84 bounds in the AOI's canonical frame; the refusals of normalize_bbox (a pole, a width above 180)
+        return normalize_bbox(bounds) if lonlat else bounds

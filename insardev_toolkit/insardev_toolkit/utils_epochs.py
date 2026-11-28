@@ -215,20 +215,46 @@ def tile_cells(west, south, east, north, size=1, origin=0):
     The 1-degree tiles whose interior a box touches, with corners on origin + k * size. An edge that lies on a corner
     adds no cell in that direction; west > east crosses the antimeridian.
 
+    The longitudes may be written in any spelling (utils_grid.normalize_bbox): -180..180, 0..360, a west edge below
+    -180, or the wrapped west > east. An edge outside -180..180 is moved by whole turns into it first, each edge on
+    its own, so the edges may be written up to two turns apart and the box is the narrow one, as normalize_bbox reads it:
+    a box across 180 written continuously, (179.6 .. 180.4), (-180.4 .. -179.6) or (-180.4 .. 180.4), is the wrapped
+    (179.6 .. -179.6), and (0 .. 360) is the point at 0. An edge on the antimeridian belongs to the box's side:
+    (179.3 .. -180) and (-180.7 .. -180) end at 180, (180 .. -179.3) starts at -180. The whole width is (-180 .. 180).
+
     Parameters: west, south, east, north (degrees); size (degrees, default 1); origin (whole degree for ERA5, whole
-    degree plus 0.5 for VMF3, default 0). Returns: list of (lon0, lat0), sorted by lat0 then lon0. Raises: ValueError,
-    one ERROR: line, for an origin of neither kind or bounds outside the grid.
+    degree plus 0.5 for VMF3, default 0). Returns: list of (lon0, lat0), sorted by lat0 then lon0, lon0 in the
+    grid's -180..180 corners. Raises: ValueError, one ERROR: line, for an origin of neither kind or bounds outside the
+    grid.
 
     Examples
     --------
     >>> tile_cells(10.0, 40.0, 12.0, 41.0)
     [(10, 40), (11, 40)]
+    >>> tile_cells(179.6, -17.0, 180.4, -16.5)
+    [(-180, -17), (179, -17)]
+    >>> tile_cells(-180.7, -17.0, -180.0, -16.4)
+    [(179, -17)]
+    >>> tile_cells(-180.7, -17.0, 180.7, -16.4)
+    [(-180, -17), (179, -17)]
     """
+    from .utils_grid import unwrap_lon
     frac = _origin(origin)
     if not all(math.isfinite(float(v)) for v in (west, south, east, north)):
         raise ValueError('ERROR: the bounds must be finite degrees')
     if not float(size) > 0:
         raise ValueError(f'ERROR: the cell size must be positive, got {size}')
+    # an edge outside -180..180 is moved by whole turns into [-180, 180); an edge on the antimeridian is then read on the
+    # box's side: a west edge of 180 is -180 and an east edge of -180 is 180, unless the box is a point there, so a box
+    # touching 180 makes no zero-width span
+    if not -180 <= west <= 180:
+        west = unwrap_lon(west, 0.0)
+    if not -180 <= east <= 180:
+        east = unwrap_lon(east, 0.0)
+    if west == 180 and east < 180:
+        west = -180
+    if east == -180 and west > -180:
+        east = 180
     if not (-90 <= south <= north <= 90) or not (-180 <= west <= 180 and -180 <= east <= 180):
         raise ValueError(f'ERROR: bounds {west}, {south}, {east}, {north} are outside -180..180 x -90..90, '
                          f'or south is above north')
@@ -320,9 +346,17 @@ def scene_items(scenes, source, geometry=None):
     The (epoch, tile) items of the scenes: per scene its bracketing epochs times the 1-degree tiles of its extent,
     without duplicates; corners are on the source grid.
 
+    A scene footprint (the geometry of a DataFrame or .df row) is read in the window, -180..180 or 0..360, in which it
+    does not wrap (utils_grid.footprint_window): a catalogue footprint across 180, its vertices on both sides of 180, is
+    one footprint across 180; the rows are not changed. The geometry= given with scene names is the user's area, an AOI,
+    read by utils_grid.normalize_geometry alone: in -180..180 as given, so an area across 180 is written with
+    continuous longitudes (179.6..180.4) or as a MultiPolygon split at 180. The extent is taken in its canonical frame,
+    so a scene across 180 gives the tiles on both sides of it (lon 179 and -180 on the ERA5 grid), never the whole width.
+
     Parameters: scenes (DataFrame with startTime and geometry columns, an object with a .df DataFrame, or a list of
     scene names); source (str, 'ERA5' hourly or 'VMF3' 6-hourly); geometry (shapely geometry, the area when scenes is a
-    list of names). Returns: DataFrame with columns epoch, lon, lat, one row per unique item, sorted.
+    list of names). Returns: DataFrame with columns epoch, lon, lat, one row per unique item, sorted. Raises:
+    ValueError, one ERROR: line, for a footprint or an area with a pole inside or wider than 180 degrees.
 
     Examples
     --------
@@ -330,8 +364,11 @@ def scene_items(scenes, source, geometry=None):
     >>> scene_items(['S1A_IW_SLC__1SDV_20160511T083252_20160511T083320_011063_0147A3_0001'], 'ERA5',
     ...             geometry=box(10.2, 40.2, 10.8, 40.8))
     """
+    from .utils_grid import footprint_window, normalize_geometry
     cfg = _source(source)
-    if isinstance(scenes, pd.DataFrame) or hasattr(scenes, 'df'):
+    # scene footprints (DataFrame or .df rows), or the user's area given with scene names
+    footprints = isinstance(scenes, pd.DataFrame) or hasattr(scenes, 'df')
+    if footprints:
         df = scenes if isinstance(scenes, pd.DataFrame) else scenes.df
         if not {'startTime', 'geometry'} <= set(df.columns):
             raise ValueError('ERROR: the scenes need startTime and geometry columns')
@@ -350,7 +387,9 @@ def scene_items(scenes, source, geometry=None):
     for start, geom in zip(starts, geoms):
         if getattr(geom, 'bounds', None) is None:
             raise ValueError('ERROR: a scene has no geometry')
-        west, south, east, north = geom.bounds
+        # a footprint in its no-wrap window, then the extent in the canonical frame: a scene across 180 spans
+        # 179.6 .. 180.4, not -179.6 .. 179.6
+        west, south, east, north = normalize_geometry(footprint_window(geom) if footprints else geom).bounds
         tiles = tile_cells(west, south, east, north, origin=cfg['offset'])
         for epoch in bracket(start, cfg['hours']):
             rows.update((epoch, lon0, lat0) for lon0, lat0 in tiles)

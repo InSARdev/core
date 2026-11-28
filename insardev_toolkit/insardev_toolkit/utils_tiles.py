@@ -240,7 +240,7 @@ _GDAL_TYPES = {'float32': 'Float32', 'float64': 'Float64', 'int16': 'Int16', 'ui
                'int32': 'Int32', 'uint8': 'Byte', 'int8': 'Int8'}
 
 
-def write_vrt(vrt_path, tile_paths, crs=None):
+def write_vrt(vrt_path, tile_paths, crs=None, frame=None):
     """
     Write the VRT index over NetCDF4 tiles, with paths relative to the VRT.
 
@@ -250,8 +250,29 @@ def write_vrt(vrt_path, tile_paths, crs=None):
 
     crs is the CRS of the <SRS> element, e.g. 'EPSG:4326+3855' for heights on the EGM2008 geoid, written as GDAL
     writes it (WKT with the lat/lon axes swapped to the data order); EPSG:4326 when None.
+
+    frame is the longitude frame of the index, given by its west end: -180 (the frame -180..180) or 0 (the frame
+    0..360, for an AOI across 180 degrees). Each tile is placed by whole turns so that the centre of its longitudes
+    lies in [frame, frame + 360): in the frame 0..360 a tile served west of 180 (W180, longitudes -180..-179) is
+    placed at 180..181, next to E179. The tiles themselves keep their own coordinates. The VRT records the frame by
+    its own coordinates (the GeoTransform), so the readers (crop, read_dem) take it from there. None places every
+    tile at its own coordinates.
+
+    Examples
+    --------
+    >>> write_vrt('dem.vrt', ['dem/E179.nc', 'dem/W180.nc'], crs='EPSG:4326+3855', frame=0)
     """
-    infos = sorted((tile_grid(p) for p in tile_paths), key=lambda t: (t['lat0'], t['lon0']))
+    infos = [tile_grid(p) for p in tile_paths]
+    if frame is not None:
+        if float(frame) not in (-180.0, 0.0):
+            raise ValueError(f'ERROR: the frame is -180 (-180..180) or 0 (0..360), got {frame}')
+        from .utils_grid import unwrap_lon
+        for t in infos:
+            centre = t['lon0'] + 0.5 * (t['nlon'] - 1) * t['dlon']
+            turns = round((unwrap_lon(centre, float(frame) + 180.0) - centre) / 360.0)
+            if turns != 0:
+                t['lon0'] = t['lon0'] + 360.0 * turns
+    infos = sorted(infos, key=lambda t: (t['lat0'], t['lon0']))
     if not infos:
         raise ValueError('ERROR: no tiles to index')
     a, e = infos[0]['dlon'], infos[0]['dlat']
@@ -486,9 +507,52 @@ def _index_range(coords, lo, hi):
     return int(idx[0]), int(idx[-1]) + 1
 
 
+def _lon_window(lon, lon_min, lon_max, bounds, name):
+    """
+    The longitudes (lon_min, lon_max) of a bbox moved by whole turns into the frame of a grid's ascending lon axis: the
+    west edge about the grid centre (utils_grid.unwrap_lon), the east edge at west + the width ((east - west) mod 360,
+    so a wrapped bbox west > east is read across 180).
+
+    A grid indexed in another frame, which holds the bbox on both of its ends (a grid on -180..180 for a bbox across
+    180), raises ValueError: one window of the grid cannot hold it. A bbox that only touches the meridian where the grid
+    wraps (east = 180 on a grid whose first centre is -180, or west = -180 on a grid whose last centre is 180) does not
+    cross it: it holds data at one end only and is read as it is.
+
+    Examples
+    --------
+    >>> _lon_window(np.arange(179.005, 181.0, 0.01), -180.4, -179.6, bounds, 'the grid')
+    """
+    from .utils_grid import unwrap_lon
+    lon_min, lon_max = float(lon_min), float(lon_max)
+    if lon.size == 0:
+        return lon_min, lon_max
+    width = (lon_max - lon_min) % 360.0
+    west = unwrap_lon(lon_min, 0.5 * (float(lon[0]) + float(lon[-1])))
+    # the east edge by whole turns only, so a bbox already in the grid's frame keeps its bits
+    east = lon_max + 360.0 * round((west + width - lon_max) / 360.0)
+    tol = 1e-6 * abs(float(lon[1] - lon[0])) if lon.size > 1 else 0.0
+    # the far end must pass the meridian where the grid wraps (a bbox ending on it only touches it)
+    if (east > lon[-1] + tol and east - 360.0 > lon[0] + tol) or (west < lon[0] - tol and west + 360.0 < lon[-1] - tol):
+        raise ValueError(f'ERROR: {name} (lon {float(lon[0]):g}..{float(lon[-1]):g}) holds the bounds {tuple(bounds)} '
+                         f'on both of its ends: it is indexed in another longitude frame, download the tiles again '
+                         f'for these bounds')
+    return west, east
+
+
 def crop(da, bounds):
-    """Crop a DataArray on (lat, lon) to (lon_min, lat_min, lon_max, lat_max) by the rule of _index_range()."""
+    """
+    Crop a DataArray on (lat, lon) to (lon_min, lat_min, lon_max, lat_max) by the rule of _index_range().
+
+    The longitudes of the bounds are moved by whole turns into the grid's frame first (a bbox in 0..360, below -180 or
+    wrapped across 180 is read on a grid in either frame); the crop keeps the grid's own coordinates. A grid in another
+    frame that holds the bounds on both of its ends raises ValueError (_lon_window).
+
+    Examples
+    --------
+    >>> crop(open_dem('dem.vrt'), (179.6, -17.0, 180.4, -16.5))
+    """
     lon_min, lat_min, lon_max, lat_max = bounds
+    lon_min, lon_max = _lon_window(da.lon.values, lon_min, lon_max, bounds, 'the grid')
     rows = _index_range(da.lat.values, lat_min, lat_max)
     cols = _index_range(da.lon.values, lon_min, lon_max)
     if rows is None or cols is None:
@@ -505,21 +569,29 @@ def read_dem(path, bounds=None, stride=1):
     path : str
         NetCDF4 grid (.nc, .netcdf, .grd) or VRT of NetCDF4 tiles (.vrt).
     bounds : tuple, optional
-        (lon_min, lat_min, lon_max, lat_max). The whole grid when None.
+        (lon_min, lat_min, lon_max, lat_max). The whole grid when None. The longitudes are moved by whole turns into
+        the grid's frame first (a bbox in 0..360, below -180 or wrapped across 180 is read on a grid in either frame).
     stride : int, optional
         Keep every stride-th pixel on both axes, starting from the first selected one. Default 1.
 
     Returns
     -------
     tuple or None
-        (values float32, lat, lon) with both coordinates ascending, or None when the bounds miss the grid. The
-        cells of a VRT that no tile covers read as NaN.
+        (values float32, lat, lon) with both coordinates ascending, lon in the grid's frame, or None when the bounds
+        miss the grid. The cells of a VRT that no tile covers read as NaN.
+
+    Raises
+    ------
+    ValueError
+        A grid in another longitude frame that holds the bounds on both of its ends (a grid on -180..180 for a bbox
+        across 180): download the tiles again for the bounds.
     """
     grid = open_grid(path)
     if bounds is None:
         rows, cols = (0, grid.lat.size), (0, grid.lon.size)
     else:
         lon_min, lat_min, lon_max, lat_max = bounds
+        lon_min, lon_max = _lon_window(grid.lon, lon_min, lon_max, bounds, path)
         rows = _index_range(grid.lat, lat_min, lat_max)
         cols = _index_range(grid.lon, lon_min, lon_max)
         if rows is None or cols is None:

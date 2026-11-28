@@ -518,6 +518,77 @@ def product_image(header):
             'prf': 1.0 / main['line_time_interval'], 'near_range': 0.5 * _C * main['near_range_time'], 'date': str(day)}
 
 
+def bbox_extent(orbit, image, sampling_rate, bbox, heights=(-500.0, 9000.0), clip=True):
+    """
+    The extent of a bbox on a product's zero-Doppler geometry: the lines and the range samples it spans.
+
+    The bbox is mapped as ``utils_alos2_orbit.bbox_window`` maps it: its outline (each side sampled at 33 points, 128
+    points closed, ``utils_alos2_orbit._outline``) by ``geo2rdr`` at zero Doppler on 20 height layers between
+    ``heights`` into (range sample, line) of the image. Per layer the polygon, intersected with the image frame when
+    ``clip``, gives the height of its bounds in lines and their width in range samples; the extent is the largest of each
+    over the layers. The bbox is taken in any spelling across 180 degrees and normalized first
+    (``utils_grid.normalize_bbox``).
+
+    Parameters
+    ----------
+    orbit : dict
+        As ``orbit_dict`` returns it.
+    image : dict
+        As ``product_image`` returns it: ``'lines'``, ``'pixels'``, ``'time'``, ``'prf'``, ``'near_range'`` and
+        ``'date'``; with ``clip=False`` the image's lines and pixels only place the middle line of ``geo2rdr``'s search.
+    sampling_rate : float
+        Range sampling rate in Hz.
+    bbox : tuple of float
+        ``(west, south, east, north)`` in WGS84 degrees, in any spelling across 180 degrees.
+    heights : tuple of float, optional
+        The lowest and highest heights above the WGS84 ellipsoid, metres. Default (-500, 9000).
+    clip : bool, optional
+        True (default): the part of the bbox inside the image frame (0..pixels, 0..lines); False: the bbox's own extent,
+        wherever it lies.
+
+    Returns
+    -------
+    tuple of int
+        ``(lines, samples)``, each floored; ``(0, 0)`` when no layer meets the frame.
+
+    Examples
+    --------
+    >>> bbox_extent(orbit_dict(orbit_vectors('ENVISAT', start, stop)), product_image(read_header(head)), 19207680.0,
+    ...             (14.28, 40.32, 14.46, 40.365))
+    """
+    import math
+    from shapely.geometry import Polygon, box
+    from .utils_alos2_orbit import _outline, geo2rdr
+    from .utils_grid import normalize_bbox
+
+    bbox = normalize_bbox(bbox)
+    lines, pixels, prf = int(image['lines']), int(image['pixels']), float(image['prf'])
+    days = (np.datetime64(image['date'], 'D') - np.datetime64(orbit['date'], 'D')).astype(np.int64)
+    time0 = float(image['time']) + 86400.0 * days
+    middle = time0 + 0.5 * (lines - 1) / prf
+    lon, lat = _outline(bbox)
+    spacing = _C / (2.0 * float(sampling_rate))
+    frame = box(0, 0, pixels, lines)
+    height_lines, width_samples = 0.0, 0.0
+    for height in np.linspace(heights[0], heights[1], 20):
+        t, slant_range = geo2rdr(orbit, lon, lat, height, middle)
+        x = (slant_range - float(image['near_range'])) / spacing
+        y = (t - time0) * prf
+        if clip:
+            outline = Polygon(np.column_stack([x, y]))
+            if not outline.is_valid:
+                outline = outline.buffer(0)
+            part = outline.intersection(frame)
+            if part.is_empty:
+                continue
+            minx, miny, maxx, maxy = part.bounds
+        else:
+            minx, miny, maxx, maxy = np.min(x), np.min(y), np.max(x), np.max(y)
+        height_lines = max(height_lines, maxy - miny)
+        width_samples = max(width_samples, maxx - minx)
+    return int(math.floor(height_lines)), int(math.floor(width_samples))
+
+
 def tie_lonlat(header, line):
     """
     The longitudes and latitudes of the GEOLOCATION GRID tie points at a line: linear in the line between the tie lines
@@ -596,7 +667,10 @@ def aoi_window(header, bbox, orbit, heights=(-500.0, 9000.0)):
     is rounded outward to multiples of LINE_BLOCK (512) lines of the product and clipped to its lines. The grid is first
     taken in the UTM zone of the bbox centre; when the GEOLOCATION GRID tie points of the window's first and last lines
     (``tie_lonlat``) span another UTM zone or hemisphere, the window is computed again over the grids of all those zones
-    (once), as ALOS-2's download does.
+    (once), as ALOS-2's download does. The bbox is taken in any spelling across 180 degrees and normalized first
+    (``utils_grid.normalize_bbox``), and the tie-point longitudes are moved within 180 degrees of its centre
+    (``utils_grid.unwrap_lon``), so the lines of a scene across 180 span the zones on both sides of it, not the whole
+    globe.
 
     An AOI whose zero-Doppler times all lie before the orbit's first epoch, or all after its last (``_beyond``), reaches
     no line of the product (the orbit covers the scene): None.
@@ -606,7 +680,7 @@ def aoi_window(header, bbox, orbit, heights=(-500.0, 9000.0)):
     header : dict
         As ``read_header`` returns it.
     bbox : tuple of float
-        ``(west, south, east, north)`` in WGS84 degrees.
+        ``(west, south, east, north)`` in WGS84 degrees, in any spelling across 180 degrees.
     orbit : dict
         The precise orbit as ``utils_esa_orbit.orbit_vectors`` returns it; it covers the product's lines.
     heights : tuple of float, optional
@@ -631,8 +705,10 @@ def aoi_window(header, bbox, orbit, heights=(-500.0, 9000.0)):
     >>> aoi_window(read_header(head), (14.0, 40.7, 14.5, 41.0), orbit_vectors('ENVISAT', start, stop))
     """
     from .utils_alos2_orbit import bbox_window
-    from .utils_grid import get_utm_epsg, transform_region
+    from .utils_grid import get_utm_epsg, transform_region, normalize_bbox, unwrap_lon
 
+    # the bbox in its canonical frame
+    bbox = normalize_bbox(bbox)
     orbit = orbit_dict(orbit)
     image = product_image(header)
     rate = header['main']['range_sampling_rate']
@@ -661,8 +737,10 @@ def aoi_window(header, bbox, orbit, heights=(-500.0, 9000.0)):
             line_lon, line_lat = tie_lonlat(header, line)
             lon.extend(line_lon)
             lat.extend(line_lat)
+        # the tie-point longitudes (-180..180) in the bbox's frame, continuous over 180
+        lon = unwrap_lon(np.asarray(lon, dtype=float), 0.5 * (bbox[0] + bbox[2]))
         # a longitude every 6 degrees from the west end, and the east end: one in every zone between
-        lons = np.r_[np.arange(min(lon), max(lon), 6.0), max(lon)]
+        lons = np.r_[np.arange(lon.min(), lon.max(), 6.0), lon.max()]
         zones = {get_utm_epsg(y, x) for y in (min(lat), max(lat)) for x in lons}
         if zones <= epsgs:
             break

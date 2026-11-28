@@ -545,6 +545,9 @@ class S1_transform(S1_align):
         bbox : list or tuple, optional
             The output area [lon_min, lat_min, lon_max, lat_max] in WGS84. Only the bursts whose footprint overlaps
             it are processed (the others are skipped, with a note), and each burst's output is cropped to it.
+            Across 180 degrees any spelling gives the same result: continuous longitudes (179.6..180.4 or -180.4..-179.6)
+            or the wrapped form (west > east, 179.6..-179.6); it is read once in its canonical frame
+            (insardev_toolkit.utils_grid.normalize_bbox), and the footprints are compared with it in that frame.
             A burst with no valid output cell in the bbox (its output grid does not meet it, or its radar data is NaN there) is
             skipped with a NOTE. Raises ValueError if it overlaps no burst, or if no burst is left with a valid output cell.
         overwrite : bool, optional
@@ -587,6 +590,13 @@ class S1_transform(S1_align):
                 raise ValueError("ERROR: epsg=0 (radar coordinates) is not supported, geocoding is always enabled. "
                              "Use epsg='auto' (default) or an explicit EPSG code.")
 
+            # the bbox in its canonical frame, once (-180..180, or 0..360 across 180; any spelling, wrapped west > east too);
+            # the messages name it as given
+            bbox_given = bbox
+            if bbox is not None:
+                from insardev_toolkit.utils_grid import normalize_bbox
+                bbox = normalize_bbox(bbox)
+
             # Validate reference_height vs remove_topo_phase
             if remove_topo_phase and reference_height is not None:
                 raise ValueError("reference_height is only used when remove_topo_phase=False (flat-earth mode for DEM generation)")
@@ -628,12 +638,30 @@ class S1_transform(S1_align):
                 if bbox is not None and refrep_dict:
                     # only the bursts whose footprint meets the bbox: the scan geometry of the reference record, the record
                     # of the burst transform. Checked before the target is touched, so a wrong bbox removes no results.
+                    # One frame: the footprints of the scan are read in one window (footprint_window on the set), and each
+                    # is moved by whole turns next to the bbox's centre (unwrap_lon of its own centre)
+                    from shapely import affinity
                     from shapely.geometry import box
+                    from insardev_toolkit.utils_grid import footprint_window, unwrap_lon
                     area = box(*bbox)
-                    skipped = [key for key, (burst_refs, _) in refrep_dict.items()
-                               if not self.get_record(burst_refs[0][-1]).geometry.iloc[0].intersects(area)]
+                    centre = 0.5 * (bbox[0] + bbox[2])
+                    keys = list(refrep_dict)
+                    footprints = footprint_window([self.get_record(refrep_dict[key][0][0][-1]).geometry.iloc[0] for key in keys])
+
+                    def near_bbox(footprint):
+                        """
+                        The footprint moved by whole turns so that its centre is within 180 degrees of the bbox's centre.
+
+                        Examples
+                        --------
+                        >>> near_bbox(footprints[0])
+                        """
+                        middle = 0.5 * (footprint.bounds[0] + footprint.bounds[2])
+                        turns = round((unwrap_lon(middle, centre) - middle) / 360.0)
+                        return footprint if turns == 0 else affinity.translate(footprint, xoff=360.0 * turns)
+                    skipped = [key for key, footprint in zip(keys, footprints) if not near_bbox(footprint).intersects(area)]
                     if len(skipped) == len(refrep_dict):
-                        raise ValueError(f'ERROR: bbox {bbox} does not overlap any of the {len(refrep_dict)} bursts.')
+                        raise ValueError(f'ERROR: bbox {bbox_given} does not overlap any of the {len(refrep_dict)} bursts.')
                     if skipped:
                         if debug:
                             print(f'NOTE: bbox does not overlap {len(skipped)} of {len(refrep_dict)} bursts, skipped: {", ".join(skipped)}.')
@@ -955,7 +983,7 @@ class S1_transform(S1_align):
                 # the bursts with no valid output cell were skipped (each with a NOTE): when none is left, the call raises
                 skipped = [self.fullBurstId(bursts[0][0][-1]) for bursts, valid in zip(refreps, valid_bursts) if not valid]
                 if refreps and len(skipped) == len(refreps):
-                    where = f'bbox {bbox}' if bbox is not None else 'the output grid'
+                    where = f'bbox {bbox_given}' if bbox is not None else 'the output grid'
                     raise ValueError(f'ERROR: {where} has no valid output cell in any burst: {", ".join(skipped)}.')
                 # Consolidate zarr metadata for the target directory
                 self.consolidate_metadata(target)

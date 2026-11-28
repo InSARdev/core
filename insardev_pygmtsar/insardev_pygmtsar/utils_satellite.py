@@ -274,10 +274,16 @@ def _process_tile_worker(args):
 
     OPTIMIZATION: Pre-computes orbit interpolation ONCE per tile (not per batch).
     This eliminates 240x overhead from repeated Hermite interpolations.
+
+    The pixel longitudes projected from the output CRS (-180..180) are moved by whole turns into the DEM's frame
+    (insardev_toolkit.utils_grid.unwrap_lon about the centre of the DEM file's longitudes), so a tile across 180 degrees
+    reads one continuous DEM window.
     """
     import numpy as np
     import zarr
     from scipy import constants
+    from insardev_toolkit import utils_tiles
+    from insardev_toolkit.utils_grid import unwrap_lon
 
     # Unpack arguments - grid_params instead of reading from zarr
     (trans_dir, precise_dir, dem_path, epsg,
@@ -386,6 +392,11 @@ def _process_tile_worker(args):
     w_rng = np.full((wh, ww), np.nan, dtype=np.float32)
     w_ele = np.full((wh, ww), np.nan, dtype=np.float32)
 
+    # The DEM's frame (-180..180 or 0..360): the centre of the DEM file's longitudes, about which read_dem reads a window
+    dem_lon = utils_tiles.open_grid(dem_path).lon
+    dem_centre = 0.5 * (float(dem_lon[0]) + float(dem_lon[-1]))
+    del dem_lon
+
     # Solve the window in row batches (the batch's rows of the window, all its columns)
     for by in range(0, wh, row_batch):
         ey = min(by + row_batch, wh)
@@ -432,7 +443,9 @@ def _process_tile_worker(args):
         # 100 degrees steps by 0.8 m, and the ECEF computed from float32 values rounds again, which the zero-Doppler
         # and slant-range solve carries into azi/rng (per row batch, so the memory stays bounded)
         batch_lat = np.asarray(batch_lat, dtype=np.float64).reshape(batch_shape)
-        batch_lon = np.asarray(batch_lon, dtype=np.float64).reshape(batch_shape)
+        # PROJ gives -180..180: the longitudes moved by whole turns into the DEM's frame (a longitude needing no turn keeps
+        # its bits), for the DEM window and the interpolation below
+        batch_lon = unwrap_lon(np.asarray(batch_lon, dtype=np.float64), dem_centre).reshape(batch_shape)
         del x_grid, y_grid
 
         # Read DEM tile from file (h5py window read - no full load)
@@ -855,6 +868,10 @@ def _precise_outline(edge_azi, edge_rng, lon0, lat0, dem_path, orbit_time, orbit
     A pixel without a solution on the DEM (its slant-range residual stays above 2 m: outside the DEM, or no
     convergence) keeps its ellipsoid point and is also solved at the lowest and at the highest DEM height of the
     window: its ground point lies between the two (_precise_footprint takes the outer one).
+    The window is widened in the frame of lon0, the solutions (in the DEM's frame) moved into it by whole turns.
+    The longitudes projected to the output CRS are in one frame, the DEM window's (unwrap_lon about its centre; the
+    window's own without a DEM): the pixels without a solution keep lon0, which is in the frame of its first point, and
+    an output CRS EPSG:4326 takes the longitudes as they are.
 
     Returns
     -------
@@ -868,6 +885,7 @@ def _precise_outline(edge_azi, edge_rng, lon0, lat0, dem_path, orbit_time, orbit
     import numpy as np
     import xarray as xr
     from shapely.geometry import box
+    from insardev_toolkit.utils_grid import unwrap_lon
 
     lon0 = np.asarray(lon0, dtype=np.float64).ravel()
     lat0 = np.asarray(lat0, dtype=np.float64).ravel()
@@ -887,9 +905,11 @@ def _precise_outline(edge_azi, edge_rng, lon0, lat0, dem_path, orbit_time, orbit
                   & (lat > dlat.min() + 0.01) & (lat < dlat.max() - 0.01))
         if inside.all():
             break
-        # the window widened to the solutions: unchanged where the DEM file has no more, and then the loop ends
-        wider = [min(w[0], float(np.nanmin(lon)) - 0.05), min(w[1], float(np.nanmin(lat)) - 0.05),
-                 max(w[2], float(np.nanmax(lon)) + 0.05), max(w[3], float(np.nanmax(lat)) + 0.05)]
+        # the window widened to the solutions: unchanged where the DEM file has no more, and then the loop ends; the
+        # solutions (in the DEM's frame) moved by whole turns into the window's frame first
+        lon_w = unwrap_lon(lon, 0.5 * (w[0] + w[2]))
+        wider = [min(w[0], float(np.nanmin(lon_w)) - 0.05), min(w[1], float(np.nanmin(lat)) - 0.05),
+                 max(w[2], float(np.nanmax(lon_w)) + 0.05), max(w[3], float(np.nanmax(lat)) + 0.05)]
         if wider == w:
             break
         w = wider
@@ -900,6 +920,13 @@ def _precise_outline(edge_azi, edge_rng, lon0, lat0, dem_path, orbit_time, orbit
     lon = np.where(no_dem, lon0, lon)
     lat = np.where(no_dem, lat0, lat)
     h = np.where(no_dem, 0.0, h)
+    # one frame for the output CRS: the DEM window's (the solutions are in it; lon0 is in the frame of its first point),
+    # else the window's own; a longitude needing no turn keeps its bits
+    if dem is not None and dem.size:
+        lon_ref = 0.5 * (float(dem.lon.values.min()) + float(dem.lon.values.max()))
+    else:
+        lon_ref = 0.5 * (w[0] + w[2])
+    lon = unwrap_lon(lon, lon_ref)
 
     # the slant-range residual of each solution, on the orbit of satellite_rat2llt
     t = clock_start + np.asarray(edge_azi, dtype=np.float64) / prf
@@ -1311,17 +1338,21 @@ def _hermite_interp(x, y, dy, xp, nval=4):
     return np.sum((y_vals * f0 + dy_vals * f1) * hj2, axis=1)
 
 
-def _ecef_to_geodetic(X, Y, Z):
+def _ecef_to_geodetic(X, Y, Z, around=None):
     """
     Convert ECEF coordinates to geodetic (WGS84).
 
     Uses Bowring's direct formula with single refinement iteration,
     accurate to ~1mm for near-Earth applications.
+    The longitudes are continuous across 180 degrees: moved by whole turns into [around - 180, around + 180)
+    (insardev_toolkit.utils_grid.unwrap_lon), around the first finite point when around is None.
 
     Parameters
     ----------
     X, Y, Z : arrays
         ECEF coordinates in meters
+    around : float, optional
+        The reference longitude in degrees (such as the centre of a DEM). None: the first finite point.
 
     Returns
     -------
@@ -1335,8 +1366,17 @@ def _ecef_to_geodetic(X, Y, Z):
     e2 = (a**2 - b**2) / a**2
     ep2 = (a**2 - b**2) / b**2  # second eccentricity squared
 
-    # Longitude (exact)
+    # Longitude (exact), continuous: whole turns about around, else about the first finite point
+    from insardev_toolkit.utils_grid import unwrap_lon
     lon = np.degrees(np.arctan2(Y, X))
+    if around is None and np.size(lon):
+        flat = np.ravel(lon)
+        first = int(np.argmax(np.isfinite(flat)))
+        around = flat[first] if np.isfinite(flat[first]) else None
+    if around is not None:
+        # the dtype of lon kept (float32 targets stay float32): a longitude needing no turn keeps its bits
+        unwrapped = unwrap_lon(lon, around)
+        lon = np.asarray(unwrapped, dtype=lon.dtype) if np.ndim(lon) else lon.dtype.type(unwrapped)
 
     # Fast latitude using Bowring's direct formula
     p = np.sqrt(X**2 + Y**2)
@@ -1522,6 +1562,8 @@ def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
     using zero-Doppler geometry. If DEM is provided, iterates to find the
     intersection with terrain surface using range-based convergence with
     per-pixel adaptive damping for sub-pixel accuracy.
+    The longitudes are continuous across 180 degrees, in the frame of the DEM's centre longitude (of the first point
+    without a DEM), and the damped update moves along the shorter way round.
 
     Parameters
     ----------
@@ -1586,6 +1628,7 @@ def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
     """
     import xarray as xr
     import gc
+    from insardev_toolkit.utils_grid import unwrap_lon
 
     c = 299792458.0  # Speed of light
 
@@ -1621,7 +1664,14 @@ def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
             height_chunks.append(h_c)
             gc.collect()
 
-        return np.concatenate(lon_chunks), np.concatenate(lat_chunks), np.concatenate(height_chunks)
+        lon = np.concatenate(lon_chunks)
+        if dem is None and lon.size:
+            # without a DEM each chunk is continuous about its own first point: one frame, the first point of the call
+            flat = lon.ravel()
+            first = int(np.argmax(np.isfinite(flat)))
+            if np.isfinite(flat[first]):
+                lon = np.asarray(unwrap_lon(lon, flat[first]), dtype=lon.dtype)
+        return lon, np.concatenate(lat_chunks), np.concatenate(height_chunks)
     orbit_time = np.asarray(orbit_time)
     orbit_pos = np.asarray(orbit_pos)
     orbit_vel = np.asarray(orbit_vel)
@@ -1758,8 +1808,9 @@ def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
     Ty = (Sy - slant_range * cos_look * uy_zd + slant_range * sin_look * cy).astype(np.float32)
     Tz = (Sz - slant_range * cos_look * uz_zd + slant_range * sin_look * cz).astype(np.float32)
 
-    # Convert to geodetic coordinates
-    lon, lat, height = _ecef_to_geodetic(Tx, Ty, Tz)
+    # Convert to geodetic coordinates, the longitudes continuous about the DEM's centre (else the first point)
+    lon_ref = None if dem is None else 0.5 * (float(dem.lon.values.min()) + float(dem.lon.values.max()))
+    lon, lat, height = _ecef_to_geodetic(Tx, Ty, Tz, around=lon_ref)
     del Tx, Ty, Tz  # Free ECEF target positions
 
     # If no DEM provided, return ellipsoidal result
@@ -1927,8 +1978,9 @@ def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
             p_new - e2_wgs * a_wgs * np.cos(theta)**3
         ))
 
-        # Damped update in geodetic space
-        lon = lon + damping * (lon_new - lon)
+        # Damped update in geodetic space; lon_new moved by whole turns into the frame of lon (unwrap_lon), so the
+        # difference is ((lon_new - lon + 180) mod 360) - 180 and keeps its bits when no turn is needed
+        lon = lon + damping * (unwrap_lon(lon_new, lon) - lon)
         lat = lat + damping * (lat_new - lat)
 
     # Use best result
@@ -1947,7 +1999,8 @@ def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
 def radar_extent_polygon(prm, native=None):
     """The radar extent of a PRM's SLC grid as a closed lon/lat polygon (WKT), the 'geometry' of S1 and NISAR
     stores: its four corner pixel centres, the 0-based (line, bin) (0, 0), (0, N - 1), (M - 1, N - 1), (M - 1, 0),
-    by satellite_rat2llt() without a DEM (the earth_radius sphere).
+    by satellite_rat2llt() without a DEM (the earth_radius sphere). The polygon is continuous in its canonical frame,
+    -180..180, or 0..360 when it crosses 180 (insardev_toolkit.utils_grid.normalize_geometry).
 
     An image focused at its Doppler centroid (ALOS-1 L1.1, native given) holds the zero-Doppler lines
     k - native_doppler_shift(j) at its line k and bin j: the corners are its image corners on those zero-Doppler lines,
@@ -1986,7 +2039,9 @@ def radar_extent_polygon(prm, native=None):
     )
     coords = list(zip(lon.tolist(), lat.tolist()))
     coords.append(coords[0])
-    return Polygon(coords).wkt
+    # continuous corners into the canonical frame: -180..180, or 0..360 across 180 (an extent not crossing is unchanged)
+    from insardev_toolkit.utils_grid import normalize_geometry
+    return normalize_geometry(Polygon(coords)).wkt
 
 
 # Default closest-approach search half window (s) of satellite_baseline around the repeat scene start (t21), used only when
@@ -3961,7 +4016,11 @@ class _CellScatter:
 
 
 class NoOutputGridError(ValueError):
-    """The bbox meets the burst footprint but not its output grid: compute_transform_inverse() raises it, S1.transform() skips the burst."""
+    """
+    The bbox misses the output grid: compute_transform_inverse() raises it when the bbox meets the burst footprint but not its output
+    grid, compute_conversion_chunked() when the bbox misses the scene footprint; S1.transform() skips the burst, the stripmap
+    transform the scene.
+    """
 
 
 def compute_transform_inverse(prm, dem, dem_path,
@@ -3979,6 +4038,11 @@ def compute_transform_inverse(prm, dem, dem_path,
 
     Uses boundary-based valid region detection and inverse transform (llt2rat)
     for faster computation when output grid is comparable to or larger than radar grid.
+
+    Across 180 degrees the pixel longitudes projected from the output CRS (-180..180) are moved by whole turns into the
+    frame of the DEM window dem (-180..180 or 0..360), about its centre (insardev_toolkit.utils_grid.unwrap_lon); with
+    epsg=None the zone is that of the window's mean longitude, continuous, normalized by get_utm_epsg(). A continuous bbox
+    is cropped in either spelling (a UTM projection is periodic).
 
     Parameters
     ----------
@@ -4020,6 +4084,7 @@ def compute_transform_inverse(prm, dem, dem_path,
     import time
     import gc
     import pandas as pd
+    from insardev_toolkit.utils_grid import unwrap_lon
 
     _timings = {} if debug else None
 
@@ -4203,6 +4268,8 @@ def compute_transform_inverse(prm, dem, dem_path,
     # pixel is computed on its own and the blocks follow the row-major order of the whole-grid boolean indexing, so
     # every value is the one of whole-grid steps (the topo sums too, see _CellScatter).
     t0 = time.perf_counter()
+    # the DEM window's frame (-180..180 or 0..360): the pixel longitudes of step 5 are moved by whole turns about its centre
+    dem_centre = 0.5 * (float(dem.lon.min()) + float(dem.lon.max()))
     inv_azi = np.full((n_y, n_x), np.nan, dtype=np.float32)
     inv_rng = np.full((n_y, n_x), np.nan, dtype=np.float32)
     inv_ele = np.full((n_y, n_x), np.nan, dtype=np.float32)
@@ -4239,7 +4306,9 @@ def compute_transform_inverse(prm, dem, dem_path,
         # about 0.4 m and a radius near 6.4e6 m by 0.5 m, which the target radius of the topo and the zero-Doppler and
         # slant-range solve carried. Per block, so the memory stays bounded; only the outputs are float32
         lat_b = np.asarray(lat_b, dtype=np.float64)
-        lon_b = np.asarray(lon_b, dtype=np.float64)
+        # PROJ gives -180..180: the longitudes moved by whole turns into the DEM window's frame (a longitude needing no
+        # turn keeps its bits), for the interpolation below
+        lon_b = unwrap_lon(np.asarray(lon_b, dtype=np.float64), dem_centre)
         # cv2.remap INTER_CUBIC at each pixel's position in the DEM file's lattice, as the NISAR tile worker (the
         # value does not depend on the block or the DEM window); float32 DEM heights, the arithmetic below in float64
         ele_b = _dem_plus_geoid(dem_interp_cubic(dem, dem_path, lat_b, lon_b), lat_b, lon_b, datum)
@@ -4415,6 +4484,11 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     Memory-efficient version that never builds full arrays in memory.
     Workers read DEM chunks directly from file - no full DEM in memory.
     Suitable for large NISAR data on limited RAM systems (e.g., 12GB Colab).
+
+    Across 180 degrees the longitudes are in the DEM's frame (-180..180 or 0..360): a continuous bbox is moved by whole
+    turns about the centre of the DEM file's longitudes (insardev_toolkit.utils_grid.unwrap_lon), and so are the pixel
+    longitudes of the tile workers (_process_tile_worker); with epsg=None the zone is that of the geometry's centroid,
+    normalized by get_utm_epsg().
 
     Directory structure:
     - outdir/transform/   : Persistent transform zarr (azi, rng, ele) for geocoding: azi/rng are the 0-based
@@ -4593,13 +4667,24 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     # Apply bbox crop if specified (WGS84: [lon_min, lat_min, lon_max, lat_max]): its densely projected edges, as the
     # S1 transform
     if bbox is not None:
+        # a continuous bbox moved by whole turns into the DEM's frame (its west edge about the centre of the DEM file's
+        # longitudes): the same place in a UTM zone (periodic), and the frame of the output grid in EPSG:4326; no turn keeps
+        # the bbox as given
+        from insardev_toolkit import utils_tiles
+        from insardev_toolkit.utils_grid import unwrap_lon
+        dem_lon = utils_tiles.open_grid(dem_path).lon
+        turns = round((unwrap_lon(bbox[0], 0.5 * (float(dem_lon[0]) + float(dem_lon[-1]))) - bbox[0]) / 360.0)
+        del dem_lon
+        if turns:
+            bbox = (bbox[0] + 360.0 * turns, bbox[1], bbox[2] + 360.0 * turns, bbox[3])
         bbox_y_min, bbox_y_max, bbox_x_min, bbox_x_max = bbox_grid_bounds(bbox, epsg, dy, dx)
         y_min = max(y_min, bbox_y_min)
         y_max = min(y_max, bbox_y_max)
         x_min = max(x_min, bbox_x_min)
         x_max = min(x_max, bbox_x_max)
         if y_max <= y_min or x_max <= x_min:
-            raise ValueError(f'ERROR: bbox {list(bbox)} does not overlap the scene footprint')
+            # the bbox misses the scene: the stripmap transform skips the scene (NoOutputGridError is a ValueError)
+            raise NoOutputGridError(f'ERROR: bbox {list(bbox)} does not overlap the scene footprint')
         if debug:
             print(f'  bbox crop: y=[{y_min:.0f}, {y_max:.0f}], x=[{x_min:.0f}, {x_max:.0f}]')
 

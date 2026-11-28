@@ -73,10 +73,19 @@ class XYZTiles(datagrid, progressbar_joblib):
 
     @staticmethod
     def deg2num(lat_deg, lon_deg, zoom):
-        """The tile holding a point at a zoom level."""
+        """The tile holding a point at a zoom level.
+
+        The tile column is taken modulo 2^zoom, so a longitude in any spelling gives the served column: 180.4 and
+        -179.6 give the same tile, and 180 is the first column, as -180.
+
+        Examples
+        --------
+        >>> XYZTiles.deg2num(-16.75, 180.4, 10) == XYZTiles.deg2num(-16.75, -179.6, 10)
+        True
+        """
         import math
         n = 2.0 ** zoom
-        x = int((lon_deg + 180.0) / 360.0 * n)
+        x = math.floor((lon_deg + 180.0) / 360.0 * n) % int(n)
         y = int((1.0 - math.asinh(math.tan(math.radians(lat_deg))) / math.pi) / 2.0 * n)
         return (x, y)
 
@@ -214,6 +223,7 @@ class XYZTiles(datagrid, progressbar_joblib):
         """The mosaic of the indexed tiles, cropped to the bounds and reprojected as the geometry asks."""
         import geopandas as gpd
         import rioxarray as rio
+        from rasterio.crs import CRS
         from rasterio.enums import Resampling
         from rasterio.warp import transform_bounds
 
@@ -227,9 +237,25 @@ class XYZTiles(datagrid, progressbar_joblib):
         with rio.open_rasterio(vrt_path) as src:
             # crop in Web Mercator first, so only the tiles of the area are read; an area smaller than a pixel of
             # this zoom level is expanded to the pixels around it instead of coming back empty
-            da = src.rio.clip_box(*transform_bounds(4326, 3857, *bounds), auto_expand=True)
-            # nearest resampling preserves the map colors
-            da = da.rio.reproject(crs, resampling=Resampling.nearest).load()
+            if bounds[2] > 180:
+                # the frame 0..360 (download places the mosaic's x continuously over 180), which transform_bounds
+                # would wrap: x = lon * extent / 180 (Web Mercator is linear in lon); the crop is then reprojected
+                # from a Mercator centred on 180 (x - extent), where it does not wrap, to longitudes in 0..360
+                _, south, _, north = transform_bounds(4326, 3857, bounds[0], bounds[1], bounds[0], bounds[3])
+                west, east = (lon * self.mercator_extent / 180.0 for lon in (bounds[0], bounds[2]))
+                da = src.rio.clip_box(west, south, east, north, auto_expand=True)
+                da = da.assign_coords(x=da.x - self.mercator_extent)
+                da = da.rio.write_crs(
+                    '+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=180 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null '
+                    '+wktext +no_defs').rio.write_transform(da.rio.transform(recalc=True))
+                dst = crs
+                if CRS.from_user_input(crs).is_geographic:
+                    dst = '+proj=longlat +datum=WGS84 +lon_wrap=180 +no_defs'
+                da = da.rio.reproject(dst, resampling=Resampling.nearest).load()
+            else:
+                da = src.rio.clip_box(*transform_bounds(4326, 3857, *bounds), auto_expand=True)
+                # nearest resampling preserves the map colors
+                da = da.rio.reproject(crs, resampling=Resampling.nearest).load()
         if 'band' in da.coords:
             da = da.drop_vars('band')
         if da.rio.crs.is_geographic:
@@ -265,8 +291,12 @@ class XYZTiles(datagrid, progressbar_joblib):
         Parameters
         ----------
         geometry : object
-            The area for which to download map tiles, defined as a Shapely geometry, GeoPandas object, or Xarray object.
-            This is typically referred to as an Area of Interest (AOI).
+            The area for which to download map tiles, defined as a Shapely geometry, GeoPandas object, Xarray object or
+            bounds tuple (west, south, east, north). This is typically referred to as an Area of Interest (AOI). An AOI
+            across 180 degrees is written with continuous longitudes (179.6..180.4 or -180.4..-179.6), as a
+            MultiPolygon split at 180, or as a bounds tuple with west > east (179.6, -17.0, -179.6, -16.5); a single
+            polygon whose vertices jump across 180 is refused (datagrid.get_bounds). The tiles of both sides are
+            downloaded and the mosaic is continuous over 180, in longitudes 0..360 (the AOI's canonical frame).
         zoom : int
             The zoom level for the map tiles. Higher zoom levels correspond to higher resolution.
         filename : str or None, optional
@@ -327,11 +357,19 @@ class XYZTiles(datagrid, progressbar_joblib):
             raise ValueError(f'ERROR: filename must end with .vrt, the index over the tiles stored next to it: '
                              f'{filename}')
 
+        # the bounds in the AOI's canonical frame: -180..180, or 0..360 when the AOI crosses 180
         bounds = self.get_bounds(geometry)
         lon_start, lat_start, lon_end, lat_end = bounds
         # the tile grid runs north to south, so the northern bound gives the first tile row
         x_start, y_start = self.deg2num(lat_end, lon_start, zoom)
         x_end, y_end = self.deg2num(lat_start, lon_end, zoom)
+        # the columns are continuous: across 180 the east edge's column (modulo 2^zoom) is counted on after the last
+        # one, and in the frame -180..180 an east edge on 180 only touches the first column, which is not taken
+        n = 2 ** zoom
+        if x_end < x_start:
+            x_end += n
+        if lon_end <= 180:
+            x_end = min(x_end, n - 1)
 
         workdir = None
         if filename is None:
@@ -355,7 +393,8 @@ class XYZTiles(datagrid, progressbar_joblib):
                       if not path.endswith(('.missing', '.tmp'))]
             for path in stored:
                 exists(path)
-            cells = [(x, y) for x in range(x_start, x_end + 1) for y in range(y_start, y_end + 1)]
+            # the service's columns are 0 .. 2^zoom - 1
+            cells = [(x % n, y) for x in range(x_start, x_end + 1) for y in range(y_start, y_end + 1)]
             with self.progressbar_joblib(tqdm(desc='Downloading Map Tiles'.ljust(25), total=len(cells))) as progress_bar:
                 results = joblib.Parallel(n_jobs=n_jobs, backend=joblib_backend)(joblib.delayed(self._download_tile)\
                                     (url, x, y, zoom, tiles_dir, skip_exist, retries, timeout_second, min_rate,
@@ -380,6 +419,10 @@ class XYZTiles(datagrid, progressbar_joblib):
             tiles = [(path, int(path.split(os.sep)[-2]), int(os.path.splitext(os.path.basename(path))[0]))
                      for path in sorted(glob(os.path.join(tiles_dir, str(zoom), '*', '*')))
                      if not path.endswith(('.missing', '.tmp'))]
+            if lon_end > 180:
+                # the frame 0..360: the columns west of 0 (lon -180..0) are placed after the last one, so the mosaic's
+                # x runs on continuously over 180 in EPSG:3857 numbers (above the map edge 20037508.34 m)
+                tiles = [(path, x + n if x < n // 2 else x, y) for path, x, y in tiles]
             self._write_vrt(vrt, tiles, zoom)
             da = self._read_vrt(vrt, bounds, geometry, fill_value)
         finally:

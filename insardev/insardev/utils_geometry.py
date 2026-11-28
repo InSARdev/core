@@ -641,3 +641,42 @@ def reproject_bbox(bounds, src_crs, dst_crs, n_edge):
     xs, ys = Transformer.from_crs(CRS.from_user_input(src_crs), CRS.from_user_input(dst_crs),
                                   always_xy=True).transform(xs, ys)
     return np.min(xs), np.min(ys), np.max(xs), np.max(ys)
+
+
+def reproject_bounds(geometries, src_crs, dst_crs, n_edge):
+    """The bounding box (minx, miny, maxx, maxy) in dst_crs of shapely geometries given in src_crs: every edge of every ring
+    (or line) of every part sampled at n_edge points (linspace(0, 1, n_edge), endpoints included), as reproject_bbox samples
+    the four edges of a box, so a box gives its points; a point is taken as it is. Every point is projected on its own, with
+    one Transformer. (nan, nan, nan, nan) when the geometries hold no point."""
+    from pyproj import CRS, Transformer
+    import shapely
+
+    def lines(geom):
+        if geom is None or geom.is_empty:
+            return
+        if hasattr(geom, 'geoms'):
+            for part in geom.geoms:
+                yield from lines(part)
+        elif geom.geom_type == 'Polygon':
+            yield geom.exterior
+            yield from geom.interiors
+        else:
+            yield geom
+
+    t = np.linspace(0.0, 1.0, n_edge)
+    xs, ys = [], []
+    for geom in geometries:
+        for line in lines(geom):
+            c = shapely.get_coordinates(line)
+            if len(c) < 2:
+                xs.append(c[:, 0])
+                ys.append(c[:, 1])
+                continue
+            a, b = c[:-1], c[1:]
+            xs.append((a[:, :1] + (b[:, :1] - a[:, :1]) * t).ravel())
+            ys.append((a[:, 1:] + (b[:, 1:] - a[:, 1:]) * t).ravel())
+    if not xs:
+        return np.nan, np.nan, np.nan, np.nan
+    xs, ys = Transformer.from_crs(CRS.from_user_input(src_crs), CRS.from_user_input(dst_crs),
+                                  always_xy=True).transform(np.concatenate(xs), np.concatenate(ys))
+    return np.min(xs), np.min(ys), np.max(xs), np.max(ys)
