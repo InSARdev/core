@@ -1327,48 +1327,57 @@ class Batch(BatchCore):
         return Batch(out)
 
     def _elevation_phase_approximate(self) -> dict:
-        """`elevation_phase()` at the centre of the PROCESSED area.
+        """`elevation_phase()` at the centre of the burst's FULL footprint: ONE constant per burst.
 
-        `{burst_id: value}`, and it reads NO radar grids. `azi`, `rng` and
-        `ele` are the special rasters `transform()` carries; a caller turning
-        an ARGUMENT LIMIT into phase -- a height bound in metres into a lattice
-        step -- must not depend on them, and PAIR data does not have them at
-        all. Results are a different matter: they come out in radians and
-        `displacement_los()` converts them with the full pixelwise geometry.
+        `{burst_id: value}`, and it reads NO radar grids. `azi`, `rng` and `ele` are the special rasters
+        `transform()` carries; a caller turning an ARGUMENT LIMIT into phase -- a height bound in metres into a
+        lattice step (`err_dh`, `max_dh`, `step_dh` and the height floor of `fit3d_network()`), the baseline into
+        the height column of `fit1d()` -- must not depend on them, and PAIR data does not have them at all.
+        Results are a different matter: they come out in radians and `displacement_los()` converts them with the
+        full pixelwise geometry.
 
-        WHERE THE CENTRE COMES FROM. `geometry` is the burst's exact radar
-        extent as a polygon, and its four corners have known radar coordinates
-        by construction -- (0, 0) to (num_lines-1, num_rng_bins-1), the
-        0-based line and bin of the corner pixel centres.
-        Inverting that mapping turns any map coordinate into (azi, rng), so the
-        centre of the geocoded grid gives the centre of what was actually
-        processed. That matters because `geometry` describes the WHOLE burst
-        while a bbox may have cropped the data to a small part of it, and the
-        burst centre would then sit outside the data entirely.
+        WHY THE BURST CENTRE AND NOT THE PROCESSED AREA'S. The limit is a constant the user sets, so it is one
+        number per burst, not a value per pixel (the user, 2026-11-27); a centre that follows the processed area
+        turned the same metres into different radians for a crop and the frame (3.6-4.2 % between the summit
+        crop and the frame of Kilauea), and a limit in radians decides which pixels pass. THE VALUE DOES NOT
+        DEPEND ON THE CROP: it is taken from the burst's metadata alone (`geometry`, `num_lines`, `num_rng_bins`,
+        `near_range`, `rng_samp_rate`, `SC_height_*`, `earth_radius`, `ref_height`, which are the same for a
+        bbox crop and the whole burst) and not from the extent of `x` and `y`.
 
-        The inverse mapping need not be accurate in range BINS -- the slant
-        range barely moves across many of them -- only good enough to land in
-        the processed area rather than at the far side of the burst.
+        WHERE THE CENTRE COMES FROM. `geometry` is the burst's exact radar extent as a polygon, and its four
+        corners have known radar coordinates by construction -- (0, 0) to (num_lines-1, num_rng_bins-1), the
+        0-based line and bin of the corner pixel centres. The map between the ground and (line, bin) is a
+        projective one fitted to the four corners; it keeps straight lines, so the image of the middle of the
+        radar rectangle is the intersection of the corner quadrilateral's diagonals, and the inverse map returns
+        the middle bin (num_rng_bins - 1) / 2 from it. A bbox may have cropped the data to a small part of the
+        burst, and that is why the centre is not the grid's: the grid's centre would follow the crop.
+
+        The inverse mapping need not be accurate in range BINS -- the slant range barely moves across many of
+        them.
         """
         from . import utils_geometry as ug
         return {key: ug.elevation_phase_factor(wavelength, slant_range, sin_inc)
                 for key, (wavelength, slant_range, sin_inc)
-                in Batch._centre_geometry_approximate(self, 'scene-centre elevation_phase()').items()}
+                in Batch._centre_geometry_approximate(self, 'burst-centre elevation_phase()', burst_centre=True).items()}
 
     def _incidence_approximate(self) -> dict:
-        """The incidence angle (radians) at the centre of the PROCESSED area, `{burst_id: value}`: the
-        counterpart of `_elevation_phase_approximate()`, from the same metadata-only centre and the same
-        sphere (arcsin of its sin(incidence)), equally approximate and reading NO radar grids. The
-        displacement conversions of a burst without (y, x) -- a point's series, an area mean -- use it,
-        one value per burst; gridded data take the per-pixel incidence()."""
+        """The incidence angle (radians) at the centre of the PROCESSED area, `{burst_id: value}`, on the same
+        sphere as `_elevation_phase_approximate()` (arcsin of its sin(incidence)), equally approximate and
+        reading NO radar grids. It keeps the processed area's centre, unlike the elevation factor of a burst: it
+        converts the RESULTS of a burst without (y, x) -- a point's series, an area mean -- and the point or the
+        area lies in what was processed, where the burst's own centre may not be. One value per burst; gridded
+        data take the per-pixel incidence()."""
         from . import utils_geometry as ug
         return {key: ug.incidence_from_sine(sin_inc)
                 for key, (_, _, sin_inc) in Batch._centre_geometry_approximate(self, 'scene-centre incidence()').items()}
 
-    def _centre_geometry_approximate(self, where) -> dict:
-        """`{burst_id: (wavelength, slant range, sin(incidence))}` at the centre of the PROCESSED area, on the
-        sphere of earth_radius at ref_height: the shared geometry of `_elevation_phase_approximate()` (see there
-        for where the centre comes from) and `_incidence_approximate()`. Metadata only, NO radar grids."""
+    def _centre_geometry_approximate(self, where, burst_centre: bool = False) -> dict:
+        """`{burst_id: (wavelength, slant range, sin(incidence))}` on the sphere of earth_radius at ref_height: the
+        shared geometry of `_elevation_phase_approximate()` and `_incidence_approximate()`. Metadata only, NO radar
+        grids. The centre is that of the PROCESSED area (the middle of the grid's x and y extent: the default) or,
+        with `burst_centre=True`, that of the burst's FULL footprint: the intersection of the diagonals of the
+        corner quadrilateral (corners 0-2 and 1-3), where the projective corner map has the burst's middle line
+        and bin. See `_elevation_phase_approximate()` for why."""
         import numpy as np
         from shapely import wkt as _wkt
         from pyproj import Transformer as _Tr
@@ -1385,8 +1394,14 @@ class Batch(BatchCore):
             poly = _wkt.loads(str(np.asarray(ds['geometry'].values).ravel()[0]))
             lon, lat = (np.asarray(v) for v in poly.exterior.coords.xy)
             px, py = _Tr.from_crs('EPSG:4326', ds.rio.crs, always_xy=True).transform(lon[:4], lat[:4])
-            xc = 0.5 * (float(ds.x.min()) + float(ds.x.max()))
-            yc = 0.5 * (float(ds.y.min()) + float(ds.y.max()))
+            if burst_centre:
+                # P0 + t (P2 - P0) = P1 + s (P3 - P1): the image of the middle of the radar rectangle
+                p = np.stack([np.asarray(px, float), np.asarray(py, float)])
+                t = np.linalg.solve(np.stack([p[:, 2] - p[:, 0], p[:, 1] - p[:, 3]], axis=1), p[:, 1] - p[:, 0])[0]
+                xc, yc = (float(v) for v in p[:, 0] + t * (p[:, 2] - p[:, 0]))
+            else:
+                xc = 0.5 * (float(ds.x.min()) + float(ds.x.max()))
+                yc = 0.5 * (float(ds.y.min()) + float(ds.y.max()))
             slant_range, sin_inc = ug.centre_geometry(
                 px, py, xc, yc, g('num_lines'), g('num_rng_bins'), g('near_range'), g('rng_samp_rate'),
                 0.5 * (g('SC_height_start') + g('SC_height_end')), ref_heights[key], g('earth_radius'))
