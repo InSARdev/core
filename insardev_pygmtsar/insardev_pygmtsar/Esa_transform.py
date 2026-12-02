@@ -54,10 +54,15 @@ class Esa_transform(Stripmap_transform, Esa_align):
         geometry of the embedded precise orbit, and the SLC is demodulated about the date's ADS Doppler centroid at mid swath
         for the interpolation (_doppler_centroid; Envisat -0.39 cycles per line at Naples, +0.10 at Wells; ERS +0.06 .. +0.24
         at Wells, and +3.87 on the ERS-2 date of 2002-01-21, after the gyroscope failures, whose ADS centroid carries its
-        ambiguity number). No GMTSAR range or time bias is applied (decision D-H): the per-date azimuth offsets of the image
-        against its zero-Doppler geometry, measured at -2.78 .. +0.18 line between Envisat dates and up to 18.4 lines between
-        ERS dates, are absorbed by the rank-1 xcorr shift. The stack attribute 'mission' is the record's own (ENVISAT, ERS-1
-        or ERS-2). The closest-approach search of
+        ambiguity number). Two geometry corrections are applied, measured on the corner reflectors of Rosamond: the bistatic azimuth
+        term R / c x PRF lines at each range, in the geocoding (_native_geometry, utils_esa.esa_native_geometry), and a range
+        constant per product suffix added to the annotated near range (utils_esa.ESA_RANGE_BIAS); GMTSAR's range and time biases
+        are not used. An Envisat date also gets the local oscillator drift correction, a phase term exp(i x range_phase_rate x R)
+        linear in the slant range R that removes the apparent displacement towards the satellite of utils_esa.ESA_LOD_RATE (+4.47e-7
+        per year, measured on whole frames over Rosamond) x the years since utils_esa.ESA_LOD_EPOCH x R (esa_native_geometry); ERS
+        has none. The per-date azimuth offsets of the image against its zero-Doppler geometry, measured at -2.78 .. +0.18
+        line between Envisat dates and up to 18.4 lines between ERS dates, are absorbed by the rank-1 xcorr shift. The stack
+        attribute 'mission' is the record's own (ENVISAT, ERS-1 or ERS-2). The closest-approach search of
         the baselines uses half the record's own duration (a crop does not carry its scene's duration; decision D3), as a
         Sentinel-1 burst.
 

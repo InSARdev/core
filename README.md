@@ -1,47 +1,52 @@
 [![View on GitHub](https://img.shields.io/badge/GitHub-View%20on%20GitHub-blue)](https://github.com/AlexeyPechnikov/insardev)
-[![Support on Patreon](https://img.shields.io/badge/Patreon-Support-orange.svg)](https://www.patreon.com/pechnikov)
 
-## InSAR.dev—Python Ecosystem for Interferometric Synthetic Aperture Radar
-
-InSAR.dev is under active development—new features (and occasionally bugs) are added frequently. Please pin your library versions to ensure reproducibility. When something changes, check the published live examples, which are updated alongside library changes.
-
-The previous-generation [PyGMTSAR](https://github.com/AlexeyPechnikov/pygmtsar) library is production-ready but requires GMTSAR binaries, supports only Sentinel-1, and has fewer processing capabilities.
+## InSAR.dev—Python Ecosystem for Interferometric Synthetic Aperture Radar (ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, Sentinel-1)
 
 ## Components
 
 | Package | Description | License |
 |---------|-------------|---------|
-| [insardev](./insardev/) | Core interferometric processing and analysis | InSARdev-SAL-1.0 |
-| [insardev_pygmtsar](./insardev_pygmtsar/) | Sentinel-1 and NISAR SLC preprocessing | BSD 3-Clause |
-| [insardev_toolkit](./insardev_toolkit/) | Utility functions and helper tools | BSD 3-Clause |
+| [insardev](./insardev/) | SAR amplitude analysis; InSAR processing and analysis: interferograms, coherence, phase unwrapping, SBAS and PSI time series, phase linking, LOS, vertical and east-west displacement and velocity, InSAR DEM, ERA5 and IONEX phase corrections | InSARdev-SAL-1.0 |
+| [insardev_pygmtsar](./insardev_pygmtsar/) | ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, Sentinel-1 SLC preprocessing | BSD 3-Clause |
+| [insardev_toolkit](./insardev_toolkit/) | ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, Sentinel-1 SLC and RAW downloading, precise orbits, Copernicus, SRTM and ALOS DEMs, ERA5, VMF3 and IONEX atmospheric models, basemap tiles | BSD 3-Clause |
 
 For funded academic, institutional, or professional use of the insardev package, see [insardev/SUBSCRIBE](https://github.com/AlexeyPechnikov/InSARdev/blob/main/insardev/SUBSCRIBE). The BSD-licensed insardev_pygmtsar and insardev_toolkit do not require subscription.
 
 ## API Services
 
-The Cache APIs at insar.dev provide fast access to Sentinel-1 data via NASA ASF and Copernicus, and NASA NISAR data. Free for non-commercial use; license required for funded academic, institutional, or professional use. See [insardev/LICENSE](./insardev/LICENSE) for terms.
+The Cache APIs at insar.dev provide fast access with cloud defragmentation to NASA ASF, ESA Copernicus and ESA Envisat and ERS datasets. Free for non-commercial use; license required for funded academic, institutional, or professional use. See [insardev/LICENSE](./insardev/LICENSE) for terms.
 
 ## Features
 
-- **Per-burst/swath processing** — each Sentinel-1 TOPS burst and NISAR swaths processed independently on a geocoded grid, no frame stitching required
-- **Geometric and xcorr coregistration** — bursts and swaths aligned to a reference via radar-to-geographic transforms and refined by xcorr with differential topo phase correction between reference and repeat geometries
+- **Large-scale processing** — decade-long stacks and seamless mosaics over millions of square kilometres
+- **Per-frame processing** — each frame/burst/subswath/swaths processed independently on a geocoded grid, no frame stitching required
+- **Geometric and xcorr coregistration** — frames aligned to a reference via radar-to-geographic transforms and refined by xcorr with differential topo phase correction between reference and repeat geometries
 - **Cloud-native storage** — Zarr v3 with chunked arrays, works with local disk or GCS/S3 via fsspec
-- **Multi-core CPU** — interferogram generation, filtering, detrending, phase unwrapping (1D and 2D) on all CPU cores (numba kernels in dask tasks), no GPU required
+- **Multi-core CPU** — interferogram generation, filtering, detrending, phase unwrapping (1D and 2D) on all CPU cores (numba kernels in dask tasks)
 - **Fast 2D phase unwrapping** — L1-norm IRLS solver with a multigrid preconditioner that stops at the requested accuracy, robust to phase discontinuities and noise; the grid size is limited only by memory (about 55 bytes per pixel)
 - **Time series analysis** — SBAS and PSI with least-squares and STL decomposition
-- **Dual-polarization support** — all polarization channels (VV+VH or HH+HV) processed separately or together for PolSAR analysis
+- **Complex phasors analysis** — realises PS analysis on complex phasors without interferogram formation, in addition to PS and SBAS analysis on interferograms
+- **Dual-polarization support** — all polarization channels (VV+VH or HH+HV) processed separately or together for PolSAR analysis and PolSAR amplitude and phase optimization in Premium
 - **Ascending and descending on the same grid** — both orbit directions processed in common geocoded coordinates for straightforward vertical and east-west displacement decomposition
-- **Per-pixel incidence geometry** — elevation-corrected incidence from spherical Earth model, no central-point approximation
-- **Integrated data access** — download Sentinel-1 bursts with their orbits, NISAR polarizations and frequencies, DEM, land mask, and map tiles
+- **Per-pixel incidence geometry** — elevation-corrected incidence from spherical Earth model, no central-point approximation, and precise ECEF geometry in Premium
+- **Integrated data access** — search and download, cropped to the area of interest: Sentinel-1 bursts (ASF or CDSE), NISAR RSLC polarizations and frequencies, ALOS-2 ScanSAR subswaths and ALOS-1 SLC and raw products (ASF), Envisat and ERS SLC (ESA), and DEM, land mask, and map tiles
+- **Orbits embedded at download** — the most precise available orbit stored in Sentinel-1, Envisat and ERS downloads; NISAR and ALOS use their own product orbits
+- **Atmospheric corrections** — ERA5 and VMF3 troposphere and IONEX ionosphere for geolocation and phase corrections
 - **Runs anywhere** — locally on MacOS/Linux/Windows, on Google Colab, GitHub runners, Docker containers, and even Raspberry Pi 4 & 5
 
-## Interactive Examples on Google Colab: ALOS-2, NISAR, Sentinel-1
+## Interactive Examples on Google Colab
 
 All examples have been tested on free Google Colab instances (2 slow vCPUs, 12 GB of RAM, and very slow disk access), which are temporary and can disconnect at any time. Not every long run succeeds, and Google Colab does not guarantee that processing will complete. A $10/month Google Colab subscription provides access to larger runtimes, where complete PolSAR and InSAR analyses can often be performed in just a few minutes. However, resources are still not guaranteed, so shorter processing runs reduce the risk of interruption.
 
 For faster processing, preprocess Sentinel-1 or NISAR data at a lower resolution, then save and reuse the preprocessed Zarr stacks to complete InSAR analysis in minutes. For NISAR, use frequency B to reduce download size and processing time. If you need higher resolution, simply rerun the same proven pipeline with frequency A.
 
 You can easily share your results publicly or with selected users, allowing others to reproduce them quickly and for free. This makes the examples ideal for educators and students.
+
+### ALOS-1
+
+[![Shop · pechnikov.dev](https://img.shields.io/badge/Shop-pechnikov.dev-007ec6?style=flat)](https://pechnikov.dev/posts/insar-dev-alos-1-176351385) **Sierra Negra Caldera Uplift, Ecuador (2007–2011).** Line-of-sight (LOS) uplift of the Sierra Negra caldera in the Galápagos from 13 ALOS-1 PALSAR HH dates (ascending path 133, frames 7160 and 7170): 12 FBD dates and one FBS date geocoded to one 4 × 8 m grid, the two frames merged and unwrapped as one area, 78 interferograms with ERA5 and IONEX atmospheric corrections. The LOS displacement from 2007-07-18 to 2010-10-26 is compared on 1347 blocks of 1 km with the time series published by Yunjun, Fattahi & Amelung (2019) (r = 0.997). Only the HH lines of the area of interest are downloaded.
+
+<img src="assets/ALOS1_SierraNegra_2007_2011.jpg" />
 
 ### ALOS-2
 
@@ -113,6 +118,18 @@ InSAR.dev Premium modules extend the packages above with the precise ECEF prepro
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/12TNEvOq4SpVR1fsCtLsfpx26wGWx4fOf?usp=sharing) **Surat Basin, Queensland: Corner Reflectors of FRM4SAR TN-200 (2016).** Reproduces FRM4SAR TN-200 Issue 1.4, Appendix 2 with the precise ECEF preprocessor: 40 trihedral corner reflectors of the Geoscience Australia survey on a Sentinel-1A IW SLC scene, geocoded with and without the ERA5 troposphere and CODE ionosphere, and the residual between each reflector peak and its expected position, with CR11 compared to TN-200 Table 17.
 
 <img src="assets/InSARdevPremium_TN200CR.jpg" />
+
+## Geolocation Accuracy: Corner Reflectors
+
+The plot shows, per mission, site and track, the median offset of the corner-reflector peak from its GNSS-surveyed position in range (samples) and azimuth (lines), and the RMSE of the horizontal ground distance in metres. `insardev_ecef` removes the troposphere (ERA5) and the ionosphere (IONEX) in the transform; `insardev_pygmtsar` leaves the atmosphere to the analysis. NISAR values are from provisional pre-release products. The table with the dates and the published values: [CR.md](CR.md).
+
+<img src="assets/CR.jpg" />
+
+## Projects and Publications Using InSAR.dev and PyGMTSAR
+
+Publications, conference contributions, theses and research reports citing or using InSAR.dev and its predecessor PyGMTSAR (Sentinel-1 only), often cited as “InSAR.dev (formerly PyGMTSAR)”. Only publications with direct access to the full text are included: [Explore the full bibliography](https://github.com/AlexeyPechnikov/pygmtsar/tree/pygmtsar2/pubs)
+
+<img src="assets/PyGMTSAR-InSARdev-publications.png" width="50%"/>
 
 ## Contact
 

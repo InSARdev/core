@@ -7,7 +7,7 @@
 #
 # See the LICENSE file in the insardev_toolkit directory for license terms.
 # ----------------------------------------------------------------------------
-__version__ = '2026.10.6'
+__version__ = '2026.12.3'
 
 # unified progress indicators
 from .progressbar_joblib import progressbar_joblib

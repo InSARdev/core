@@ -675,7 +675,7 @@ class Batch(BatchCore):
             return BatchComplex(result)
         return Batch(result)
 
-    def fit1d(self, weight=None, baseline: str = 'BPR',
+    def fit1d(self, threshold: float = 0.0, weight=None, baseline: str = 'BPR',
               max_dh: float = 30.0,
               max_seasonal: float = 0.0,
               debug: bool = False) -> 'Batch':
@@ -715,10 +715,30 @@ class Batch(BatchCore):
 
         Parameters
         ----------
+        threshold : float
+            Gate on `coherence`, the NETWORK temporal coherence of the pairs a pixel uses (MintPy's
+            temporalCoherence, Pepe and Lanari 2006): a pixel below it has velocity, height and
+            seasonal NaN, `coherence` and `rmse` kept. The default 0 is no gate: every fitted pixel
+            within the bounds is returned with its `coherence` (fit1d is the fast estimator; gate
+            per case with a threshold, or use fit1d_network() for gated, precise work).
+
+            The coherence is |mean exp(i r)| over the pairs, r the residual of the pairs against
+            the per-date least-squares solution inverted from the same pairs (unweighted, no
+            model). The model's own residual is not used for the gate: it holds the motion that is
+            not linear in time and the per-date atmosphere, which are no noise, and it removed the
+            fast-uplift pixels of a scene; this one does not depend on the temporal shape of the
+            motion. It is 1 where a pixel's pairs hold no closed loop (a tree of dates - 1 pairs),
+            and the threshold removes nothing there; when a burst's whole pair network holds none,
+            the call warns once. The pairs must share ONE
+            REFERENCE: the arbitrary constant each unwrapped pair carries enters the residual, so
+            reference every pair to the same point or area first.
         weight : BatchUnit or None
             Per-pair correlation, aligned 1:1 with the pairs. Enters as
             gamma^2, bounded at 0.999: the unbounded gamma^2/(1-gamma^2) lets
-            one pair decide a low-correlation pixel.
+            one pair decide a low-correlation pixel. A pixel uses the pairs of
+            positive weight: their count n_eff (every pair without a weight)
+            must exceed the number of fitted parameters k, else all five
+            outputs are NaN, and rmse is inflated by n_eff/(n_eff-k).
         baseline : str
             Per-pair perpendicular baseline coordinate, default 'BPR'. RAISES
             when it is absent: a height-free fit reports a velocity that has
@@ -756,6 +776,11 @@ class Batch(BatchCore):
             times of year. Over a span well short of one, the annual columns
             collapse onto the rate column; the design report below states by
             how much rather than letting the split look decided.
+        debug : bool
+            Print the design report of every burst: the pair and parameter
+            counts and the per-radian sigma_velocity and sigma_height. Without
+            it the report is printed only when sigma_velocity is not finite or
+            the annual inflates the rate by more than x3. Default False.
 
         Returns
         -------
@@ -766,8 +791,8 @@ class Batch(BatchCore):
               `velocity`   rad/yr
               `height`     rad per unit ele2phase, NaN with no baseline
               `seasonal`   complex rad, 0 when max_seasonal=0
-              `coherence`  exp(-rmse^2/2) of the reported model
-              `rmse`       sqrt(-2 ln coherence), radians, n/(n-k) inflated
+              `coherence`  network temporal coherence of the pairs (see `threshold`), 0..1
+              `rmse`       residual of the reported linear model, radians, n_eff/(n_eff-k) inflated
 
             The model carries no epoch. Rate and height need none (a pair is a
             difference), and the annual is built on CALENDAR time: its columns
@@ -782,7 +807,7 @@ class Batch(BatchCore):
 
             NO `conncomp`: every pixel is solved alone.
 
-            A pixel refused by `max_dh` has velocity, height and seasonal NaN
+            A pixel refused by `max_dh` or by `threshold` has velocity, height and seasonal NaN
             while `coherence` and `rmse` survive, which is _3d_arc_fit()'s
             convention: they describe the fit that was attempted, and a caller
             diagnosing why a pixel was refused needs them.
@@ -792,6 +817,7 @@ class Batch(BatchCore):
         >>> model = (phase - phase.gaussian(wavelength=40000)).fit1d(weight=corr)
         >>> noise = phase - stack.predict(model, baseline='BPR')
         """
+        import warnings
         import numpy as np
         import pandas as pd
         import xarray as xr
@@ -808,6 +834,7 @@ class Batch(BatchCore):
         model_result = {}
         moved = []
         _ep_all = None  # computed on first use: once per call, so a missing ref_height warns once and not once per burst
+        no_loop = set()
         for key in self.keys():
             ds = self[key]
             # a PAIR dim, not merely a grid: `rng` and friends are (y, x)
@@ -840,6 +867,12 @@ class Batch(BatchCore):
             # t_rep - t_ref needs no origin). The annual runs on calendar years instead
             _, t_ref, t_rep = utils_fit1d.pair_time_origin(rd, pd_)
             cal_ref, cal_rep = utils_fit1d.calendar_years(rd), utils_fit1d.calendar_years(pd_)
+            # the pairs' date indices: the network the coherence is taken over
+            pair_dates = utils_fit1d.fit1d_pair_dates(rd, pd_)
+            n_pairs_, rank_, n_dates_ = utils_fit1d.fit1d_closed_loops(pair_dates)
+            if n_pairs_ == rank_:
+                no_loop.add(f"fit1d: the {n_pairs_} pairs over {n_dates_} dates hold no closed loop: "
+                            "coherence is 1 and threshold removes nothing")
 
             if 'radar_wavelength' not in ds:
                 raise KeyError(
@@ -959,8 +992,8 @@ class Batch(BatchCore):
             # the per-block kernel is utils_fit1d.fit1d_pairs_planes; the defaults
             # bind this key's values now, the graph runs later
             def _blk(b, wb=None, _A=A, _hh=has_h, _se=fit_seasonal, _m2r=meter2rad,
-                     _mh=max_dh, _ms=max_seasonal):
-                return utils_fit1d.fit1d_pairs_planes(b, _A, wb, _hh, _se, _mh, _ms, _m2r)
+                     _mh=max_dh, _ms=max_seasonal, _thr=threshold, _pd=pair_dates):
+                return utils_fit1d.fit1d_pairs_planes(b, _A, wb, _hh, _se, _mh, _ms, _m2r, _thr, _pd)
 
             # ONE TASK PER (y, x) BLOCK OF THE DATA, its pairs contracted inside (as BatchComplex.fit1d): the model keeps the data's (y, x) chunks
             args = (d_dask, 'pyx') if w_dask is None else (d_dask, 'pyx', w_dask, 'pyx')
@@ -980,6 +1013,8 @@ class Batch(BatchCore):
             if 'spatial_ref' in ds.coords:
                 mds = mds.assign_coords(spatial_ref=ds.spatial_ref)
             model_result[key] = mds
+        for _m in sorted(no_loop):
+            warnings.warn(_m)
         warn_secondary('fit1d', moved)
         graph_check('fit1d', model_result, self)
         return Batch(model_result)

@@ -75,7 +75,7 @@ def _apply_goldstein_2d_for_dask(phase_block, corr_block, psize=32, threshold=0.
 
 
 class BatchComplex(BatchCore):
-    def fit1d(self, threshold: float = 0.5, baseline: str = 'BPR',
+    def fit1d(self, threshold: float = 0.0, baseline: str = 'BPR',
               max_dh: float = 25.0, max_dv: float = 100.0,
               step_dh: float = 8.0, step_dv: float = 2.0,
               adaptive: bool = False) -> 'Batch':
@@ -85,8 +85,10 @@ class BatchComplex(BatchCore):
         The 1d twin of fit1d_network(): the same `_3d_arc_fit` kernel on each pixel's
         own series instead of on arcs. `velocity` and `height` are named and
         scaled as fit1d_network()'s, so predict(model) inverts both. No self-check: a
-        pixel is NaN where its solution lies beyond `max_dh`/`max_dv` or it has
-        no non-zero date, and its `coherence` says what the rest is worth.
+        pixel is NaN where its solution lies beyond `max_dh`/`max_dv`, where its
+        fitted coherence is below `threshold`, or where it has at most p
+        non-zero dates (p = 2, or 3 with a baseline; that fit is exact), and
+        its `coherence` says what the rest is worth.
 
         No annual term (the kernel refuses one). For evenly spread dates, an
         annual amplitude above 1.435 rad lets a sideband one cycle/yr away
@@ -95,8 +97,15 @@ class BatchComplex(BatchCore):
         Parameters
         ----------
         threshold : float
-            Input gate: |sum z_d| / n over the non-zero dates, after the block
-            screen and before the pixel's fit; pixels below it are NaN.
+            The pixel's fitted coherence, the `coherence` output, after its own
+            rate and height; pixels below it are NaN in every output. The
+            default 0 is no gate: every fitted pixel within the bounds is
+            returned with its `coherence` (fit1d is the fast estimator; gate
+            per case with a threshold, or use fit1d_network() for gated,
+            precise work). The refinement is skipped where the
+            coherence on the coarse lattice cannot reach it, as in
+            fit1d_network(). A pixel with at most p non-zero dates is NaN: its
+            fit is exact, its coherence 1 by construction.
         baseline : str
             Name of the per-date perpendicular baseline variable; the DEM error
             is solved jointly with the rate. None or a missing variable (no

@@ -2082,6 +2082,95 @@ def _check_closest_approach(offset, at_edge, arg, search_half_window=SEARCH_HALF
     return max(float(arg), 0.0)
 
 
+def _bh_sign_check(label, bh, dr, r_hat, v_hat, look, r_norm):
+    """Check the sign of the horizontal baseline bh of satellite_baseline at one position of the reference record.
+
+    The sign is GMTSAR's get_sign: the orbit direction, the look side and the longitude test (the repeat position east or west
+    of the reference) decide it, at the start, the centre and the end of the record. A sign computation bug gives a wrong sign
+    at a position: bh then lies on the other side of the reference track than the repeat orbit does. That is all this check
+    judges: no angle and no length. Fixed limits on the change of alpha (5 deg) or of the baseline length (10 %) between the
+    positions were measured on Sentinel-1 bursts (2.75 s) and tripped on whole Envisat frames (about 16 s) of the Rosamond
+    stack on real orbit geometry (the vector moves 3.4-13 m over half a frame, as on passing dates: 25.77 m, alpha -60.83 ->
+    -68.40 deg; 112 -> 125 m; 99.72 m, 6.26 deg; 84.96 m, 5.02 deg).
+
+    The cross-track unit vector toward the look side is c_hat = look * unit(v_hat x r_hat) (moving north, v_hat x r_hat points
+    east, the right side), the projection p = dr . c_hat: GMTSAR's bh is positive when the repeat lies on the look side of the
+    reference track. The reference's frame is r_hat, c_hat and a_hat = unit(v_hat - (v_hat . r_hat) r_hat) (along track: the
+    velocity is not exactly horizontal, its radial part is about 1e-3 of it), dr = p c_hat + bv r_hat + b_off a_hat. The
+    longitude test reads the east-west difference: to first order dr . e_hat = p (c_hat . e_hat) + b_off (a_hat . e_hat)
+    (e_hat the east unit vector), and the longitude difference of two points dr apart departs from it by at most about
+    |dr|**2 / |r|. So the longitude test can differ from the cross-track side only when
+    |p (c_hat . e_hat)| <= |b_off (a_hat . e_hat)| + |dr|**2 / |r|. It raises when the cross-track separation decides the
+    longitude test (it exceeds that bound plus 1e-3 m, a sign error under 1 mm moves no output measurably; the solver's own
+    rounding is about 5e-5 m) and the sign of bh disagrees with the sign of p. Near the turn of the orbit c_hat . e_hat goes to
+    0 and the longitude test does not tell the side: nothing is judged there (nor at a pole, where e_hat is undefined).
+
+    Parameters
+    ----------
+    label : str
+        The position: 'start', 'centre' or 'end'.
+    bh : float
+        The signed horizontal baseline of the code at the position (m).
+    dr : array_like
+        The baseline vector at the position, repeat minus reference position, ECEF (m).
+    r_hat : array_like
+        The reference's radial unit vector.
+    v_hat : array_like
+        The reference's velocity unit vector.
+    look : int
+        +1 right-looking, -1 left-looking.
+    r_norm : float
+        The reference's geocentric radius |r| (m).
+
+    Returns
+    -------
+    dict
+        The measurements: p, b_off, ce (c_hat . e_hat), ae (a_hat . e_hat), cross (|p ce|), bound (the bound of the
+        longitude test plus the 1e-3 m), margin (cross - bound), judged (margin > 0) and the sign of bh and of p.
+
+    Raises
+    ------
+    AssertionError
+        A sign error of bh at the position (the message names the position, bh, p, b_off and the east components).
+
+    Examples
+    --------
+    >>> r = np.array([7.0e6, 0.0, 0.0]); v = np.array([0.0, 0.0, 1.0])
+    >>> d = np.array([0.0, 100.0, 0.0])
+    >>> _bh_sign_check('start', 100.0, d, r / 7.0e6, v, 1, 7.0e6)['judged']
+    True
+    """
+    dr = np.asarray(dr, dtype=float)
+    r_hat = np.asarray(r_hat, dtype=float)
+    v_hat = np.asarray(v_hat, dtype=float)
+    c_hat = look * np.cross(v_hat, r_hat)
+    c_hat = c_hat / np.linalg.norm(c_hat)
+    p = float(np.dot(dr, c_hat))
+    a_hat = v_hat - np.dot(v_hat, r_hat) * r_hat
+    a_hat = a_hat / np.linalg.norm(a_hat)
+    b_off = float(np.dot(dr, a_hat))
+    e_hat = np.cross([0.0, 0.0, 1.0], r_hat)
+    e_norm = np.linalg.norm(e_hat)
+    sign_bh, sign_p = int(np.sign(bh)), int(np.sign(p))
+    if e_norm < 1e-12:
+        # at a pole the east direction is undefined: the longitude test tells nothing
+        return dict(p=p, b_off=b_off, ce=float('nan'), ae=float('nan'), cross=0.0, bound=float('inf'), margin=float('-inf'),
+                    judged=False, sign_bh=sign_bh, sign_p=sign_p)
+    e_hat = e_hat / e_norm
+    ce, ae = float(np.dot(c_hat, e_hat)), float(np.dot(a_hat, e_hat))
+    cross = abs(p * ce)
+    bound = abs(b_off * ae) + float(np.dot(dr, dr)) / r_norm + 1e-3 * abs(ce)
+    margin = cross - bound
+    judged = margin > 0
+    if judged and sign_bh != sign_p:
+        raise AssertionError(
+            f"The horizontal baseline sign at the {label} disagrees with the cross-track side of the repeat orbit: "
+            f"bh={bh:.4f} m, p={p:.4f} m, b_off={b_off:.4f} m, east components of the cross-track and along-track unit "
+            f"vectors {ce:.6f} and {ae:.6f}. This indicates a sign computation bug.")
+    return dict(p=p, b_off=b_off, ce=ce, ae=ae, cross=cross, bound=bound, margin=margin, judged=bool(judged),
+                sign_bh=sign_bh, sign_p=sign_p)
+
+
 def satellite_baseline(orbit_df1: "pd.DataFrame", orbit_df2: "pd.DataFrame",
                        clock_start: float, prf: float,
                        num_valid_az: int, num_patches: int, nrows: int,
@@ -2161,6 +2250,9 @@ def satellite_baseline(orbit_df1: "pd.DataFrame", orbit_df2: "pd.DataFrame",
         repeat scene start; the message gives the value used), lies on a window edge, or the squared baseline is NaN:
         the orbits do not match the pair.
         A negative squared baseline inside the window is a rounded zero: the baseline is 0 (a self-baseline gives 0).
+    AssertionError
+        A sign error of the horizontal baseline bh at the start, the centre or the end of the reference record: bh on the
+        other side of the reference track than the repeat orbit (_bh_sign_check; nothing else is judged).
 
     Examples
     --------
@@ -2441,11 +2533,13 @@ def satellite_baseline(orbit_df1: "pd.DataFrame", orbit_df2: "pd.DataFrame",
         # SC_height at this position
         sc_height = r1 - earth_radius if earth_radius is not None else r1 - 6371000.0
 
-        return baseline_val, alpha_val, b_offset, sc_height
+        # what the bh sign check needs at this position
+        sign_args = dict(bh=bh, dr=db, r_hat=np.array([xu, yu, zu]), v_hat=uv, r_norm=r1)
+        return baseline_val, alpha_val, b_offset, sc_height, sign_args
 
     # Compute at center and end
-    baseline_center, alpha_center, b_offset_center, sc_height_center = compute_baseline_at_time(t1c)
-    baseline_end, alpha_end, b_offset_end, sc_height_end = compute_baseline_at_time(t1e)
+    baseline_center, alpha_center, b_offset_center, sc_height_center, sign_args_center = compute_baseline_at_time(t1c)
+    baseline_end, alpha_end, b_offset_end, sc_height_end, sign_args_end = compute_baseline_at_time(t1e)
 
     if rlook is not None:
         # At the scene CENTRE, not at GMTSAR's start: on a NISAR scene the start value is up to 1.7% further
@@ -2472,59 +2566,14 @@ def satellite_baseline(orbit_df1: "pd.DataFrame", orbit_df2: "pd.DataFrame",
     alpha_center_deg = float(np.degrees(alpha_center))
     alpha_end_deg = float(np.degrees(alpha_end))
 
-    # Validate baseline parameter consistency
-    # Alpha should vary smoothly along the scene (< 5° variation is reasonable for ~2.5s burst)
-    # Exception: when baseline is nearly vertical (|alpha| near 90°), small bh changes can flip sign
-    def alpha_variation(a1, a2):
-        """Compute alpha variation, handling the ±180° angle wraparound and the
-        ±90° vertical-baseline sign flip."""
-        diff = abs(a1 - a2)
-        # alpha is a circular angle in (-180°, 180°]: e.g. 179.99° and -180.00° are
-        # 0.01° apart, not 359.99°. Take the shorter arc before any further checks.
-        if diff > 180:
-            diff = 360 - diff
-        # For nearly vertical baselines, +90° and -90° are effectively the same
-        # (both mean bh≈0, just different sign): a 180° gap is a benign vertical flip.
-        near_vertical = (abs(abs(a1) - 90) < 15) and (abs(abs(a2) - 90) < 15)
-        if near_vertical and diff > 90:
-            diff = 180 - diff  # Wrapped difference for vertical baseline flip
-        return diff
-
-    # Only validate when the baseline is long enough for alpha to be determined.
-    # For self-baseline (baseline ≈ 0), alpha is numerically undefined (arctan2 of tiny values),
-    # and a short baseline is barely better: the baseline vector moves well under a metre along
-    # a burst whatever its length, so the angle it subtends grows as 1/baseline. Measured on
-    # Sentinel-1, alpha varies by 5.37° over a 7.5m baseline and by 0.03° over a 400m one, both
-    # being the same movement of the vector, and it stays under 1.2° for every baseline above
-    # 25m. GMTSAR itself validates none of this and reads bperp from alpha_start alone.
-    baseline_mean = (baseline_start + baseline_center + baseline_end) / 3
-    if baseline_mean > 25.0:
-        # Alpha should vary smoothly along the scene (< 5° variation)
-        alpha_var_sc = alpha_variation(alpha_start_deg, alpha_center_deg)
-        alpha_var_ce = alpha_variation(alpha_center_deg, alpha_end_deg)
-        assert alpha_var_sc < 5.0, (
-            f"Alpha varies too much between start and center: {alpha_var_sc:.2f}° "
-            f"(start={alpha_start_deg:.2f}°, center={alpha_center_deg:.2f}°, "
-            f"baseline={baseline_mean:.2f}m). "
-            f"This indicates a sign computation bug."
-        )
-        assert alpha_var_ce < 5.0, (
-            f"Alpha varies too much between center and end: {alpha_var_ce:.2f}° "
-            f"(center={alpha_center_deg:.2f}°, end={alpha_end_deg:.2f}°, "
-            f"baseline={baseline_mean:.2f}m). "
-            f"This indicates a sign computation bug."
-        )
-        # Baseline length should vary smoothly (< 10% variation)
-        baseline_var_sc = abs(baseline_start - baseline_center) / baseline_mean * 100
-        baseline_var_ce = abs(baseline_center - baseline_end) / baseline_mean * 100
-        assert baseline_var_sc < 10.0, (
-            f"Baseline varies too much between start and center: {baseline_var_sc:.1f}% "
-            f"(start={baseline_start:.2f}m, center={baseline_center:.2f}m)"
-        )
-        assert baseline_var_ce < 10.0, (
-            f"Baseline varies too much between center and end: {baseline_var_ce:.1f}% "
-            f"(center={baseline_center:.2f}m, end={baseline_end:.2f}m)"
-        )
+    # Validate the sign of bh at the start, the centre and the end (GMTSAR's get_sign: orbit direction, look side and the
+    # longitude test). Only a sign error is judged, against the cross-track side of the repeat orbit: the limits this check
+    # had on the change of alpha (5 deg) and of the length (10 %) between the positions were measured on Sentinel-1 bursts
+    # (2.75 s) and tripped on whole Envisat frames (about 16 s) on real geometry (see _bh_sign_check)
+    look = 1 if lookdir == 'R' else -1
+    _bh_sign_check('start', bh1, db_start, np.array([xu1, yu1, zu1]), uv_start, look, r1_start)
+    _bh_sign_check('centre', look=look, **sign_args_center)
+    _bh_sign_check('end', look=look, **sign_args_end)
 
     # SC_height should vary smoothly
     # For S1 bursts (~2.5s): <100m variation
@@ -3378,6 +3427,20 @@ def native_doppler_shift(bins, native):
     the ground point P), which changes by about 6 m/s across an ALOS-1 swath: it is linear in the bin between its values at
     the first and the last bin.
 
+    The bistatic term: with native['bistatic'] true the shift also holds R / c x PRF lines (c the speed of light, R the
+    zero-Doppler slant range of the bin), where R / c is the time the pulse needs to reach the ground, during which the satellite
+    moves on. A product whose zero-Doppler times are those of the transmit instant (ESA's Envisat ASAR and ERS IMS images) is
+    imaged R / c later along the orbit: the UZH guide to the geocoding of SAR images (UZH-S1-GC-AD issue 1.12, Table 10) lists
+    ENVISAT ASAR with "'Bistatic' correction made: No", and ESA's ten-year Envisat review (Miranda et al. 2013) says that without
+    the standard correction "a range-dependent azimuth bias of ~20m is introduced". SNAP (microwave-toolbox
+    RangeDopplerGeocodingOp) adds slantRange / c to the zero-Doppler time of every product without a bulk correction, Envisat and
+    ERS included; ISCE2's optional geo2rdr term (BISTATIC_DELAY_CORRECTION_FLAG) adds 2 R / c and is off in its stacks. Measured
+    at Rosamond (Envisat, track 120 ascending, 2007, 39 reflector-dates): the reflector peaks lie +4.41 lines (sd 0.15) after the
+    zero-Doppler line, where R / c x PRF is 4.61 lines; GMTSAR's envi_slc_decode time bias of -4.25 / PRF is the same term frozen
+    near the near range. Without the key (ALOS-1 and the other native geometries) the result is that of the Doppler centroid
+    alone. The term moves the line and adds no phase ('bistatic' does not enter native_doppler_phase: the ESA image is focused
+    at zero Doppler; an Envisat date's phase holds only its range-linear 'range_phase_rate' term, utils_esa.ESA_LOD_RATE).
+
     Measured on raw/alos1_rosamond (three dates, ground points of the GLO DEM over the whole swath; unit A3 of the SLC
     preprocessor plan) against the exact solve (insardev_toolkit utils_alos2_orbit.geo2rdr at the leader's centroid minus at
     zero Doppler): the shifts are -271 .. -279 lines and this form is within 0.026 lines of them with the velocity at the
@@ -3392,21 +3455,28 @@ def native_doppler_shift(bins, native):
         The native-geometry parameters of the date: 'fd1' (Hz) and 'fdd1' (Hz/m) of the Doppler centroid fd1 + fdd1 R at the
         slant range R; 'wavelength' (m); 'prf' (Hz); 'near_range' (m, the slant range of bin 0) and 'range_pixel' (m, the bin
         spacing c / (2 rng_samp_rate)); 'velocity' (m/s, the effective velocity at the first and the last bin, a pair) and
-        'pixels' (the bins of a line).
+        'pixels' (the bins of a line); optional 'bistatic' (bool, False when absent): add the bistatic term R / c x PRF.
 
     Returns
     -------
     numpy.ndarray
-        The image line minus the zero-Doppler line, float64, the shape of bins (negative for a positive centroid).
+        The image line minus the zero-Doppler line, float64, the shape of bins (negative for a positive centroid, positive
+        for the bistatic term).
 
     Examples
     --------
     >>> native = dict(fd1=66.7, fdd1=-8.5e-5, wavelength=0.2360571, prf=2159.827, near_range=846566.6,
     ...               range_pixel=9.3685, velocity=(7182.4, 7176.4), pixels=4672)
     >>> np.round(native_doppler_shift([0.0, 2335.0, 4671.0], native), 2)
+    >>> bistatic = dict(fd1=0.0, fdd1=0.0, wavelength=0.0562356, prf=1652.4, near_range=826000.0,
+    ...                 range_pixel=7.8, velocity=(7100.0, 7100.0), pixels=5000, bistatic=True)
+    >>> np.round(native_doppler_shift([0.0, 2500.0, 4999.0], bistatic), 3)
     """
     R, fdc, v2 = _native_doppler(bins, native)
-    return -native['wavelength'] * fdc * R / (2.0 * v2) * native['prf']
+    shift = -native['wavelength'] * fdc * R / (2.0 * v2) * native['prf']
+    if native.get('bistatic', False):
+        shift = shift + R / 299792458.0 * native['prf']
+    return shift
 
 
 def native_doppler_phase(bins, native):
@@ -3419,12 +3489,17 @@ def native_doppler_phase(bins, native):
     R_squint = R / sqrt(1 - s^2), s = wavelength fdc(R) / (2 v). Measured on raw/alos1_rosamond as native_doppler_shift():
     R_squint - R is 0.46-0.51 m, and this form is within 0.001 fringe of the exact solve.
 
+    A date with native['range_phase_rate'] (radians per metre of slant range, utils_esa.esa_native_geometry: the Envisat ASAR local
+    oscillator drift) has the term native['range_phase_rate'] x R added to the phase, R the zero-Doppler slant range of the bin.
+    Without the key the phase is exactly the Doppler term above.
+
     Parameters
     ----------
     bins : array_like
         0-based range bins of the date's zero-Doppler geometry (NaN gives NaN).
     native : dict
-        The native-geometry parameters of the date (native_doppler_shift()).
+        The native-geometry parameters of the date (native_doppler_shift()), with 'range_phase_rate' when the date has the
+        range-linear term.
 
     Returns
     -------
@@ -3436,10 +3511,16 @@ def native_doppler_phase(bins, native):
     >>> native = dict(fd1=66.7, fdd1=-8.5e-5, wavelength=0.2360571, prf=2159.827, near_range=846566.6,
     ...               range_pixel=9.3685, velocity=(7182.4, 7176.4), pixels=4672)
     >>> np.round(native_doppler_phase([0.0, 2335.0, 4671.0], native) / (2 * np.pi), 3)
+    >>> envisat = dict(fd1=0.0, fdd1=0.0, wavelength=0.0562356, prf=1652.4, near_range=826000.0, range_pixel=7.8,
+    ...                velocity=(7100.0, 7100.0), pixels=5000, range_phase_rate=-1.0e-3)
+    >>> np.round(native_doppler_phase([0.0, 2500.0, 4999.0], envisat), 3)
     """
     R, fdc, v2 = _native_doppler(bins, native)
     s2 = (native['wavelength'] * fdc) ** 2 / (4.0 * v2)
-    return 4.0 * np.pi / native['wavelength'] * R * (1.0 / np.sqrt(1.0 - s2) - 1.0)
+    phase = 4.0 * np.pi / native['wavelength'] * R * (1.0 / np.sqrt(1.0 - s2) - 1.0)
+    if 'range_phase_rate' in native:
+        phase = phase + native['range_phase_rate'] * R
+    return phase
 
 
 def native_doppler_lines(native, num_lines):

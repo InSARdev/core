@@ -35,14 +35,14 @@ setup(
     description='InSAR.dev (Python InSAR): Satellite Interferometry Framework',
     long_description=long_description,
     long_description_content_type='text/markdown',
-    url='https://github.com/AlexeyPechnikov/pygmtsar',
+    url='https://github.com/AlexeyPechnikov/InSARdev',
     author='Alexey Pechnikov',
     author_email='alexey@pechnikov.dev',
-    license='InSAR.dev Personal License',
+    license='InSAR.dev Source-Available License',
     license_files=['LICENSE'],
     packages=['insardev'],
     include_package_data=True,
-    install_requires=['insardev_toolkit>=2026.10.6',
+    install_requires=['insardev_toolkit>=2026.12.3',
                       'xarray',
                       'bottleneck',
                       'numpy',
@@ -53,6 +53,8 @@ setup(
                       'rasterio',
                       'rioxarray',
                       'distributed',
+                      'dask-geopandas',
+                      'psutil',
                       'dask[complete]',
                       'zarr',
                       'tensorstore',
@@ -61,15 +63,13 @@ setup(
                       'rocket-fft>=0.4.1',
                       'pyproj',
                       'scipy',
-                      'scikit-learn',
                       'statsmodels>=0.14.0',
                       'matplotlib',
                       'adjustText',
                       'fsspec',
                       'tqdm',
                       'joblib',
-                      'opencv-python',
-                      'uvloop'
+                      'opencv-python'
                       ],
     extras_require={
                       'vtk_support': ['vtk', 'panel']
@@ -87,5 +87,5 @@ setup(
         'Programming Language :: Python :: 3.13'
     ],
     python_requires='>=3.12',
-    keywords='satellite interferometry, InSAR, remote sensing, geospatial analysis, elevation, Sentinel-1, SBAS, PSI'
+    keywords='satellite interferometry, SAR, InSAR, remote sensing, ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, Sentinel-1, SBAS, PSI, geospatial analysis'
 )

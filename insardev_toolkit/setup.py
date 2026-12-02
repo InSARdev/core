@@ -53,7 +53,6 @@ setup(
                       'geopandas',
                       'distributed>=2024.1.0',
                       'dask[complete]>=2024.4.1',
-                      'zarr',
                       'joblib',
                       'tqdm',
                       'ipywidgets',
@@ -95,5 +94,5 @@ setup(
         'Programming Language :: Python :: 3.13'
     ],
     python_requires='>=3.12',
-    keywords='remote sensing, geospatial analysis, DEM, topography, SRTM, Copernicus, ALOS, OpenStreetMap, OSM, Google Maps, ASF, NetCDF, GeoTIFF, VTK'
+    keywords='satellite interferometry, SAR, InSAR, remote sensing, ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, Sentinel-1, geospatial analysis, DEM, topography, SRTM, Copernicus, OpenStreetMap, OSM, Google Maps, ASF, ESA, CDSE, ERA5, VMF3, IONEX, NetCDF, GeoTIFF, VTK'
 )

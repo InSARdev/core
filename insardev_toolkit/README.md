@@ -4,10 +4,13 @@ Utility functions and helper tools for the InSAR.dev ecosystem.
 
 ## Features
 
-- DEM downloading (Copernicus GLO-30/GLO-90, NASA SRTM, JAXA ALOS)
+- DEM downloading (Copernicus GLO-30/GLO-90, NASA SRTM, JAXA ALOS) and land mask downloading
 - Sentinel-1 burst downloads store each burst's orbit in its annotation, the precise orbit (POEORB) once published, else the newest restituted orbit (RESORB); no orbit file is written; `update` rewrites it when a more precise or newer orbit is published
 - Sentinel-1 orbit file (EOF) downloading with `EOF().download`, for bursts downloaded before the orbits were stored in them
-- Sentinel-1 SLC downloading from ASF (Alaska Satellite Facility)
+- SAR downloading from ASF (Alaska Satellite Facility) with `ASF.search` and `ASF.download`: Sentinel-1 bursts, NISAR RSLC granules, ALOS-2 PALSAR-2 ScanSAR L1.1 subswaths, ALOS-1 PALSAR L1.1 (SLC) and L1.0 (raw) products; NISAR, ALOS-2 and ALOS-1 optionally cropped to a bbox
+- Sentinel-1 burst downloading from the Copernicus Data Space Ecosystem (`CDSE`), the same burst IDs as ASF
+- Envisat ASAR and ERS-1/ERS-2 SAR IMS (SLC) downloading from the ESA (A)SAR Online Dissemination service with `ESA.search` and `ESA.download`, cropped to a bbox with the precise orbit embedded; without an ESA account through the insar.dev cache proxy
+- Local Sentinel-1 SAFE archives translated into the per-burst layout of `ASF.download` (`PyGMTSAR().safeload`)
 - Map tile downloading (XYZ, OpenStreetMap, Google Maps)
 - ERA5 pressure-level downloading: the ECMWF reanalysis on 37 pressure levels from the Google ARCO v3 copy (ERA5T for the latest hours), cut to 1-degree tiles
 - VMF3 tropospheric grid downloading (TU Wien): 6-hourly grids cut to 1-degree tiles by byte ranges, node heights kept
@@ -84,14 +87,14 @@ Append mode: a tile file that exists and reads is kept and listed as `existing`,
 are fetched and written, and the VRT is rewritten from all the tile files present, so a larger area or a later date extends
 the index. VMF3 and the epoch store fetch the new tiles in parallel: `n_jobs=8` by default, joblib with the loky backend,
 and `n_jobs=1` runs in-process. `HTTP.download_jobs` caps the count at two workers per CPU this process may use. IONEX
-fetches its days with `n_jobs=8` by default, under the same cap. ERA5.download takes no `n_jobs`. A tile file of the epoch
+fetches its days with `n_jobs=8` by default, under the same cap. ERA5.download takes `n_jobs=8` too: the hours read at once, in threads of this process. A tile file of the epoch
 store that exists but cannot be read stops the store before any fetch or write, with one line starting `ERROR:` that names
 the file and says to delete it; nothing is fetched again automatically. ERA5 writes its own tiles (`ERA5.py`). IONEX takes
 `skip_exist=True` by default, and `skip_exist=False` downloads the days again. A missing day or a missing account raises
 `ValueError` with a one-line message starting `ERROR:`.
 
 Package exports (`insardev_toolkit/__init__.py`): `progressbar_joblib`, `progressbar`, `datagrid`, `EOF`, `NCubeVTK`, `ASF`,
-`CDSE`, `ERA5`, `IONEX`, `VMF3`, `PyGMTSAR`, `Tiles`, `XYZTiles`, `MultiInstanceManager`, `download`, `unzip` and `UI`.
+`ESA`, `CDSE`, `ERA5`, `IONEX`, `VMF3`, `PyGMTSAR`, `Tiles`, `XYZTiles`, `MultiInstanceManager`, `download`, `unzip` and `UI`.
 The atmosphere modules are not exported by the package; they are imported as modules, for example
 `from insardev_toolkit import utils_tropo, utils_iono, utils_atmosphere`.
 
@@ -111,7 +114,7 @@ tables = opened.phase()    # ERA5, VMF3: hydro, wet (time, tile, ty, tx, height)
 - ERA5 and VMF3: `hydro` and `wet` are the zenith delays in phase units (-4 pi / wavelength times the delay), over the ellipsoidal heights `height` (m); `utils_tropo.zenith_tiles` builds them. IONEX: `tec` (time, lat, lon) is the zenith TEC phase in radians, and `shell` (no dims) is R + H in metres from the day files, checked to agree (`utils_iono.zenith_tiles`). Each tile is read once per opened model.
 - `mapping` (ERA5, VMF3) holds the coefficients `a`, `b`, `c` and `K` of each component (hydrostatic, wet): GMF for ERA5, VMF3 for VMF3. `height_term` is the vector `v, a, b, c` of the height term (`v = 0`: no term). IONEX has no wet term, mapping or height axis.
 - The coordinates `x` and `y` (tile, ty, tx) of ERA5 and VMF3 are the nodes in the output CRS (lon and lat when the CRS is None); `lat` and `lon` are the model's nodes; `tile y0` and `tile x0` locate each tile. IONEX has the coordinates time, lat and lon.
-- The caller evaluates its own pixels from these tables: bilinear over the 4 nodes of the pixel's cell, linear in the height, with the mapping at the pixel's incidence. The public static helpers `mapping_cf` (the continued fraction), `mapping_form` (the one-division form), `height_term` (the Niell height term) and `pierce_point` (the IONEX single-layer pierce point and its effective incidence; the mapping factor is 1 / cos of that incidence) are the formulas of the callers' kernels (core's Stack, ecef), not for notebooks.
+- The caller evaluates its own pixels from these tables: bilinear over the 4 nodes of the pixel's cell, linear in the height, with the mapping at the pixel's incidence. The public functions of `utils_atmosphere` `mapping_cf` (the continued fraction), `mapping_form` (the one-division form), `height_term` (the Niell height term) and `pierce_point` (the IONEX single-layer pierce point and its effective incidence; the mapping factor is 1 / cos of that incidence) are the formulas of the callers' kernels (core's Stack, ecef), not for notebooks.
 - IONEX is one layer on the shell `R + H`: the caller's mapping is `mapping_cf(0, 0, 0, s)`, `s = sqrt(cos^2 z + (1 - k^2) sin^2 z)`, `k = R / (R + H)`, that is `1 / sqrt(1 - (k sin z)^2)`; the look azimuth and the pierce point are the caller's (`pierce_point`).
 - `Stack.load(..., tropo=, iono=)` keeps the folders as attributes of each burst. `Stack.troposphere_phase()` (ERA5 or VMF3) is -4 pi / wavelength times the delay; `Stack.ionosphere_phase(factor=0.78)` is +4 pi / wavelength times it. The corrected phase is the phase minus the returned phase.
 - `utils_tropo.model(path)` and `utils_iono.model(path)` name the model of a folder; `verify(path, times)` checks that the stored epochs or maps the times need exist, and reads no values.

@@ -22,6 +22,12 @@ raw/esa_ers_wells and raw/esa_envisat_naples (session/patches/preproc/reports/E0
 lie on the zero-Doppler geometry of the embedded precise orbit within -0.022 .. +0.056 line (Envisat) and -0.265 .. +0.153 line (ERS)
 when each tie point is taken at the height the product used (the float32 at byte 1541 of the MAIN PROCESSING PARAMS record).
 
+Three corrections turn the annotated geometry into the measured one (units ESAGEO and LODCORR of the SLC preprocessor plan): the
+bistatic azimuth term R / c x PRF lines per pixel in the geocoding (esa_native_geometry; ESA's zero-Doppler times do not include
+the transmit-to-receive time), a range constant per product suffix added to the annotated near range (ESA_RANGE_BIAS, in esa_prm),
+both measured on the corner reflectors of Rosamond, and for Envisat ASAR the local oscillator drift, a per-date phase term linear in
+the slant range (ESA_LOD_RATE, esa_native_geometry's 'range_phase_rate'), measured on whole frames over Rosamond.
+
 The GEOLOCATION GRID of a crop is kept unchanged from the product: its records refer to the lines of the WHOLE product, not the
 crop (utils_envisat option a). A tie line becomes a crop line by subtracting the crop's first product line, which follows from the
 crop's first line time and the line interval (esa_first_line). The SPH corner coordinates also describe the whole product: the
@@ -44,9 +50,28 @@ ESA_NAME = re.compile(r'^(ENV|ER1|ER2)_(\d{3}|[0-9A-Z]\d{4})_(\d{4})_(IS[1-7])_(
 # the suffix of each platform prefix, and GMTSAR's SC_identity of the suffix (envi_slc_decode.c: .N1 6, .E1 1, .E2 2)
 ESA_SUFFIX = {'ENV': 'N1', 'ER1': 'E1', 'ER2': 'E2'}
 ESA_SC_IDENTITY = {'N1': 6, 'E1': 1, 'E2': 2}
+# the range bins added to the annotated near range, by product suffix (esa_prm). Measured at Rosamond, track 120 ascending, 2007,
+# by the corrections tests of the verifications (tests/envisat|ers/t_cr_rosamond_corrections.py): the reflector offsets in samples,
+# both radar positions by the exact solve (SAT_llt2rat at the peak and at the surveyed position and height), minus the ERA5 and
+# IONEX slant delay; Envisat 39 reflector-dates, +0.810 bin (SE 0.008); ERS-2 37 reflector-dates, -4.777 bin (SE 0.008); ERS-1
+# takes ERS-2's value (ERS-1 within 0.2-0.4 bin of ERS-2 by the alignment of the E0 study; Mohr and Madsen 2001: 0.47 bin);
+# GMTSAR's envi_slc_decode range biases (Envisat -0.8, ERS-2 -5.3, ERS-1 -10.52) are not used (Envisat's has the opposite sign,
+# ERS-1's is contradicted)
+ESA_RANGE_BIAS = {'N1': 0.810, 'E1': -4.777, 'E2': -4.777}
 # the step of the orbit given to the package (s), as ALOS-2's (utils_alos2.ALOS2_ORBIT_STEP): the embedded precise orbit (60 s
 # Envisat, 30 s ERS) densified by the toolkit's 8-point Lagrange interpolation
 ESA_ORBIT_STEP = 10.0
+# the Envisat ASAR local oscillator drift (LOD): the apparent line-of-sight displacement towards the satellite of a date grows with
+# its time since ESA_LOD_EPOCH and with the slant range, rate x years x R (per year, ESA_LOD_RATE). Measured on whole Envisat frames
+# of track 120, frame 693 (ascending, IS2 VV) over the Rosamond calibration site: 53 dates 2003-10-29 .. 2010-09-22, 369 pairs (at
+# most 400 days and 1000 m apart), ERA5 and IONEX removed; per pair the LOS displacement fitted by a + b R + c A on the coherent
+# cells (R the slant range, A the azimuth; trimmed fit), b inverted per date, a line over time: +4.470e-7 per year (bootstrap sd
+# 0.22e-7); the two halves of the span 4.48e-7 and 4.39e-7, the quadratic term -1.0e-8 (sd 1.9e-8): a constant rate. Envisat ASAR
+# only, ERS has no entry. The epoch is Envisat's launch: any fixed epoch gives the same interferograms (another epoch adds the same
+# rate x offset x R term to every date, which cancels in a pair), and a fixed one makes the correction of a date independent of
+# the stack it is processed in.
+ESA_LOD_RATE = {'N1': 4.47e-7}
+ESA_LOD_EPOCH = datetime(2002, 3, 1)
 # the offsets of the MAIN PROCESSING PARAMS fields read here (EPR ASAR_Main_ADSR, bundled in GMTSAR): the first values of
 # image_parameters.tx_pulse_len_value (s) and tx_pulse_bw_value (Hz), big-endian float32
 MAIN_PULSE_LENGTH = 723
@@ -191,8 +216,8 @@ def esa_timing(path: str, header: dict = None) -> dict:
     The first line is the SPH FIRST_LINE_TIME (the zero-Doppler time of the crop's first MDS1 record, rewritten by the download),
     the line interval the MAIN PROCESSING PARAMS line_time_interval (PRF = its inverse); the near range is c / 2 times the two-way
     slant range time of the first sample, from the first tie point of the GEOLOCATION GRID (utils_envisat.read_header's
-    near_range_time, GMTSAR's and ISCE2's near range without their biases); the crop's first product line is that of
-    esa_first_line.
+    near_range_time): the annotated near range of GMTSAR, ISCE2 and SNAP, without the measured range constant, which esa_prm
+    adds (ESA_RANGE_BIAS); the crop's first product line is that of esa_first_line.
 
     Parameters
     ----------
@@ -205,7 +230,7 @@ def esa_timing(path: str, header: dict = None) -> dict:
     -------
     dict
         'day' (datetime, midnight UTC of the first line's date), 'start' (seconds of that day of line 0), 'prf' (Hz), 'near_range'
-        (m), 'lines', 'pixels', 'first_line' (the 0-based product line of crop line 0).
+        (m, the annotated one), 'lines', 'pixels', 'first_line' (the 0-based product line of crop line 0).
 
     Raises
     ------
@@ -307,11 +332,12 @@ def esa_prm(path: str) -> dict:
     PRM parameters of an Envisat or ERS crop.
 
     The keys of utils_alos2.alos2_prm, from the header (esa_header, esa_timing) and the file name:
-    - clock_start, clock_stop, SC_clock_start, SC_clock_stop: the SPH FIRST_LINE_TIME and lines / PRF, the 0-based day as alos2_prm
-      (GMTSAR's envi_slc_decode adds a time bias per satellite: ERS-1 +19.2501 / PRF, Envisat -4.25 / PRF; none here, as ISCE2);
+    - clock_start, clock_stop, SC_clock_start, SC_clock_stop: the SPH FIRST_LINE_TIME (GMTSAR's time biases, ERS-1 +19.2501 / PRF
+      and Envisat -4.25 / PRF in envi_slc_decode, are not used: the bistatic term is in the geometry, esa_native_geometry) and
+      lines / PRF, the 0-based day as alos2_prm;
     - PRF: 1 / line_time_interval of the MAIN PROCESSING PARAMS;
-    - near_range: c / 2 x the first tie point's slant range time moved to sample 1 (GMTSAR adds a range bias per satellite:
-      ERS-1 -10.52, ERS-2 -5.3, Envisat -0.8 bins; none here, as ISCE2);
+    - near_range: the annotated near range (esa_timing) plus the measured constant (ESA_RANGE_BIAS[suffix] bins of c / (2
+      rng_samp_rate), the module constant's comment gives its source; GMTSAR's range biases are not used);
     - radar_wavelength: c / the radar frequency of the MAIN PROCESSING PARAMS; rng_samp_rate: its range sampling rate;
     - num_lines, nrows, num_valid_az: the crop's own lines (the MDS1 records); num_rng_bins its samples; bytes_per_line 4 x samples
       (int16 I and Q, as GMTSAR's SLC file);
@@ -401,7 +427,7 @@ def esa_prm(path: str) -> dict:
         'SC_clock_stop': _sc_clock_whole_second(year, clock_stop),
         'clock_start': clock_start,
         'clock_stop': clock_stop,
-        'near_range': timing['near_range'],
+        'near_range': timing['near_range'] + ESA_RANGE_BIAS[suffix] * SOL / (2.0 * main['range_sampling_rate']),
         'num_rng_bins': pixels,
         'bytes_per_line': pixels * 4,
         'nrows': lines,
@@ -423,6 +449,67 @@ def esa_prm(path: str) -> dict:
         'equatorial_radius': 6378137.0,
         'polar_radius': 6356752.31424518,
     }
+
+
+def esa_native_geometry(prm) -> dict:
+    """
+    The native-geometry parameters of an Envisat-format date for utils_satellite.native_doppler_shift(): zero Doppler plus the
+    bistatic azimuth term.
+
+    The IMS image is focused at zero Doppler, so the Doppler terms fd1 and fdd1 are 0 and the Doppler shift and phase are 0; the
+    shift is the bistatic term R / c x PRF lines alone ('bistatic' True: ESA's zero-Doppler times do not include the
+    transmit-to-receive time; native_doppler_shift's docstring gives the sources and the measurement at Rosamond). The effective
+    velocity is the speed |(vx, vy, vz)| of the orbit state nearest the middle line, for the first and the last bin; it is not
+    used at zero Doppler (the Doppler shift and phase are 0 whatever it is). The near range is the PRM's, with the measured range
+    constant (esa_prm).
+
+    Parameters
+    ----------
+    prm : PRM
+        The PRM of the date (esa_prm) with its orbit (orbit_df): clock_start, PRF, num_lines, num_rng_bins, near_range,
+        rng_samp_rate and radar_wavelength are read.
+
+    Returns
+    -------
+    dict
+        'fd1' (0.0), 'fdd1' (0.0), 'wavelength' (m), 'prf' (Hz), 'near_range' (m), 'range_pixel' (m), 'velocity' (m/s, a pair of
+        float), 'pixels' and 'bistatic' (True): plain values (the transform's chunk workers receive them). An Envisat date
+        (SC_identity 6) also has 'range_phase_rate' (radians per metre of slant range): -4 pi / wavelength x ESA_LOD_RATE['N1'] x
+        years, years the date's first-line time (clock_start) minus ESA_LOD_EPOCH in days / 365.25;
+        native_doppler_phase adds 'range_phase_rate' x R to the phase of the date, which removes the apparent displacement towards
+        the satellite of ESA_LOD_RATE x years x R (the SLC phase is exp(-4 pi i R / wavelength): a range shortened by d multiplies
+        it by exp(+4 pi i d / wavelength)). An ERS date has no such key.
+
+    Examples
+    --------
+    >>> esa_native_geometry(prm)['bistatic']
+    >>> esa_native_geometry(prm).get('range_phase_rate')
+    """
+    prf, lines = float(prm.get('PRF')), int(prm.get('num_lines'))
+    orbit = prm.orbit_df
+    t_mid = 86400.0 * float(prm.get('clock_start')) + 0.5 * lines / prf
+    k = int(np.argmin(np.abs(orbit['clock'].to_numpy() - t_mid)))
+    speed = float(np.linalg.norm(orbit[['vx', 'vy', 'vz']].to_numpy()[k]))
+    native = {'fd1': 0.0,
+              'fdd1': 0.0,
+              'wavelength': float(prm.get('radar_wavelength')),
+              'prf': prf,
+              'near_range': float(prm.get('near_range')),
+              'range_pixel': SOL / (2.0 * float(prm.get('rng_samp_rate'))),
+              'velocity': (speed, speed),
+              'pixels': int(prm.get('num_rng_bins')),
+              'bistatic': True}
+    suffix = {identity: name for name, identity in ESA_SC_IDENTITY.items()}[int(prm.get('SC_identity'))]
+    if suffix in ESA_LOD_RATE:
+        # the date's first-line time: Jan 1 of the scene year (the orbit row's own date less its 'clock', the seconds from that Jan 1)
+        # plus clock_start (days, with its fraction); no SC_clock (whole seconds, never for timing)
+        row = orbit.iloc[k]
+        jan1 = datetime(int(row['iy']), 1, 1) + timedelta(days=int(row['id']), seconds=float(row['isec'])) \
+            - timedelta(seconds=float(row['clock']))
+        acquired = jan1 + timedelta(days=float(prm.get('clock_start')))
+        years = (acquired - ESA_LOD_EPOCH) / timedelta(days=365.25)
+        native['range_phase_rate'] = -4.0 * np.pi / native['wavelength'] * ESA_LOD_RATE[suffix] * years
+    return native
 
 
 def esa_slc(path: str, row_slice: slice = None, col_slice: slice = None) -> np.ndarray:

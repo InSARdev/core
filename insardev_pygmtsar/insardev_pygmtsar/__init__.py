@@ -7,7 +7,7 @@
 #
 # See the LICENSE file in the insardev_pygmtsar directory for license terms.
 # ----------------------------------------------------------------------------
-__version__ = '2026.10.6'
+__version__ = '2026.12.3'
 
 # radar parameters management
 from .PRM import PRM

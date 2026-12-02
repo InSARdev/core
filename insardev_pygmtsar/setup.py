@@ -40,30 +40,23 @@ setup(
     license='BSD-3-Clause',
     packages=['insardev_pygmtsar'],
     include_package_data=True,
-    install_requires=['insardev_toolkit>=2026.10.6',
+    install_requires=['insardev_toolkit>=2026.12.3',
                       'xarray',
                       'bottleneck',
                       'numpy',
                       'pandas>=2.2',
                       'geopandas',
                       'zarr',
-                      'fsspec',
                       'opencv-python',
                       'scipy',
                       'scikit-learn',
                       'shapely>=2.0.2',
                       'xmltodict',
-                      'rioxarray',
-                      'rasterio',
-                      'statsmodels>=0.14.0',
-                      'h5netcdf',
                       'h5py',
-                      'hdf5plugin>=4.1.0',
                       'pyproj',
                       'joblib',
                       'tqdm',
                       'matplotlib',
-                      'python-dateutil',
                       ],
     classifiers=[
         'Development Status :: 4 - Beta',
@@ -78,5 +71,5 @@ setup(
         'Programming Language :: Python :: 3.13'
     ],
     python_requires='>=3.12',
-    keywords='satellite interferometry, InSAR, remote sensing, Sentinel-1'
+    keywords='satellite interferometry, SAR, InSAR, remote sensing, ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, Sentinel-1, SLC'
 )

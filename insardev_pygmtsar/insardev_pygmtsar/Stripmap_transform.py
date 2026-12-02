@@ -145,7 +145,8 @@ def _process_chunk_stripmap(iy, ix, chunk_y, chunk_x, n_y, n_x,
         the alignment of a repeat date, so the line is an image line of the reference date. None (default): zero Doppler.
     native : dict, optional
         The native-geometry parameters of this date: after the remap every output pixel is multiplied by exp(i phase), phase
-        = utils_satellite.native_doppler_phase at its range bin of this date. None (default): no term.
+        = utils_satellite.native_doppler_phase at its range bin of this date, which includes the date's range-linear term
+        native['range_phase_rate'] x R when present (the Envisat local oscillator drift). None (default): no term.
     radar_a0 : int, optional
         The first zero-Doppler line of the radar grid of compute_conversion_chunked() (the topo and radar_shape): 0 (default)
         for a zero-Doppler image, the first line of utils_satellite.native_doppler_lines() with native_ref.

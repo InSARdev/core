@@ -1478,7 +1478,8 @@ def _ranged(task, start, stop, sink, state):
         The bytes read are appended to it (``sink += chunk``; ``len(sink)`` counts them).
     state : dict
         The scene's counters: 'gets' (requests sent), 'bytes' (bytes read), 'waited' (seconds), 'total' (the product's
-        size, from Content-Range, or X-Upstream-Range through the proxy).
+        size, from Content-Range, or X-Upstream-Range through the proxy). Optional: 'tick' (a function called with the
+        bytes of each network read, for the scene's byte bar).
 
     Returns
     -------
@@ -1503,6 +1504,7 @@ def _ranged(task, start, stop, sink, state):
     session, url, proxy = task['session'], task['url'], task.get('proxy', False)
     n = attempts(task['retries'])
     attempt, base = 0, len(sink)
+    tick = state.get('tick')
     while base + (stop - start) > len(sink):
         offset = start + len(sink) - base
         before = len(sink)
@@ -1548,6 +1550,8 @@ def _ranged(task, start, stop, sink, state):
                 for chunk in iter_body(response, min_rate=_MIN_RATE):
                     sink += chunk[:max(0, base + (stop - start) - len(sink))]
                     state['bytes'] += len(chunk)
+                    if tick is not None:
+                        tick(len(chunk))
                 if len(sink) == before:
                     raise IOError(f'{url}: an empty body for bytes {offset}-{stop - 1}')
         except (_NotServed, _ProductError):
@@ -1717,15 +1721,19 @@ def _fetch_scene(task):
     """
     Download one scene of ESA.download: its header by Range, the precise orbit of the served scene
     (utils_esa_orbit.orbit_vectors), the line window of the bbox (utils_envisat.aoi_window; the whole product without a
-    bbox), and the crop file (the bytes of utils_envisat.crop) written under a temporary name in its folder and renamed. The
-    crop is written in blocks, never held in memory whole: the records i and j are read first by Range (their times are in
+    bbox), and the crop file (the bytes of utils_envisat.crop) written through the temporary file <file>.tmp
+    (utils_files.write_atomic: renamed when complete, removed when the write fails, a stale one overwritten and never read).
+    The crop is written in blocks, never held in memory whole: the records i and j are read first by Range (their times are in
     the rewritten header, utils_envisat.crop_header), the header is written, the MDS1 records i..j are read by one Range
     request per block of whole records of at most _BLOCK_BYTES (resumed within the block after a drop) into one buffer
     (_Block) and each block is written in one call, and the precise-orbit dataset (utils_envisat.crop_orbit) ends the file.
-    The records i and j are read back from the file and must equal their first reads. ESA may serve the scene under another
-    name than the one requested (U2a): the served product is cropped. A served scene that holds less of the bbox than
-    min_pixels lines or range samples (utils_envisat.bbox_extent of the bbox clipped to the served product) is not stored: no
-    record is read after the header.
+    The scene is read by one reader, one block after another, and shown by its own byte bar (tqdm, as the ASF downloads
+    do: the total is the scene's records once known, the description the scene's file name without its extension, updated as
+    each network read arrives; the bar of a scene that fails is removed); the line of the scene when it is stored (name, MB,
+    minutes, MB/s) is written above the bars. The records i and j are read back from the file and must
+    equal their first reads. ESA may serve the scene under another name than the one requested (U2a): the served product is
+    cropped. A served scene that holds less of the bbox than min_pixels lines or range samples (utils_envisat.bbox_extent of
+    the bbox clipped to the served product) is not stored: no record is read after the header.
 
     Parameters
     ----------
@@ -1733,7 +1741,8 @@ def _fetch_scene(task):
         scene (the productId), satellite, url, proxy (optional: True reads every range through the cache proxy, url then
         <proxy>/<collection>/<productId>, and session a plain one with no sign-in; _ranged), path (the file), bbox (or None),
         session, retries, timeout_second, wait (seconds of 202 processing accepted), min_pixels (the smallest overlap of the
-        bbox and the served scene stored, lines and range samples: _MIN_CROP_PIXELS), debug.
+        bbox and the served scene stored, lines and range samples: _MIN_CROP_PIXELS), debug, position (optional: the tqdm
+        position of the scene's byte bar, its index modulo the parallel scenes plus 1 in a parallel download; default None).
 
     Returns
     -------
@@ -1751,11 +1760,12 @@ def _fetch_scene(task):
     import os
     import time
     from . import utils_envisat, utils_esa_orbit
+    from tqdm.auto import tqdm
+    from .utils_files import write_atomic
 
     t0 = time.monotonic()
     out = dict(scene=task['scene'], status='failed', reason=None, requested=False, served=None, lines=None, file=None)
     state = dict(gets=0, bytes=0, waited=0.0, total=None)
-    tmp = None
     try:
         out['requested'] = True
         head = bytearray()
@@ -1810,37 +1820,50 @@ def _fetch_scene(task):
         crop_head = utils_envisat.crop_header(bytes(head[:header['size']]), i, j, bytes(first), bytes(last), orbit)
         crop_tail = utils_envisat.crop_orbit(orbit)
         records = stop - start
-        # the records per block, and the one buffer of the scene's blocks
+        # the records per block
         step = max(1, _BLOCK_BYTES // size)
-        buffer = bytearray(min(step * size, records))
-        folder = os.path.dirname(task['path'])
-        os.makedirs(folder, exist_ok=True)
-        tmp = os.path.join(folder, f'.{os.path.basename(task["path"])}.{os.getpid()}.part')
-        with open(tmp, 'w+b') as f:
-            f.write(crop_head)
-            for a in range(start, stop, step * size):
-                block = _Block(buffer, min(step * size, stop - a))
-                _ranged(task, a, a + block.size, block, state)
-                f.write(block.view())
-            f.write(crop_tail)
-            f.truncate()
+        os.makedirs(os.path.dirname(task['path']), exist_ok=True)
+
+        def write(tmp):
+            # a stale temporary file is overwritten
+            buffer = bytearray(min(step * size, records))
+            code = os.path.splitext(os.path.basename(task['path']))[0]
+            with tqdm(total=records, unit='B', unit_scale=True, desc=code, position=task.get('position'), leave=True,
+                      dynamic_ncols=False, ncols=80, mininterval=0.3, smoothing=0) as bar:
+                state['tick'] = bar.update
+                try:
+                    with open(tmp, 'wb') as f:
+                        f.write(crop_head)
+                        for a in range(start, stop, step * size):
+                            block = _Block(buffer, min(step * size, stop - a))
+                            _ranged(task, a, a + block.size, block, state)
+                            f.write(block.view())
+                        f.write(crop_tail)
+                except BaseException:
+                    # a scene that fails leaves no partial bar
+                    bar.leave = False
+                    raise
+                finally:
+                    state.pop('tick')
             # the records i and j written are the ones the header was written for
-            f.seek(len(crop_head))
-            written_first = f.read(size)
-            f.seek(len(crop_head) + records - size)
-            written_last = f.read(size)
-        if (written_first, written_last) != (bytes(first), bytes(last)):
-            raise IOError(f'{task["url"]}: the records of lines {i + 1} and {j + 1} differ between two reads')
-        os.replace(tmp, task['path'])
-        tmp = None
+            with open(tmp, 'rb') as f:
+                f.seek(len(crop_head))
+                written_first = f.read(size)
+                f.seek(len(crop_head) + records - size)
+                written_last = f.read(size)
+            if (written_first, written_last) != (bytes(first), bytes(last)):
+                raise IOError(f'{task["url"]}: the records of lines {i + 1} and {j + 1} differ between two reads')
+
+        write_atomic(task['path'], write)
         out.update(status='stored', file=task['path'])
+        seconds = time.monotonic() - t0
+        tqdm.write(f'ESA scene {task["scene"]}: {os.path.getsize(task["path"]) / 1e6:.1f} MB in {seconds / 60:.1f} min, '
+                   f'{state["bytes"] / 1e6 / max(seconds, 1e-9):.2f} MB/s')
     except _NotServed as e:
         out.update(status='not_served', reason=str(e))
     except Exception as e:
         out.update(status='failed', reason=' '.join(str(e).splitlines()) or type(e).__name__)
     finally:
-        if tmp is not None and os.path.exists(tmp):
-            os.remove(tmp)
         out.update(gets=state['gets'], bytes=state['bytes'], seconds=round(time.monotonic() - t0, 1))
     return out
 
@@ -2195,8 +2218,13 @@ class ESA(progressbar_joblib):
         unchanged: the lines of the transform's UTM grid of the bbox at every height from -500 to 9000 m, from the precise
         orbit, rounded outward to multiples of 512 lines of the product (utils_envisat.aoi_window), all range samples; the
         whole product without a bbox. The records are read and written in blocks of at most 64 MiB (one Range request and one
-        write per block, as the ALOS-2 and NISAR downloads): a scene's download holds one block in memory. The header is
-        rewritten for the crop (utils_envisat.crop_header): MPH TOT_SIZE, SPH_SIZE,
+        write per block, as the ALOS-2 and NISAR downloads): a scene is read by one reader, one block after another, and its
+        download holds one block in memory; the scenes are downloaded in parallel (n_jobs). The file is written through
+        <file>.tmp and renamed when complete (a failed write removes it; a stale one is overwritten, never read), so an
+        interrupted scene is read again from its start. The bar of the call counts the scenes done; each scene
+        has its own byte bar (the scene's records, updated as each network read arrives) and, when it is stored, one line with
+        its name, MB, minutes and MB/s. Nothing but the files of the scenes and their .tmp is written into the folder. The
+        header is rewritten for the crop (utils_envisat.crop_header): MPH TOT_SIZE, SPH_SIZE,
         NUM_DSD and NUM_DATA_SETS; SPH FIRST_LINE_TIME and LAST_LINE_TIME; the MAIN PROCESSING PARAMS first and last
         zero-Doppler times, line count and its 5 orbit state vectors, replaced by the precise orbit at their epochs. The
         precise orbit of the scene (utils_esa_orbit.orbit_vectors, from https://ersorbits.insar.dev/: Envisat DORIS GDR-D,
@@ -2391,8 +2419,13 @@ class ESA(progressbar_joblib):
                 task['session'] = session
             if jobs is None or jobs < 1 or debug:
                 jobs = 1
+            # each scene has its own byte bar below the call's bar (position 0), at its index modulo the workers (two scenes
+            # running at once may share a line now and then)
+            workers = min(jobs, len(tasks))
+            for k, task in enumerate(tasks):
+                task['position'] = k % workers + 1 if workers > 1 else None
             with self.progressbar_joblib(tqdm(desc='Downloading ESA SLC'.ljust(25), total=len(tasks))):
-                results = joblib.Parallel(n_jobs=min(jobs, len(tasks)), backend=joblib_backend)(
+                results = joblib.Parallel(n_jobs=workers, backend=joblib_backend)(
                     joblib.delayed(_fetch_scene)(task) for task in tasks)
             if joblib_backend == 'loky' and min(jobs, len(tasks)) > 1:
                 # the idle joblib workers keep their memory: stop them

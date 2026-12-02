@@ -35,8 +35,9 @@ def _fit1d_kernel(y, g, has_w, An, scale, lam_scale, hc, use_prior, th_out, gam_
     plain IRLS gives sigma_phi^2, and the height column hc is then shrunk by lambda = sigma_phi^2 * lam_scale in a
     second IRLS pass from the base weights. A pivot that is not positive refuses the pixel. Every iteration is one sweep
     over the pairs: the residual of the previous solution, its weight, and the pair's terms of the normal equations.
-    Writes th_out (k, N) unscaled, gam_out = exp(-rmse^2 / 2) and rmse_out (from the base weights, n / (n - k)
-    inflated); NaN for a refused pixel.
+    The pairs a pixel uses are those with a positive base weight: their count n_eff (every pair without a weight)
+    must exceed k or the pixel is refused. Writes th_out (k, N) unscaled, gam_out = exp(-rmse^2 / 2) and rmse_out
+    (from the base weights, n_eff / (n_eff - k) inflated); NaN for a refused pixel.
     """
     n_p, N = y.shape
     k = An.shape[1]
@@ -66,13 +67,14 @@ def _fit1d_kernel(y, g, has_w, An, scale, lam_scale, hc, use_prior, th_out, gam_
     z = np.empty(k)
     th = np.empty(k)
     dof = max(n_p - k, 1)
-    infl = n_p / dof
+    neff = np.zeros(T, np.int64)
     n_it = (2 if use_prior else 1) * _N_IRLS
     for j0 in range(0, N, T):
         nt = min(T, N - j0)
         for t in range(T):
             solv[t] = t < nt
             wsum0[t] = 0.0
+            neff[t] = 0
             lam[t] = 0.0
             for a in range(k):
                 TH[a, t] = 0.0
@@ -93,11 +95,13 @@ def _fit1d_kernel(y, g, has_w, An, scale, lam_scale, hc, use_prior, th_out, gam_
                 else:
                     w0[p, t] = 1.0
                 wsum0[t] += w0[p, t]
+                if w0[p, t] > 0.0:
+                    neff[t] += 1
             for t in range(nt, T):
                 yv[p, t] = 0.0
                 w0[p, t] = 0.0
         for t in range(T):
-            solv[t] = solv[t] and wsum0[t] > 0.0
+            solv[t] = solv[t] and wsum0[t] > 0.0 and neff[t] > k
         # a refused pixel runs on zero weights and is written NaN
         for p in range(n_p):
             for t in range(T):
@@ -196,7 +200,7 @@ def _fit1d_kernel(y, g, has_w, An, scale, lam_scale, hc, use_prior, th_out, gam_
                     TH[a, t] = th[a] if ok else 0.0
         for t in range(nt):
             if okv[t]:
-                rm = np.sqrt(max(s2[t] / max(wsum0[t], 1e-12), 0.0) * infl)
+                rm = np.sqrt(max(s2[t] / max(wsum0[t], 1e-12), 0.0) * (neff[t] / (neff[t] - k)))
                 rmse_out[j0 + t] = rm
                 gam_out[j0 + t] = min(max(np.exp(-0.5 * rm * rm), 0.0), 1.0)
                 for a in range(k):
@@ -218,7 +222,8 @@ def fit1d_pairs(data, A, weight=None, dh_prior=None, dh_col=None):
     with a NaN pair is refused: all pairs or nothing. Five iterations of L1-IRLS (weights w0 / max(|r|, 0.1)) absorb an
     unwrapping cycle on one pair. With dh_prior (the height's sigma, radians), a plain IRLS pass gives sigma_phi^2 per
     pixel and a second pass shrinks the height column dh_col by lambda = sigma_phi^2 / dh_prior^2. rmse is the base-
-    weighted RMS of the residual, n / (n - k) inflated, and gamma = exp(-rmse^2 / 2). Float64 inside, one GIL-free call.
+    weighted RMS of the residual, n_eff / (n_eff - k) inflated over the pixel's n_eff pairs of positive weight, and
+    gamma = exp(-rmse^2 / 2); a pixel with n_eff <= k is refused. Float64 inside, one GIL-free call.
 
     Parameters
     ----------
@@ -5147,23 +5152,195 @@ def fit1d_precision(A, has_h, fit_seasonal, meter2rad):
     return s_v, s_h, vif
 
 
-def fit1d_pairs_planes(b, A, wb, has_h, fit_seasonal, max_dh, max_seasonal, meter2rad):
+def fit1d_pair_dates(ref_days, rep_days):
+    """The date index of every pair, int64[n_pairs, 2]: its reference and its repeat date among the sorted distinct dates.
+
+    ref_days, rep_days: float64 day counts of the pairs (Batch.fit1d reads them from the ref and rep coordinates).
+
+    Examples
+    --------
+    >>> dates = fit1d_pair_dates(np.array([0.0, 12.0]), np.array([12.0, 24.0]))
+    """
+    n = len(ref_days)
+    _, inv = np.unique(np.concatenate([np.asarray(ref_days, np.float64), np.asarray(rep_days, np.float64)]),
+                       return_inverse=True)
+    return np.stack([inv[:n], inv[n:]], axis=1).astype(np.int64)
+
+
+def fit1d_pair_incidence(dates):
+    """The pair-date incidence D, float64[n_pairs, n_dates]: +1 at the repeat date and -1 at the reference date of a pair
+    (the sign of the design's dt = t_rep - t_ref). dates: fit1d_pair_dates().
+
+    Examples
+    --------
+    >>> D = fit1d_pair_incidence(fit1d_pair_dates(np.array([0.0, 12.0]), np.array([12.0, 24.0])))
+    """
+    n = dates.shape[0]
+    D = np.zeros((n, int(dates.max()) + 1))
+    rows = np.arange(n)
+    D[rows, dates[:, 1]] += 1.0
+    D[rows, dates[:, 0]] -= 1.0
+    return D
+
+
+def fit1d_closed_loops(dates):
+    """(n_pairs, rank, n_dates) of the pair network: the pairs hold a closed loop when n_pairs exceeds the rank of the
+    incidence (a tree, a network of dates - 1 pairs, holds none).
+
+    Examples
+    --------
+    >>> n_pairs, rank, n_dates = fit1d_closed_loops(fit1d_pair_dates(np.array([0.0, 12.0]), np.array([12.0, 24.0])))
+    """
+    D = fit1d_pair_incidence(dates)
+    return D.shape[0], int(np.linalg.matrix_rank(D)), D.shape[1]
+
+
+def _network_laplacian_inverse(Du):
+    """The pseudo-inverse of the Laplacian L = Du^T Du of the pairs Du (n_pairs, n_dates) and the rank of Du: x = L+ (Du^T y)
+    is the per-date least-squares solution of y = Du x (the same residual for any date fixed, the minimum-norm solution
+    included). The rank is taken from L, the cut of both is the matrix rank's, n_dates * eps of the largest value."""
+    L = Du.T @ Du
+    tol = L.shape[0] * np.finfo(np.float64).eps
+    rank = int(np.linalg.matrix_rank(L, hermitian=True, rtol=tol))
+    return np.linalg.pinv(L, hermitian=True, rtol=tol), rank
+
+
+@_numba.njit(nogil=True, cache=True)
+def _network_coherence_kernel(y, cols, U, ref, rep, Lp, out):
+    """The network temporal coherence of the pixels cols of y (n_pairs, N), float64 inside, over tiles of _TILE pixels
+    (the loops over a tile's pixels innermost): the pairs U (rows of y) with their reference and repeat date indices
+    ref and rep (per row of y), Lp the pseudo-inverse of the network Laplacian (n_dates, n_dates). The residual is taken
+    in date space: s = D^T y, x = Lp s, r = y - (x[rep] - x[ref]) on the pairs U, coherence = |sum exp(i r)| / |U|,
+    written at out[cols]."""
+    nU = U.shape[0]
+    nd = Lp.shape[0]
+    n = cols.shape[0]
+    T = _TILE
+    yv = np.zeros((nU, T))
+    s = np.zeros((nd, T))
+    x = np.zeros((nd, T))
+    C = np.zeros(T)
+    S = np.zeros(T)
+    for t0 in range(0, n, T):
+        m = min(T, n - t0)
+        for k in range(nU):
+            p = U[k]
+            for t in range(m):
+                yv[k, t] = y[p, cols[t0 + t]]
+        for i in range(nd):
+            for t in range(m):
+                s[i, t] = 0.0
+                x[i, t] = 0.0
+        for k in range(nU):
+            a = rep[U[k]]
+            b = ref[U[k]]
+            for t in range(m):
+                s[a, t] += yv[k, t]
+                s[b, t] -= yv[k, t]
+        for i in range(nd):
+            for j in range(nd):
+                l = Lp[i, j]
+                if l != 0.0:
+                    for t in range(m):
+                        x[i, t] += l * s[j, t]
+        for t in range(m):
+            C[t] = 0.0
+            S[t] = 0.0
+        for k in range(nU):
+            a = rep[U[k]]
+            b = ref[U[k]]
+            for t in range(m):
+                r = yv[k, t] - (x[a, t] - x[b, t])
+                C[t] += np.cos(r)
+                S[t] += np.sin(r)
+        for t in range(m):
+            out[cols[t0 + t]] = np.hypot(C[t], S[t]) / nU
+
+
+def fit1d_network_coherence(y, use, D):
+    """The network temporal coherence of the pairs per pixel (MintPy's temporalCoherence, Pepe and Lanari 2006).
+
+    For the pairs U a pixel uses (use True; every pair when use is None) the residual r = y_U - D_U x of the unweighted
+    least-squares per-date solution x, and coherence = |sum_U exp(i r)| / |U|. It is 1 where U holds no closed loop (its
+    pair count equals the rank of D_U: r is zero). The residual is taken in date space, x = L+ (D_U^T y) with L = D_U^T D_U
+    the Laplacian of the network (n_dates x n_dates), not as a projector over the pairs: a pixel costs about n_dates^2
+    plus a few n_pairs operations. Float64 inside: the pixels that use every pair share one Laplacian inverse, the others
+    are grouped by their set U; one numba kernel takes a group in tiles of pixels.
+
+    Parameters
+    ----------
+    y : np.ndarray
+        (n_pairs, N) unwrapped phase, finite on the pairs used.
+    use : np.ndarray or None
+        (n_pairs, N) bool, the pairs each pixel uses, or None for all.
+    D : np.ndarray
+        (n_pairs, n_dates) pair-date incidence, fit1d_pair_incidence().
+
+    Returns
+    -------
+    np.ndarray
+        float64 (N,).
+
+    Examples
+    --------
+    >>> coh = fit1d_network_coherence(np.zeros((3, 2)), None, np.array([[-1., 1., 0.], [0., -1., 1.], [-1., 0., 1.]]))
+    """
+    n_p, N = y.shape
+    coh = np.full(N, np.nan)
+    rep = np.argmax(D, axis=1).astype(np.int64)
+    ref = np.argmin(D, axis=1).astype(np.int64)
+    if use is None:
+        full = np.ones(N, bool)
+    else:
+        full = use.all(axis=0)
+    if full.any():
+        cols = np.flatnonzero(full).astype(np.int64)
+        Lp, rank = _network_laplacian_inverse(D)
+        if rank == n_p:
+            coh[cols] = 1.0
+        else:
+            _network_coherence_kernel(y, cols, np.arange(n_p, dtype=np.int64), ref, rep, Lp, coh)
+    if not full.all():
+        cols = np.flatnonzero(~full)
+        keys = np.ascontiguousarray(np.packbits(use[:, cols], axis=0).T)
+        _, first, inv = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+        inv = inv.reshape(-1)
+        for g in range(len(first)):
+            cg = cols[inv == g].astype(np.int64)
+            m = use[:, cols[first[g]]]
+            nu = int(m.sum())
+            if nu == 0:
+                continue
+            Lp, rank = _network_laplacian_inverse(D[m])
+            if rank == nu:
+                coh[cg] = 1.0
+                continue
+            _network_coherence_kernel(y, cg, np.flatnonzero(m).astype(np.int64), ref, rep, Lp, coh)
+    return coh
+
+
+def fit1d_pairs_planes(b, A, wb, has_h, fit_seasonal, max_dh, max_seasonal, meter2rad, threshold, dates):
     """One block of unwrapped pairs fitted per pixel: float32 planes stacked as complex64.
 
-    b: (pair, y, x) phase; A: the design; wb: per-pair weight or None. Returns
-    (5, y, x) complex64: velocity, height, seasonal, coherence, rmse.
+    b: (pair, y, x) phase; A: the design; wb: per-pair weight or None; dates: the pairs' date indices,
+    fit1d_pair_dates(). Returns (5, y, x) complex64: velocity, height, seasonal, coherence, rmse.
 
-    max_dh GATES THE PRIOR, NOT THE ANSWER: it sets the shrinkage prior on the
+    coherence is the NETWORK temporal coherence of the pairs a pixel uses (fit1d_network_coherence()), not a function
+    of the fitted model's residual: it does not depend on the temporal shape of the motion. rmse is the reported
+    model's residual. max_dh GATES THE PRIOR, NOT THE ANSWER: it sets the shrinkage prior on the
     DEM-error column (sigma_dh = max_dh/3), and a height solving beyond it is NaN.
-    max_seasonal=0 leaves the annual out of the design. A pixel refused by a bound
-    keeps its coherence and rmse; only velocity, height and seasonal are NaN.
+    max_seasonal=0 leaves the annual out of the design. threshold gates the coherence:
+    a pixel below it is refused like one beyond a bound. A pixel refused
+    by a bound or the threshold keeps its coherence and rmse; only velocity,
+    height and seasonal are NaN. A pixel with no more weighted pairs than
+    parameters is NaN in all five planes.
     """
     _mh = float(max_dh)
     _ms = float(max_seasonal)
     _dh_prior = meter2rad * _mh / 3.0 if has_h else None
     shp = b.shape[1:]
-    th, gam, rms = fit1d_pairs(b, A, weight=wb, dh_prior=_dh_prior,
-                               dh_col=(1 if has_h else None))
+    th, _, rms = fit1d_pairs(b, A, weight=wb, dh_prior=_dh_prior,
+                             dh_col=(1 if has_h else None))
     nanp = np.full(shp, np.nan, np.float32)
     vel = th[0].reshape(shp).astype(np.float32)
     hgt = th[1].reshape(shp).astype(np.float32) if has_h else nanp
@@ -5176,13 +5353,25 @@ def fit1d_pairs_planes(b, A, wb, has_h, fit_seasonal, max_dh, max_seasonal, mete
         # value rather than an absence -- the same convention fit1d_network
         # uses at max_seasonal=0
         sea = np.zeros(shp, np.complex64)
-    gam = gam.reshape(shp).astype(np.float32)
     rms = rms.reshape(shp).astype(np.float32)
+    # the network coherence on the pixels the fit solved (a refused one is NaN in every plane); the pairs a pixel
+    # uses are those of positive base weight, as in the fit
+    y2 = b.reshape(b.shape[0], -1)
+    solved = np.flatnonzero(np.isfinite(rms).ravel())
+    use = None
+    if wb is not None:
+        w2 = np.asarray(wb).reshape(b.shape[0], -1)
+        use = (np.isfinite(w2) & (w2 > 0))[:, solved]
+    gam = np.full(y2.shape[1], np.nan)
+    if solved.size:
+        gam[solved] = fit1d_network_coherence(y2[:, solved], use, fit1d_pair_incidence(dates))
+    gam = gam.reshape(shp).astype(np.float32)
     # THE BOUNDS ARE THE GUARANTEE, not a hint: outside them the
     # pixel is NaN, never clipped to the edge and reported as if it
     # had solved there. coherence and rmse are kept -- they say how
     # the refused fit behaved, which is what a caller needs to see.
     bad = ~np.isfinite(vel)
+    bad |= gam < threshold
     if has_h:
         bad |= np.abs(hgt) > _mh * meter2rad
     if fit_seasonal:
@@ -5240,9 +5429,11 @@ def fit1d_dates_block(block, ele2phase, tyr, meter2rad, max_dh, max_dv,
                       step_dh, step_dv, threshold, adaptive):
     """One spatial block of a complex (date, y, x) stack: per-pixel {velocity, height, coherence, rmse}.
 
-    Returns (4, y, x) complex64. The input gate, the optional block screen
-    (`adaptive`) and the fit are as in BatchComplex.fit1d(); pixels below
-    `threshold` or beyond the bounds are NaN.
+    Returns (4, y, x) complex64. The optional block screen (`adaptive`) and
+    the fit are as in BatchComplex.fit1d(); a pixel is NaN where its FITTED
+    coherence (after its own rate and height) is below `threshold`, where it
+    is beyond the bounds, or where it has no more non-zero dates than the fit
+    has parameters (that fit is exact).
     """
     _h, _t, _m = ele2phase, tyr, meter2rad
     _mh, _mv, _sh, _sv = float(max_dh), float(max_dv), float(step_dh), float(step_dv)
@@ -5265,22 +5456,26 @@ def fit1d_dates_block(block, ele2phase, tyr, meter2rad, max_dh, max_dv,
     _batches = [slice(j, min(j + _step, npix))
                 for j in range(0, npix, _step)]
 
-    # input gate: resultant length of the normalised phasors, which
-    # a constant scatterer phase leaves unchanged
+    # resultant length of the normalised phasors, which a constant
+    # scatterer phase leaves unchanged: it only ranks the block-screen
+    # references, it is not a gate (a moving pixel's raw resultant drops
+    # with its rate and height)
     _finite = np.empty(npix, dtype=bool)
     _nok = np.empty(npix, dtype=np.int64)
+    _nz = np.empty(npix, dtype=np.int64)
     g0 = np.empty(npix)
     for _b in _batches:
         _U, _A, _ok = normalised_phasors(Z, _b)
         _finite[_b] = np.isfinite(_A).all(axis=0)
-        _nok[_b] = np.maximum(_ok.sum(axis=0), 1)
+        _nz[_b] = _ok.sum(axis=0)
+        _nok[_b] = np.maximum(_nz[_b], 1)
         g0[_b] = np.abs(_U.sum(axis=0)) / _nok[_b]
         del _U, _A, _ok
     _rot = None
     # block screen: fit the top share of the finite pixels by raw
     # resultant (so their own rate and DEM error stay out), average
-    # their residual phasors per date, rotate every series by that
-    # angle and recompute the gate
+    # their residual phasors per date and rotate every series by that
+    # angle
     _k = max(int(round(_FIT1D_SCREEN_TOP * npix)), 1) if _adaptive else 0
     _ref = np.argsort(np.where(_finite, -g0, np.inf),
                       kind='stable')[:_k]
@@ -5304,21 +5499,29 @@ def fit1d_dates_block(block, ele2phase, tyr, meter2rad, max_dh, max_dv,
             # rotated
             _c = np.angle(_R.mean(axis=1))
             _rot = np.exp(-1j * _c)[:, None]
-            for _b in _batches:
-                g0[_b] = np.abs(normalised_phasors(Z, _b, _rot)[0].sum(axis=0)) / _nok[_b]
-    sel = np.nonzero(_finite & (g0 >= _thr))[0]
-    # only pixels at or above the gate are fitted for output
+    npar = 2 + (0 if _h is None else 1)
+    # candidates: more non-zero dates than parameters (at most npar
+    # dates fit exactly, coherence 1 by construction)
+    sel = np.nonzero(_finite & (_nz > npar))[0]
     vel = np.full(npix, np.nan, np.float64)
     hgt = np.full(npix, np.nan, np.float64)
     gam = np.full(npix, np.nan, np.float32)
     for _a in range(0, len(sel), _step):
         _cols = sel[_a:_a + _step]
         Us = normalised_phasors(Z, _cols, _rot)[0]
-        # NaN beyond either bound or with no non-zero date; the
-        # batching budget is the dask chunk size
+        # NaN beyond either bound; the zoom runs only where the lattice
+        # coherence can still reach the threshold; the batching budget
+        # is the dask chunk size
         g_, h_, v_ = _3d_arc_fit(
             Us, _h, _t, _m, max_dh=_mh, max_dv=_mv, step_dh=_sh,
-            step_dv=_sv, budget=_budget, max_seasonal=0.0)[:3]
+            step_dv=_sv, budget=_budget, max_seasonal=0.0,
+            threshold=_thr)[:3]
+        # gate on the fitted coherence: below the threshold NaN in
+        # every output
+        _keep = np.isfinite(v_) & (g_ >= _thr)
+        g_ = np.where(_keep, g_, np.nan)
+        v_ = np.where(_keep, v_, np.nan)
+        h_ = np.where(_keep, h_, np.nan)
         if _h is None:
             # no baseline: the height is 0 by model, not unassessed
             h_ = np.where(np.isfinite(v_), 0.0, np.nan)
@@ -5335,7 +5538,6 @@ def fit1d_dates_block(block, ele2phase, tyr, meter2rad, max_dh, max_dv,
     # parameters spent
     nok = np.concatenate([np.maximum((np.abs(Z[:, _b]) > 0).sum(axis=0), 1)
                           for _b in _batches])
-    npar = 2 + (0 if _h is None else 1)
     infl = nok / np.maximum(nok - npar, 1)
     Rres = np.clip(gam.astype(np.float64), 1e-9, 1.0)
     rms = np.sqrt(np.maximum(-2.0 * np.log(Rres), 0.0) * infl)

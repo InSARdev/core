@@ -70,13 +70,40 @@ class Esa_align(Stripmap_align, Esa_slc):
     refinement).
 
     The IMS image is a zero-Doppler stripmap SLC (utils_esa): the stripmap alignment (Stripmap_align) with the Envisat-format
-    hooks; the native geometry is the base's (None, zero Doppler), and the azimuth spectrum is centred at the date's Doppler
+    hooks; the native geometry is the bistatic azimuth term R / c x PRF (_native_geometry, utils_esa.esa_native_geometry: the
+    Doppler terms are 0, the base's None would leave the term out), and the azimuth spectrum is centred at the date's Doppler
     centroid (_doppler_centroid).
     """
 
     # utils_esa.esa_slc: the samples of the MDS1 records
     _slc_box = staticmethod(_esa_slc_box)
     _slc_shape = staticmethod(_esa_slc_shape)
+
+    def _native_geometry(self, prm) -> dict:
+        """
+        The native-geometry parameters of an Envisat-format date (utils_esa.esa_native_geometry): zero Doppler plus the bistatic
+        azimuth term R / c x PRF lines at each range.
+
+        The alignment and the transform's chunk workers turn the zero-Doppler lines into image lines with them
+        (utils_satellite.native_doppler_shift), and the output extent follows the reference image
+        (utils_satellite.native_doppler_lines); the native-geometry phase is 0 (the image is focused at zero Doppler).
+
+        Parameters
+        ----------
+        prm : PRM
+            The PRM of the date, with its orbit (orbit_df).
+
+        Returns
+        -------
+        dict
+            The parameters (plain values).
+
+        Examples
+        --------
+        >>> envisat._native_geometry(prm_ref)
+        """
+        from .utils_esa import esa_native_geometry
+        return esa_native_geometry(prm)
 
     def _doppler_centroid(self, prm) -> float:
         """

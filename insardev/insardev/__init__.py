@@ -8,7 +8,7 @@
 # See the LICENSE file in the insardev directory for license terms.
 # Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
 # ----------------------------------------------------------------------------
-__version__ = '2026.10.6'
+__version__ = '2026.12.3'
 
 def _warn_numbagg():
     """numbagg runs parallel numba kernels, and xarray and dask hand reductions to it when it is installed. With numba's
