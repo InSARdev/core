@@ -16,7 +16,8 @@ class Ers(Esa_transform):
 
     Scans the crops that insardev_toolkit `ESA.download` stores (`ERS_<track>_<frame>_<swath>/ER1_*_<pol>.E1` and
     `ER2_*_<pol>.E2`, the precise orbit embedded; the ERS-1 and ERS-2 dates of a 35-day track share the folder, so one group
-    holds both) into records, one per date and polarization, with their mission, baselines and Doppler centroids, and
+    holds both; the scenes of the other phases lie in their satellite's own folder, `ER1_<phase><track>_<frame>_<swath>` or
+    `ER2_<phase><track>_<frame>_<swath>`) into records, one per date and polarization, with their mission, baselines and Doppler centroids, and
     transforms them to the geocoded zarr stack (transform): each date from its zero-Doppler image geometry, demodulated about
     its Doppler centroid for the interpolation.
 
@@ -36,8 +37,11 @@ class Ers(Esa_transform):
     DEM: str | xr.DataArray | xr.Dataset | None = None
     df: pd.DataFrame | None = None
 
-    # the folders: ERS_<track>_<frame>_<swath> (e.g. ERS_399_2781_IS2, ESA._path)
-    pattern_prefix: str = 'ERS_[0-9][0-9][0-9]_[0-9][0-9][0-9][0-9]_IS[1-7]'
+    # the folders (ESA._path): ERS_<track>_<frame>_<swath> of the 35-day phases, shared by both satellites (e.g.
+    # ERS_399_2781_IS2), and the satellite's own ER1_<phase><track>_<frame>_<swath> or ER2_<phase><track>_<frame>_<swath> of
+    # the other phases, a phase letter before a 4-digit track (e.g. ER2_B0022_2782_IS2)
+    pattern_prefix: tuple = ('ERS_[0-9][0-9][0-9]_[0-9][0-9][0-9][0-9]_IS[1-7]',
+                             'ER[12]_[A-Z][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9]_IS[1-7]')
     # the files: ER1_..._<pol>.E1 and ER2_..._<pol>.E2 (ESA._code)
     pattern_file: str = 'ER[12]_*_[HV][HV].E[12]'
     _label: str = 'ERS'

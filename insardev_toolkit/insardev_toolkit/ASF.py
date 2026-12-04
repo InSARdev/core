@@ -952,12 +952,11 @@ class ASF(progressbar_joblib):
         Notes
         -----
         When no credentials provided, downloads use Cloudflare cache proxy
-        at s1-cache-asf.insar.dev which handles authentication internally.
+        at s1-cache-asf.insar.dev which handles authentication internally. No line is printed here: ASF.download
+        prints the NOTE line when its reads go through a cache proxy (no account and no origin).
         """
         self.username = username
         self.password = password
-        if username is None:
-            print("NOTE: Using insar.dev Cache API. Free for non-commercial use; license required for funded academic, institutional, or professional use.")
 
     def _get_asf_session(self):
         """Get authenticated session for ASF downloads.
@@ -1538,7 +1537,8 @@ class ASF(progressbar_joblib):
         Returns
         -------
         dict
-            {fileID: (url, footprint GeoJSON geometry or None, beamModeType or None)}.
+            {fileID: (url, footprint GeoJSON geometry or None, beamModeType or None, bytes or None)}, bytes the
+            catalog size of the product's ZIP (ASF._download_alos1 reads it from an origin only).
 
         Raises
         ------
@@ -1557,7 +1557,8 @@ class ASF(progressbar_joblib):
         for result in search_results:
             feature = result.geojson()
             props = feature['properties']
-            catalog.setdefault(props['fileID'], (props['url'], feature.get('geometry'), props.get('beamModeType')))
+            catalog.setdefault(props['fileID'], (props['url'], feature.get('geometry'), props.get('beamModeType'),
+                                                 None if props.get('bytes') is None else int(props['bytes'])))
         missing = [g for g in products if g not in catalog]
         if missing:
             raise ValueError(f"Granules not found in ASF: {missing}")
@@ -1565,7 +1566,7 @@ class ASF(progressbar_joblib):
 
     # https://asf.alaska.edu/datasets/data-sets/derived-data-sets/sentinel-1-bursts/
     def download(self, basedir, bursts, polarization=None, frequency=None, bbox=None, session=None, n_jobs=None, joblib_backend='loky', skip_exist=True,
-                        retries=30, timeout_second=3, min_rate='100KB', min_rate_window=60, debug=False):
+                        retries=30, timeout_second=3, min_rate='100KB', min_rate_window=60, debug=False, origin=None):
         """
         Download SAR data from ASF.
 
@@ -1712,6 +1713,15 @@ class ASF(progressbar_joblib):
             Seconds over which the rate is averaged. Default 60.
         debug : bool, optional
             Print debug information. Default False.
+        origin : str or None, optional
+            ALOS-1 and ALOS-2 only: a base URL that holds, as plain files, exactly the cache proxy's requests of the
+            same products, 'https://host[/prefix]' or a bare host such as 'alos1-cache-r2.insar.dev' (https:// is added,
+            a trailing '/' dropped). Every product read is then <origin>/<fileID>/<offset>/<length>.bin, the cache
+            proxy's request path read from that base URL, with no Earthdata login and no account (ASF(username,
+            password) is ignored for these reads); the ALOS-1 product size is then the catalog size. A request the
+            origin does not hold fails as any HTTP failure (a 404 is not retried) and the product is not stored. With
+            a session, or with a Sentinel-1 burst or a NISAR granule in the call, a ValueError is raised before any
+            request. None reads through the cache proxy or directly from ASF as above. Default None.
 
         Returns
         -------
@@ -1739,6 +1749,8 @@ class ASF(progressbar_joblib):
         >>> asf.download('data/', 'ALPSRP055006360-L1.1', bbox=(-72.27, -40.595, -72.03, -40.405))
         >>> # ALOS-1 raw: HH of an FBS frame, the echoes of a 20 x 21 km bbox
         >>> asf.download('data/', 'ALPSRP055006360-L1.0', bbox=(-72.27, -40.595, -72.03, -40.405))
+        >>> # ALOS-1: the same reads from an origin that holds the cache proxy's request paths
+        >>> asf.download('data', scenes, polarization='HH', bbox=AOI.bounds, origin='https://alos1-cache-r2.insar.dev')
         """
         import pandas as pd
         from .HTTP import attempts
@@ -1775,6 +1787,16 @@ class ASF(progressbar_joblib):
         # every ALOS-2 and ALOS-1 ID is checked before any request or folder (a one-line ValueError)
         alos2_info = {i: self._alos2_parse(i) for i in alos2_ids}
         alos1_info = {i: self._alos1_parse(i) for i in alos1_ids}
+        if origin is not None:
+            # 'https://host[/prefix]' or a bare host (https:// added), with no trailing '/'; ALOS-1 and ALOS-2 only
+            text = origin.strip().rstrip('/') if isinstance(origin, str) else ''
+            text = text if '://' in text else f'https://{text}'
+            scheme, _, host = text.partition('://')
+            if scheme.lower() not in ('http', 'https') or not host.strip('/'):
+                raise ValueError(f'ASF origin {origin!r}: give https://host[/prefix] or a bare host.')
+            if session is not None or s1_bursts or nisar_granules:
+                raise ValueError('origin reads ALOS-1 and ALOS-2 products only')
+            origin = text
 
         # an empty polarization list selects nothing to download and raises, before any request or folder
         pols = polarizations(polarization, "'HH' or ['HH', 'HV']"
@@ -1840,13 +1862,17 @@ class ASF(progressbar_joblib):
         # Return early if nothing to download (no network call!)
         if not s1_needed and not nisar_needed and not alos2_needed and not alos1_needed:
             return None
+        if self.username is None and origin is None:
+            # every mission reads through its cache proxy without an account (S1 _get_burst_url, NISAR
+            # _download_nisar_via_cache, ALOS-2 and ALOS-1 _alos_zip)
+            print("NOTE: Using insar.dev Cache API. Free for non-commercial use; license required for funded academic, institutional, or professional use.")
 
         # the catalog entries of the ALOS-1 products that will be downloaded, before the download of any mission: a
         # product missing from the catalog raises with nothing of the call written
         alos1_catalog = self._alos1_catalog(alos1_needed, retries, timeout_second) if alos1_needed else None
 
-        # Prepare session only when actually needed
-        if session is None:
+        # Prepare session only when actually needed (none with an origin: no Earthdata login)
+        if session is None and origin is None:
             session = self._get_asf_session()
 
         results = []
@@ -1870,7 +1896,7 @@ class ASF(progressbar_joblib):
         # Download ALOS-2 subswaths
         if alos2_needed:
             df = self._download_alos2(basedir, alos2_needed, pols, bbox, n_jobs, skip_exist, retries, timeout_second,
-                                      min_rate, min_rate_window, debug)
+                                      min_rate, min_rate_window, debug, origin=origin)
             if df is not None:
                 results.append(df)
 
@@ -1878,7 +1904,7 @@ class ASF(progressbar_joblib):
         # and L1.0, the cropped raw frames (ASF._download_alos1 follows info['level'])
         if alos1_needed:
             df = self._download_alos1(basedir, alos1_needed, pols, bbox, n_jobs, skip_exist, retries, timeout_second,
-                                      min_rate, min_rate_window, debug, catalog=alos1_catalog)
+                                      min_rate, min_rate_window, debug, catalog=alos1_catalog, origin=origin)
             if df is not None:
                 results.append(df)
 
@@ -4033,7 +4059,7 @@ class ASF(progressbar_joblib):
             epsgs |= zones
         return window, epsgs
 
-    def _alos_zip(self, fileID, url, size, label, retries, timeout_second, min_rate, min_rate_window, debug):
+    def _alos_zip(self, fileID, url, size, label, retries, timeout_second, min_rate, min_rate_window, debug, origin=None):
         """Internal: the byte-range access to one product ZIP at ASF, shared by the ALOS-2 and the ALOS-1 downloads
         (ASF._download_alos2, ASF._download_alos1): the reads with their attempts, the ZIP directory and the offset of a
         member's data.
@@ -4041,8 +4067,9 @@ class ASF(progressbar_joblib):
         With an account every read is a byte range of ASF._byte_range on one login session, the first request following
         the login redirect and the next ones going to its signed URL; without one, the mission's cache proxy
         (_ALOS2_CACHE_PROXY or _ALOS1_CACHE_PROXY): every read is ASF._cache_range of the fileID on it, on one
-        requests.Session (no Earthdata session, no signed URL). The ZIP directory is read through byte ranges (zipfile
-        over _RangeReader).
+        requests.Session (no Earthdata session, no signed URL). Given an origin, the same proxy route with the origin
+        as its base URL, with or without an account. The ZIP directory is read through byte ranges (zipfile over
+        _RangeReader).
 
         Parameters
         ----------
@@ -4060,6 +4087,8 @@ class ASF(progressbar_joblib):
             'ALOS-2' or 'ALOS-1': the mission in the messages.
         retries, timeout_second, min_rate, min_rate_window, debug
             As ASF._download_alos2.
+        origin : str or None
+            The base URL of ASF.download(origin=...) read in place of the cache proxy; None: as above. Default None.
 
         Returns
         -------
@@ -4103,9 +4132,10 @@ class ASF(progressbar_joblib):
                     time.sleep(timeout_second)
 
         signed = [None]
-        # the mission's cache proxy (used without an account)
-        proxy = _ALOS1_CACHE_PROXY if label == 'ALOS-1' else _ALOS2_CACHE_PROXY
-        if self.username is None:
+        # the mission's cache proxy (used without an account), or the origin in its place (with or without one)
+        proxy = origin or (_ALOS1_CACHE_PROXY if label == 'ALOS-1' else _ALOS2_CACHE_PROXY)
+        routed = self.username is None or origin is not None
+        if routed:
             # through the cache proxy: no Earthdata session, no signed URL
             if debug:
                 print(f"{label} URL: {proxy}/{fileID}")
@@ -4131,7 +4161,7 @@ class ASF(progressbar_joblib):
             return attempt(f'downloading {fileID} bytes {start}..{end}', lambda: fetch(start, end, pbar), pbar)
 
         def remote_size():
-            if self.username is None:
+            if routed:
                 # the proxy's answer to the one-byte range at 0 names the upstream's range, with its total, in
                 # X-Upstream-Range (also on a cache hit)
                 request = dict(url=f'{proxy}/{fileID}/0/1.bin', headers={'Accept-Encoding': 'identity'})
@@ -4177,7 +4207,7 @@ class ASF(progressbar_joblib):
         return read, infos, data_offset
 
     def _download_alos2(self, basedir, ids, polarizations, bbox, n_jobs, skip_exist, retries, timeout_second, min_rate,
-                        min_rate_window, debug):
+                        min_rate_window, debug, origin=None):
         """Internal: download ALOS-2 ScanSAR subswaths from ASF, cropped to a bbox: directly with an Earthdata
         account, through the cache proxy _ALOS2_CACHE_PROXY without one (the account is optional, as for NISAR).
 
@@ -4229,6 +4259,8 @@ class ASF(progressbar_joblib):
             Seconds over which the rate is averaged.
         debug : bool
             Print the URLs and the line windows.
+        origin : str or None
+            The base URL of ASF.download(origin=...) read in place of the cache proxy (ASF._alos_zip). Default None.
 
         Returns
         -------
@@ -4277,7 +4309,7 @@ class ASF(progressbar_joblib):
             url, size = catalog[fileID]
             # the reads with their attempts, the ZIP directory, the members' data (shared with ALOS-1)
             read, infos, data_offset = self._alos_zip(fileID, url, size, 'ALOS-2', retries, timeout_second, min_rate,
-                                                      min_rate_window, debug)
+                                                      min_rate_window, debug, origin=origin)
             members = {os.path.basename(m.filename): m for m in infos}
 
             def member_data(name):
@@ -4366,14 +4398,15 @@ class ASF(progressbar_joblib):
         return None
 
     def _download_alos1(self, basedir, ids, polarizations, bbox, n_jobs, skip_exist, retries, timeout_second, min_rate,
-                        min_rate_window, debug, catalog=None):
+                        min_rate_window, debug, catalog=None, origin=None):
         """Internal: download ALOS-1 PALSAR L1.1 (SLC) and L1.0 (raw signal data) products from ASF, cropped to a bbox:
         directly with an Earthdata account, through the cache proxy _ALOS1_CACHE_PROXY (alos1-cache-asf.insar.dev)
         without one, SLC and raw products alike (the account is optional, as for ALOS-2 and NISAR).
 
         A product at ASF is one ZIP archive. Its size is the one the server reports (the Content-Range of a one-byte
         range; through the proxy its X-Upstream-Range), never the catalog size, which can differ from it: for 79 of the
-        109 L1.0 products of orbit 5500 (-14 to +11 bytes) and for none of 232 L1.1 products (measured 2026-11-23). Its
+        109 L1.0 products of orbit 5500 (-14 to +11 bytes) and for none of 232 L1.1 products (measured 2026-11-23);
+        from an origin (ASF.download(origin=...), which answers no size header) the catalog size. Its
         directory is read through byte ranges (zipfile over _RangeReader), then only the leader file (LED) and the line
         records of the image files (IMG, one per polarization) that the bbox reaches are read, as for ALOS-2
         (ASF._alos_zip, shared with ASF._download_alos2): with an account every read is a byte range of ASF._byte_range
@@ -4453,6 +4486,9 @@ class ASF(progressbar_joblib):
         catalog : dict or None
             The catalog entries of the products as ASF._alos1_catalog gives them (ASF.download looks them up before
             the download of any mission). None: looked up here (ASF._alos1_catalog).
+        origin : str or None
+            The base URL of ASF.download(origin=...) read in place of the cache proxy (ASF._alos_zip), the product
+            size the catalog's. Default None.
 
         Returns
         -------
@@ -4493,12 +4529,13 @@ class ASF(progressbar_joblib):
             """One product, with no retry of its own: every network operation is a byte-range read with its own
             attempts (as ASF._download_alos2). A read that fails after its attempts raises (write_crop removes its
             .tmp)."""
-            url, footprint, _ = catalog[fileID]
+            url, footprint, _, size = catalog[fileID]
             raw = info['level'] == 'L1.0'
-            # the reads with their attempts, the ZIP directory (its size the one the server reports), the members' data
-            # (shared with ALOS-2)
-            read, infos, data_offset = self._alos_zip(fileID, url, None, 'ALOS-1', retries, timeout_second, min_rate,
-                                                      min_rate_window, debug)
+            # the reads with their attempts, the ZIP directory (its size the one the server reports; from an origin,
+            # which answers no size header, the catalog's), the members' data (shared with ALOS-2)
+            read, infos, data_offset = self._alos_zip(fileID, url, size if origin is not None else None, 'ALOS-1',
+                                                      retries, timeout_second, min_rate, min_rate_window, debug,
+                                                      origin=origin)
 
             # the LED and the image files of the product, by their names (in a folder or not)
             scene = info['scene']
@@ -5155,8 +5192,11 @@ class ASF(progressbar_joblib):
                         for key, value in metadata['_root_attrs'].items():
                             h5_out.attrs[key] = value
 
-                # Validate the finished file before it gets its final name
-                with h5py.File(tmp_path, 'r') as h5_check:
+                # Validate the finished file before it gets its final name. Opened without HDF5 file locking: the temporary file is
+                # this writer's own, and a process forked while it was open for writing (a joblib worker, a subprocess of the
+                # caller) holds its lock through the inherited descriptor until it closes it, which refuses a locked open here
+                # with errno 35 "unable to lock file".
+                with h5py.File(tmp_path, 'r', locking=False) as h5_check:
                     swaths = h5_check['science/LSAR/RSLC/swaths']
                     for freq_key in ['frequencyA', 'frequencyB']:
                         if freq_key in swaths and pol in swaths[freq_key]:
@@ -5551,7 +5591,7 @@ class ASF(progressbar_joblib):
         frequency (the range bandwidth of the mode in whole MHz: FBS 28, FBD and PLR 14) and the catalog footprint.
 
         NISAR (platform='NISAR'): one row per acquisition, the most recent production product of it
-        (ASF._nisar_latest). The catalog holds BETA, PROVISIONAL and VALIDATED versions of one acquisition and the
+        (ASF._nisar_latest); processingLevel 'auto' is 'RSLC', the level ASF.download takes. The catalog holds BETA, PROVISIONAL and VALIDATED versions of one acquisition and the
         reprocessed products of earlier acquisitions, and ASF.download writes them all to the same file. An acquisition
         is the (level, product, track, direction, frame, mode, polarization, start) of the product name; its products
         are ranked by the config PR (production) above any other (such as UR, urgent response), then the five digits of
@@ -5578,8 +5618,8 @@ class ASF(progressbar_joblib):
             One platform name, a comma-separated string or a list, such as 'SENTINEL-1', 'SENTINEL-1C', 'ALOS-2' or
             'ALOS' (ALOS-1 PALSAR). ALOS-2 and ALOS cannot be mixed with other platforms. Default 'SENTINEL-1'.
         processingLevel : str, optional
-            The catalog processing level; 'auto' is the burst level for Sentinel-1, no filter for ALOS-2 and L1.1 (SLC)
-            for ALOS; 'L1.0' selects the ALOS raw products. An ALOS search is of one level: None (no filter) or a value
+            The catalog processing level; 'auto' is the burst level for Sentinel-1, 'RSLC' for NISAR, no filter for
+            ALOS-2, L1.1 (SLC) for ALOS, and no filter for other platforms; 'L1.0' selects the ALOS raw products. An ALOS search is of one level: None (no filter) or a value
             naming both 'L1.0' and 'L1.1' raises ValueError, as raw and SLC products are never listed together.
             Default 'auto'.
         polarization : str, optional
@@ -5662,15 +5702,19 @@ class ASF(progressbar_joblib):
         if alos1 and len(alos1) != len(names):
             raise ValueError(f'ALOS is searched alone: platform={platform!r} names other platforms too.')
         sentinel1 = bool(names) and all(name.upper() in S1_PLATFORMS for name in names)
+        nisar = bool(names) and all(name.upper() == 'NISAR' for name in names)
         # 'auto' is the burst level of every Sentinel-1 platform name; ALOS-2 has no processing level in the catalog;
-        # ALOS-1 is the L1.1 (SLC) level
+        # ALOS-1 is the L1.1 (SLC) level; NISAR is the RSLC level (the products ASF.download takes); any other platform
+        # is not filtered (as beamMode 'auto'): the word 'auto' itself is no catalog level and matches no product
         if isinstance(processingLevel, str) and processingLevel=='auto':
             if sentinel1:
                 processingLevel = asf_search.PRODUCT_TYPE.BURST
-            elif alos2:
-                processingLevel = None
             elif alos1:
                 processingLevel = 'L1.1'
+            elif nisar:
+                processingLevel = 'RSLC'
+            else:
+                processingLevel = None
         # ALOS: raw (L1.0) and SLC (L1.1) products are never listed together
         if alos1:
             levels = [] if processingLevel is None else \
@@ -5724,7 +5768,7 @@ class ASF(progressbar_joblib):
                 supported = [f for f in supported if held(f)]
             return ASF._alos2_subswath_rows(supported, geometry)
         # NISAR: per acquisition the most recent production product (the versions are written to the same file)
-        if names and all(name.upper() == 'NISAR' for name in names):
+        if nisar:
             features = ASF._nisar_latest(features)
         gdf = gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
         if 'burst' in gdf.columns:

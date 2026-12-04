@@ -1404,6 +1404,10 @@ class _ProductError(Exception):
     """A product that ESA cannot serve: the cache proxy's HTTP 502 carrying ESA's HTTP 500 (never retried)."""
 
 
+class _NotInOrigin(Exception):
+    """A request that the origin of ESA.download(origin=...) does not hold: its HTTP 404 (never retried)."""
+
+
 class _Block:
     """
     The sink of _ranged for one block of MDS1 records: a buffer allocated once per scene and filled in place, so a block is
@@ -1467,19 +1471,24 @@ def _ranged(task, start, stop, sink, state):
     carrying ESA's HTTP 500 (X-Upstream-Status 500: a product ESA cannot serve) raises _ProductError at once, never retried.
     Every other answer is handled as on the direct route.
 
+    From an origin (task['origin'], ESA.download(origin=...)) every request is the plain file <url>/<start>/<length>.bin of
+    the call's own range, answered 200 with exactly its length (a dropped transfer asks the same path again and skips the bytes
+    already read), and its HTTP 404 raises _NotInOrigin at once, never retried.
+
     Parameters
     ----------
     task : dict
-        The scene's task (_fetch_scene): url (the product's URL, or <proxy>/<collection>/<productId> through the proxy),
-        proxy (optional, default False), session, retries, timeout_second, wait, debug.
+        The scene's task (_fetch_scene): url (the product's URL, or <proxy>/<collection>/<productId> through the proxy, or
+        <origin>/<collection>/<productId> from an origin), proxy (optional, default False), origin (optional, default False),
+        session, retries, timeout_second, wait, debug.
     start, stop : int
         The byte range, stop excluded.
     sink : bytearray or _Block
         The bytes read are appended to it (``sink += chunk``; ``len(sink)`` counts them).
     state : dict
         The scene's counters: 'gets' (requests sent), 'bytes' (bytes read), 'waited' (seconds), 'total' (the product's
-        size, from Content-Range, or X-Upstream-Range through the proxy). Optional: 'tick' (a function called with the
-        bytes of each network read, for the scene's byte bar).
+        size, from Content-Range, or X-Upstream-Range through the proxy; never set from an origin). Optional: 'tick' (a
+        function called with the bytes of each network read, for the scene's byte bar).
 
     Returns
     -------
@@ -1491,6 +1500,8 @@ def _ranged(task, start, stop, sink, state):
         Every answer within the scene's wait is 202.
     _ProductError
         Through the proxy: ESA cannot serve the product (the proxy's 502 with ESA's HTTP 500).
+    _NotInOrigin
+        From an origin: the origin does not hold the request (HTTP 404).
     Exception
         A failure a retry cannot change (HTTP.final), or the last failure.
 
@@ -1502,6 +1513,7 @@ def _ranged(task, start, stop, sink, state):
     from .HTTP import attempts, final, iter_body, raise_for_status, reply, returned, send
 
     session, url, proxy = task['session'], task['url'], task.get('proxy', False)
+    origin = task.get('origin', False)
     n = attempts(task['retries'])
     attempt, base = 0, len(sink)
     tick = state.get('tick')
@@ -1510,6 +1522,38 @@ def _ranged(task, start, stop, sink, state):
         before = len(sink)
         try:
             state['gets'] += 1
+            if origin:
+                # the origin: one plain file per call, the call's own range in the path (never a partial one); a dropped
+                # transfer asks the same path again and skips the bytes already in the sink
+                target = f'{url}/{start}/{stop - start}.bin'
+                with send(session.get, target, headers={'Accept-Encoding': 'identity'}, stream=True, timeout=(30, 300),
+                          check=False) as response:
+                    if response.status_code == 404:
+                        raise _NotInOrigin(f'{target} is not in the origin (HTTP 404)')
+                    raise_for_status(response, target)
+                    if response.status_code != 200:
+                        raise IOError(f'{target}: HTTP {response.status_code} from the origin, 200 expected')
+                    length = response.headers.get('Content-Length')
+                    if length is not None and (not length.strip().isdigit() or int(length) != stop - start):
+                        raise IOError(f'{target}: Content-Length {length} from the origin, {stop - start} expected')
+                    # the bytes of a network read go to the sink when the next one arrives, the last read when the body
+                    # ends with exactly stop - start bytes: the sink is complete only for a body of the call's length
+                    received, at, held = 0, 0, b''
+                    for chunk in iter_body(response, min_rate=_MIN_RATE):
+                        state['bytes'] += len(chunk)
+                        if tick is not None:
+                            tick(len(chunk))
+                        received += len(chunk)
+                        if received > stop - start:
+                            raise IOError(f'{target}: more than {stop - start} bytes from the origin')
+                        if len(sink) - base < at + len(held):
+                            sink += held[len(sink) - base - at:]
+                        at, held = at + len(held), chunk
+                    if received != stop - start:
+                        raise IOError(f'{target}: {received} bytes from the origin, {stop - start} expected')
+                    if len(sink) - base < at + len(held):
+                        sink += held[len(sink) - base - at:]
+                continue
             if proxy:
                 # the cache proxy: the bytes still to read as one block, its offset and length in the path
                 target, headers = f'{url}/{offset}/{stop - offset}.bin', {'Accept-Encoding': 'identity'}
@@ -1554,7 +1598,7 @@ def _ranged(task, start, stop, sink, state):
                         tick(len(chunk))
                 if len(sink) == before:
                     raise IOError(f'{url}: an empty body for bytes {offset}-{stop - 1}')
-        except (_NotServed, _ProductError):
+        except (_NotServed, _ProductError, _NotInOrigin):
             raise
         except Exception as e:
             stop_now = final(e)
@@ -1733,13 +1777,17 @@ def _fetch_scene(task):
     minutes, MB/s) is written above the bars. The records i and j are read back from the file and must
     equal their first reads. ESA may serve the scene under another name than the one requested (U2a): the served product is
     cropped. A served scene that holds less of the bbox than min_pixels lines or range samples (utils_envisat.bbox_extent of
-    the bbox clipped to the served product) is not stored: no record is read after the header.
+    the bbox clipped to the served product) is not stored: no record is read after the header. From an origin
+    (task['origin']) the same ranges are read as the plain files of the cache proxy's paths, the product's size taken from
+    its header's TOT_SIZE, and a range the origin does not hold ends the scene as 'not_in_origin'.
 
     Parameters
     ----------
     task : dict
         scene (the productId), satellite, url, proxy (optional: True reads every range through the cache proxy, url then
-        <proxy>/<collection>/<productId>, and session a plain one with no sign-in; _ranged), path (the file), bbox (or None),
+        <proxy>/<collection>/<productId>, and session a plain one with no sign-in; _ranged), origin (optional: True reads
+        every range from the origin of ESA.download, url then <origin>/<collection>/<productId>, session a plain one with
+        no sign-in; _ranged), path (the file), bbox (or None),
         session, retries, timeout_second, wait (seconds of 202 processing accepted), min_pixels (the smallest overlap of the
         bbox and the served scene stored, lines and range samples: _MIN_CROP_PIXELS), debug, position (optional: the tqdm
         position of the scene's byte bar, its index modulo the parallel scenes plus 1 in a parallel download; default None).
@@ -1747,8 +1795,9 @@ def _fetch_scene(task):
     Returns
     -------
     dict
-        scene, status ('stored', 'no_orbit', 'no_aoi', 'small', 'not_served' or 'failed', the last also for a product ESA
-        cannot serve through the proxy, _ProductError), reason (None or the text of the reason),
+        scene, status ('stored', 'no_orbit', 'no_aoi', 'small', 'not_served', 'not_in_origin' (from an origin, its
+        HTTP 404: _NotInOrigin) or 'failed', the last also for a product ESA cannot serve through the proxy,
+        _ProductError), reason (None or the text of the reason),
         requested (whether a product request was sent), served (the served product's name), lines ((i, j) or None),
         gets, bytes (read from ESA), seconds, file (the file stored or None).
 
@@ -1777,10 +1826,19 @@ def _fetch_scene(task):
                 break
             except ValueError:
                 # a header longer than the bytes read: read it again, twice as long (at most 4 MB)
+                if task.get('origin'):
+                    # an origin serves no total: the products are far larger than 4 MB, the same requests as the proxy's
+                    if size >= (4 << 20):
+                        raise
+                    size = 2 * size
+                    continue
                 if size >= state['total'] or size >= (4 << 20):
                     raise
                 size = min(2 * size, state['total'])
         out['served'] = header['mph'].get('PRODUCT')
+        if task.get('origin'):
+            # the product's size from its header: the check against a served total is the proxy and direct routes' only
+            state['total'] = header['mph']['TOT_SIZE']
         if header['mph']['TOT_SIZE'] != state['total']:
             raise IOError(f'{task["url"]}: TOT_SIZE {header["mph"]["TOT_SIZE"]} of {out["served"]} is not the served '
                           f'size {state["total"]}')
@@ -1861,6 +1919,8 @@ def _fetch_scene(task):
                    f'{state["bytes"] / 1e6 / max(seconds, 1e-9):.2f} MB/s')
     except _NotServed as e:
         out.update(status='not_served', reason=str(e))
+    except _NotInOrigin as e:
+        out.update(status='not_in_origin', reason=' '.join(str(e).splitlines()))
     except Exception as e:
         out.update(status='failed', reason=' '.join(str(e).splitlines()) or type(e).__name__)
     finally:
@@ -1880,7 +1940,8 @@ class ESA(progressbar_joblib):
     def __init__(self, username=None, password=None):
         """
         Keep the ESA EO Sign In account of the downloads; no network call is made. Without an account (username and
-        password both None) the downloads go through the cache proxy esar-cache-esa.insar.dev, and a NOTE line says so.
+        password both None) the downloads without an origin go through the cache proxy esar-cache-esa.insar.dev, and
+        ESA.download prints the NOTE line then.
 
         Parameters
         ----------
@@ -1895,8 +1956,6 @@ class ESA(progressbar_joblib):
         """
         self.username = username
         self.password = password
-        if not (username and password):
-            print("NOTE: Using insar.dev Cache API. Free for non-commercial use; license required for funded academic, institutional, or professional use.")
 
     @staticmethod
     def _parse_id(productId):
@@ -2175,7 +2234,7 @@ class ESA(progressbar_joblib):
         return codes
 
     def download(self, basedir, scenes, bbox=None, session=None, n_jobs=None, joblib_backend='loky', skip_exist=True,
-                 retries=30, timeout_second=3, debug=False):
+                 retries=30, timeout_second=3, debug=False, origin=None):
         """
         Download Envisat and ERS scenes from the ESA (A)SAR Online Dissemination service, cropped to a bbox, with the precise
         orbit embedded.
@@ -2202,7 +2261,8 @@ class ESA(progressbar_joblib):
         served header, as below.
 
         Without an account (ESA() and no session) every product read goes through the cache proxy esar-cache-esa.insar.dev
-        (_ESA_CACHE_PROXY), which signs in to ESA with its own account: no sign-in here, each read the block
+        (_ESA_CACHE_PROXY), which signs in to ESA with its own account (a NOTE line says so when a scene is requested): no
+        sign-in here, each read the block
         <proxy>/<collection>/<productId>/<offset>/<length>.bin of the same byte range as the direct route, the product's
         size from the proxy's X-Upstream-Range. A product ESA cannot serve (the proxy's HTTP 502 carrying ESA's HTTP 500,
         "ERROR The requested product ...") is not retried: its scene is not stored, with one WARNING line naming it. With
@@ -2212,7 +2272,8 @@ class ESA(progressbar_joblib):
         were 3-10 min) and keeps it; the wait is capped at 30 minutes per scene. ESA serves the scene of a 15 s archive record
         as its 18 s scene, under another name (the served name is the PRODUCT field of the file): the served product is
         cropped. Every direct product request is a Range request with Connection: close (ESA drops kept-alive connections),
-        and every read is resumed from the last byte read when it fails.
+        and every read is resumed from the last byte read when it fails. Given an origin, every product read is the plain
+        file of the cache proxy's path at the origin, with no sign-in and no request to ESA.
 
         The file is the Envisat format of the product (MPH, SPH, DSDs, ADS, MDS1) with the MDS1 line records of the bbox,
         unchanged: the lines of the transform's UTM grid of the bbox at every height from -500 to 9000 m, from the precise
@@ -2279,6 +2340,15 @@ class ESA(progressbar_joblib):
             Seconds between attempts. Default 3.
         debug : bool, optional
             Print every attempt and wait. Default False.
+        origin : str or None, optional
+            A location that holds, as plain files, exactly the cache proxy's requests of the same scenes and bbox:
+            'https://host[/prefix]', or a bare host such as 'esar-cache-r2.insar.dev' (https:// is added). Every product
+            read is then the file <origin>/<collection>/<productId>/<offset>/<length>.bin (the header, the first and last
+            records and the blocks, the same requests as through the cache proxy), with no sign-in and no account
+            (ESA(username, password) is ignored); the catalogue query, skip_exist and the precise-orbit checks are as
+            without it. A scene the origin does not hold (HTTP 404) is not stored, as 'not_in_origin', with no ESA request;
+            another call without origin downloads such scenes from ESA, skip_exist skipping the stored ones. Not with a
+            session. None reads from the cache proxy or ESA as above. Default None.
 
         Returns
         -------
@@ -2289,7 +2359,8 @@ class ESA(progressbar_joblib):
         ------
         ValueError
             Before any request: no scene, a malformed sceneName or code, a row's code of another satellite, date or track, one scene
-            given with two codes, or a malformed bbox. Before any product request (after the catalogue query and the precise-orbit
+            given with two codes, a malformed bbox, or an origin with another scheme than http or https or together with a
+            session. Before any product request (after the catalogue query and the precise-orbit
             checks): a bbox under 512 x 512 radar pixels on a scene to request. A refused sign-in (with an account).
 
         Examples
@@ -2301,6 +2372,8 @@ class ESA(progressbar_joblib):
         >>> esa.download('data', 'ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000', bbox=(14.28, 40.32, 14.46, 40.365))
         >>> # the rows of a search
         >>> esa.download('data', ESA.search(geometry=AOI, startTime='2008-01-01', stopTime='2008-12-31'), bbox=AOI.bounds)
+        >>> # the same rows read from an origin that holds the cache proxy's requests
+        >>> esa.download('data', rows, bbox=AOI.bounds, origin='https://esar-cache-r2.insar.dev')
         """
         import time
         import joblib
@@ -2341,6 +2414,16 @@ class ESA(progressbar_joblib):
             if int(code['track'][-4:]) != info['track']:
                 raise ValueError(f'ESA scene {scene}: its code {item["code"]} names another track than the scene\'s {info["track"]}.')
         bbox = _bbox(bbox)
+        if origin is not None:
+            # 'https://host[/prefix]' or a bare host (https:// added), with no trailing '/'
+            text = origin.strip().rstrip('/') if isinstance(origin, str) else ''
+            text = text if '://' in text else f'https://{text}'
+            scheme, _, host = text.partition('://')
+            if scheme.lower() not in ('http', 'https') or not host.strip('/'):
+                raise ValueError(f'ESA origin {origin!r}: give https://host[/prefix] or a bare host.')
+            if session is not None:
+                raise ValueError('ESA origin and session cannot be given together.')
+            origin = text
         jobs = download_jobs(_JOBS if n_jobs is None else n_jobs)
 
         # the complete files, found with no request
@@ -2350,6 +2433,9 @@ class ESA(progressbar_joblib):
             return None
         # no account and no session: every product read goes through the cache proxy, with no sign-in
         proxy = session is None and not (self.username and self.password)
+        if origin is not None:
+            # an origin: every product read from it, with no sign-in and no account
+            proxy = False
 
         # the codes of the search: the rows given, or the search's selection from the catalogue
         if given:
@@ -2374,6 +2460,8 @@ class ESA(progressbar_joblib):
                               path=path, bbox=bbox, retries=retries, timeout_second=timeout_second, wait=_PROCESSING_WAIT,
                               min_pixels=_MIN_CROP_PIXELS, debug=debug, begin=begin,
                               swath=ESA._parse_code(rows[scene]['code'])['swath']))
+            if origin is not None:
+                tasks[-1].update(url=f'{origin}/{info["collection"]}/{scene}', origin=True)
             if not (isinstance(start, str) and start):
                 tasks[-1]['begin_late'] = 1.0
 
@@ -2411,7 +2499,11 @@ class ESA(progressbar_joblib):
         results = []
         if tasks:
             if proxy:
-                # the proxy signs in to ESA itself: a plain session (no ~/.netrc lookup), no account sent
+                # the product reads go through the cache proxy (no account, no session, no origin)
+                print("NOTE: Using insar.dev Cache API. Free for non-commercial use; license required for funded academic, institutional, or professional use.")
+            if proxy or origin is not None:
+                # the proxy signs in to ESA itself, an origin needs no sign-in: a plain session (no ~/.netrc lookup), no
+                # account sent
                 session = _NetrcFreeSession()
             elif session is None:
                 session = _login(self.username, self.password, retries=retries, timeout_second=timeout_second)
@@ -2448,18 +2540,26 @@ class ESA(progressbar_joblib):
         requested = ", ".join(f"{c} {n}" for c, n in counts.items())
         requested = (f'{requested} (through the cache proxy)' if proxy
                      else f'{requested} (ESA allows a standard account {_QUOTA} L1 products per day and collection)')
+        if origin is not None:
+            # no ESA request: the scenes whose reads the origin answered, per collection
+            read = {collection: 0 for collection in counts}
+            for task, result in zip(tasks, results):
+                read[task['collection']] += bool(result['requested']) and result['status'] != 'not_in_origin'
+            requested = f'none; read from the origin {origin}: {", ".join(f"{c} {n}" for c, n in read.items())}'
         print(f'ESA product requests in this call: {requested}; skipped with no request by the precise orbit: '
               f'{kinds.count("outside_time")} outside the bbox in time, {kinds.count("outside_swath")} outside its swath, '
               f'{kinds.count("no_orbit")} with a refused orbit.')
         if reasons:
             kinds = [kind for kind, _ in reasons.values()]
+            absent = '' if origin is None else f', {kinds.count("not_in_origin")} not in the origin'
             print(f'WARNING: {len(reasons)} of {len(scenes)} ESA scenes are not stored ({kinds.count("not_listed")} not listed '
                   f'for the {"bbox" if bbox else "footprint"}, {kinds.count("outside_time")} skipped with no request as the '
                   f'precise orbit puts the bbox outside them in time, {kinds.count("outside_swath")} outside their swath, '
                   f'{kinds.count("no_orbit")} without an orbit, {kinds.count("no_aoi")} '
                   f'without a line of the bbox, {kinds.count("small")} with less than {_MIN_CROP_PIXELS} x {_MIN_CROP_PIXELS} '
                   f'radar pixels of the bbox, {kinds.count("not_served")} not served by ESA within {_PROCESSING_WAIT / 60:g} '
-                  f'min, {kinds.count("failed")} failed to download): {", ".join(s for s in pending if s in reasons)}.')
+                  f'min, {kinds.count("failed")} failed to download{absent}): '
+                  f'{", ".join(s for s in pending if s in reasons)}.')
         stored = [(task['scene'], rows[task['scene']]['code'], result['file'])
                   for task, result in zip(tasks, results) if result['status'] == 'stored']
         if not stored:

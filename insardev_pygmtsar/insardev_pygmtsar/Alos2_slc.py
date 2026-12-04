@@ -111,6 +111,12 @@ class Alos2_slc(Satellite):
             led_path = self._led_path(img_path)
             prm = alos2_prm(img_path, led_path)
             timing = alos2_timing(img_path, led_path)
+            # the line times are JAXA's per-line positions; the microsecond tags differ by up to about 2.3 lines in the data
+            # (subswaths F2, F3, F5), a NOTE only above 5 lines
+            tag_offset = timing['tag_offset']
+            if abs(tag_offset) > 5.0 / timing['prf']:
+                print(f"NOTE: {img_path}: the microsecond time tags are {1e6 * tag_offset:+.0f} us ({tag_offset * timing['prf']:+.1f} "
+                      f"lines) from JAXA's line positions on the orbit; the positions are used.")
             records.append({
                 'sceneId': prefix,
                 'polarization': prm['polarization'],

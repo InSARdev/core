@@ -49,7 +49,6 @@ setup(
                       'zarr',
                       'opencv-python',
                       'scipy',
-                      'scikit-learn',
                       'shapely>=2.0.2',
                       'xmltodict',
                       'h5py',

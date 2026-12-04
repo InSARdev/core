@@ -2011,10 +2011,12 @@ class Stack:
 
     def snapshot(self, *args, store: str | None = None, storage_options: dict[str, str] | None = None,
                 caption: str | None = None, debug=False, overwrite: bool = True):
-        """Open or save a Batch/Batches snapshot.
+        """Open or save a snapshot: of Batch objects, or of the Stack itself.
 
-        This is a convenience passthrough to Batches.snapshot(). Stack itself
-        is never saved via snapshot() — use Stack.load()/save() for that.
+        With Batch arguments it saves them (a passthrough to Batches.snapshot()). With a store path only it depends on the Stack:
+        an EMPTY Stack() opens the existing store; a NON-EMPTY Stack saves ITSELF to the store, replacing what the store holds
+        (unless overwrite=False finds a complete store), and returns it opened. So an existing snapshot is opened with
+        Stack().snapshot(path), never with a loaded stack (the same convention as archive()).
 
         Parameters
         ----------
@@ -2038,9 +2040,11 @@ class Stack:
 
         Examples
         --------
-        >>> # Open existing snapshot
-        >>> intfcorr = stack.snapshot('intfcorr')
-        >>> mintf, mcorr = stack.snapshot('mintf_corr')
+        >>> # Open an existing snapshot: an EMPTY Stack (a loaded stack would save itself over the store)
+        >>> intfcorr = Stack().snapshot('intfcorr')
+        >>> mintf, mcorr = Stack().snapshot('mintf_corr')
+        >>> # Save the Stack itself and get it back opened
+        >>> stack = stack.snapshot('stack_snapshot')
         >>> # Save batches
         >>> mintf, mcorr = stack.snapshot(mintf, mcorr, store='mintf_corr')
         """
@@ -2882,6 +2886,8 @@ class Stack:
             'lookdir',             # reader: utils_geometry.burst_geometry (subscript)
             'band',                # display: the columns of Stack.to_dataframe (a fixed set of names)
             'frequency',           # display: the columns of Stack.to_dataframe; tells the two NISAR bands apart
+            'doppler',             # reader: Stack.baseline (the per-date column; Envisat, ERS)
+            'doppler_bandwidth',   # reader: Stack.baseline (the per-date column; Envisat, ERS)
             # Radar parameters for incidence, elevation, LOS calculations
             'radar_wavelength',    # reader: Batch.BatchComplex._fit3d_setup (subscript)
             'near_range',          # reader: Batch._centre_geometry_approximate (string)
@@ -3303,7 +3309,8 @@ class Stack:
         called (one WARNING says so), and later changes to the input stack do
         not reach the corrections. Every burst's output carries a 'residual'
         variable (date,): the per-date residual after the correction, rad, 0
-        for the reference date. One WARNING lists the dates whose residual is
+        for the reference date and NaN for a date with no significant overlap
+        (its correction is 0; see below), so stack.residual < t drops it. One WARNING lists the dates whose residual is
         larger after the correction than before it; skip them with e.g.
         stack.sel(date=stack.residual < 0.5).
 
@@ -3317,6 +3324,15 @@ class Stack:
 
         The reference date is assumed to have zero burst-to-burst phase offsets
         (it defines the coregistration geometry).
+
+        An offset that is not above the noise level is not applied: an overlap
+        whose double-difference coherence |sum dd| / sum |dd| is at or below
+        trend2d's noise level at degree 0 (M = 1; the effective count of the
+        magnitude-weighted sum is (sum |dd|)^2 / sum |dd|^2) contributes nothing
+        to the solve, and a burst left without a significant overlap gets
+        offset 0 (the angle of a noise sum is not an offset).
+        The residual of a date is taken over its significant overlaps; a date
+        with none has residual NaN (not 0, the value of a perfectly aligned date).
 
         Parameters
         ----------
@@ -3440,15 +3456,19 @@ class Stack:
         dd_keys = []    # (d_rep, k) for result indexing
         dd_sums = []    # lazy scalar: nansum of DD complex values
         dd_counts = []  # lazy scalar: count of finite pixels
+        dd_abs = []     # lazy scalar: nansum of |DD|
+        dd_abs2 = []    # lazy scalar: nansum of |DD|^2 (both for the significance gate)
         for d_rep in rep_dates:
             for k, (id1, id2) in enumerate(overlap_pairs):
                 y_sl, x_sl = overlap_slices[(id1, id2)]
                 da1_ov = self[id1][polarization].sel(y=y_sl, x=x_sl)
                 da2_ov = self[id2][polarization].sel(y=y_sl, x=x_sl)
-                dd_sum, dd_count = utils_align.double_difference_sums(da1_ov.isel(date=ref_idx), da1_ov.isel(date=d_rep),
+                dd_sum, dd_count, dd_a, dd_a2 = utils_align.double_difference_sums(da1_ov.isel(date=ref_idx), da1_ov.isel(date=d_rep),
                                                                       da2_ov.isel(date=ref_idx), da2_ov.isel(date=d_rep))
                 dd_sums.append(dd_sum)
                 dd_counts.append(dd_count)
+                dd_abs.append(dd_a)
+                dd_abs2.append(dd_a2)
                 dd_keys.append((d_rep, k))
 
         # ONE OVERLAP PAIR PER DASK WORKER in each dask.compute(), its double differences of every repeat date, returning
@@ -3464,17 +3484,19 @@ class Stack:
         except ValueError:
             n_workers = 1
         n = len(dd_keys)
-        sums, counts = [None] * n, [None] * n
+        sums, counts, abss, abs2s = [None] * n, [None] * n, [None] * n, [None] * n
         for first in range(0, len(overlap_pairs), n_workers):
             batch = set(range(first, min(first + n_workers, len(overlap_pairs))))
             idx = [i for i, (_, kk) in enumerate(dd_keys) if kk in batch]
-            values = dask.compute(*[dd_sums[i] for i in idx], *[dd_counts[i] for i in idx])
+            values = dask.compute(*[dd_sums[i] for i in idx], *[dd_counts[i] for i in idx],
+                                  *[dd_abs[i] for i in idx], *[dd_abs2[i] for i in idx])
+            m = len(idx)
             for j, i in enumerate(idx):
-                sums[i], counts[i] = values[j], values[len(idx) + j]
+                sums[i], counts[i], abss[i], abs2s[i] = values[j], values[m + j], values[2 * m + j], values[3 * m + j]
 
         dd_stats = {}
         for i, key in enumerate(dd_keys):
-            dd_stats[key] = utils_align.double_difference(sums[i], counts[i])
+            dd_stats[key] = utils_align.double_difference(sums[i], counts[i], abss[i], abs2s[i])
 
         # Solve per-date global least-squares
         corrections = np.zeros((n_bursts, n_dates))
@@ -3526,8 +3548,10 @@ class Stack:
 
         # Per-date residuals: the weighted mean |double difference| over the overlaps,
         # after the correction (returned and stored) and before it (for the warning)
-        residuals = [0.0] * n_dates
-        residuals_before = [0.0] * n_dates
+        # a repeat date with no significant overlap has no residual: NaN (its correction is 0, but 0 would claim a perfectly
+        # aligned date); the reference date is 0
+        residuals = [0.0 if d == ref_idx else float('nan') for d in range(n_dates)]
+        residuals_before = list(residuals)
         for d_rep in rep_dates:
             rows_data = [(id_to_idx[id1], id_to_idx[id2], dd_stats[(d_rep, k)][0], dd_stats[(d_rep, k)][1])
                          for k, (id1, id2) in enumerate(overlap_pairs) if dd_stats[(d_rep, k)] is not None]
@@ -3891,13 +3915,19 @@ class Stack:
         -------
         Baseline
             DataFrame subclass with columns: ref, rep, ref_baseline, rep_baseline,
-            pair, baseline, duration. Has custom plot() and hist() methods.
+            pair, baseline, duration; and, for a stack whose dates all carry them (Envisat, ERS),
+            ref_doppler, rep_doppler, doppler (the Doppler centroid difference rep - ref, Hz) and
+            ref_doppler_bandwidth, rep_doppler_bandwidth, doppler_bandwidth (the processed azimuth
+            bandwidth of the two dates and their difference, Hz). ``filter()`` keeps them. Has custom
+            plot() and hist() methods.
 
         Examples
         --------
         >>> bl = stack.baseline()
         >>> bl.plot()  # preview full network first
         >>> bl = bl.filter(days=48, meters=100)  # then filter
+        >>> # Envisat, ERS: the pairs whose two dates share an azimuth spectrum
+        >>> # bl[abs(bl.doppler) < bl[['ref_doppler_bandwidth', 'rep_doppler_bandwidth']].min(axis=1)]
         """
         import pandas as pd
         from .Baseline import Baseline
@@ -3927,6 +3957,18 @@ class Stack:
         df = utils_baseline.network_pairs(dates, bpr_values, days=days, meters=meters, invert=invert,
                                           max_connections=max_connections, min_connections=min_connections,
                                           cleanup=cleanup)
+        # the per-date attributes of the stack present on every date (Envisat, ERS: the Doppler centroid and the processed azimuth
+        # bandwidth, Hz): ref_<name>, rep_<name> and <name> = rep - ref, as baseline; none for the stacks without them
+        for name in ('doppler', 'doppler_bandwidth'):
+            if name not in first_ds.data_vars or 'date' not in first_ds[name].dims:
+                continue
+            values = np.asarray(first_ds[name].values, dtype=np.float64)
+            if values.shape != dates.shape or not np.isfinite(values).all():
+                continue
+            by_date = dict(zip(dates, values))
+            df[f'ref_{name}'] = df['ref'].map(by_date)
+            df[f'rep_{name}'] = df['rep'].map(by_date)
+            df[name] = df[f'rep_{name}'] - df[f'ref_{name}']
         return Baseline(df, burst_id=first_key, dates=dates)
 
     # THE INHERITED NAMES OUTSIDE THE REGISTRY (GKB U4): each is written here, as a plain forward to the stack's data (_data_op)

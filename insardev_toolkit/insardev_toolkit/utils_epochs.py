@@ -220,7 +220,9 @@ def tile_cells(west, south, east, north, size=1, origin=0):
     its own, so the edges may be written up to two turns apart and the box is the narrow one, as normalize_bbox reads it:
     a box across 180 written continuously, (179.6 .. 180.4), (-180.4 .. -179.6) or (-180.4 .. 180.4), is the wrapped
     (179.6 .. -179.6), and (0 .. 360) is the point at 0. An edge on the antimeridian belongs to the box's side:
-    (179.3 .. -180) and (-180.7 .. -180) end at 180, (180 .. -179.3) starts at -180. The whole width is (-180 .. 180).
+    (179.3 .. -180) and (-180.7 .. -180) end at 180, (180 .. -179.3) starts at -180. A point on the antimeridian is the
+    point at -180 in every spelling, as normalize_bbox reads it: (180 .. 180), (540 .. 180) and (-180 .. -180) give the
+    one cell there. The whole width is (-180 .. 180), written so.
 
     Parameters: west, south, east, north (degrees); size (degrees, default 1); origin (whole degree for ERA5, whole
     degree plus 0.5 for VMF3, default 0). Returns: list of (lon0, lat0), sorted by lat0 then lon0, lon0 in the
@@ -237,6 +239,8 @@ def tile_cells(west, south, east, north, size=1, origin=0):
     [(179, -17)]
     >>> tile_cells(-180.7, -17.0, 180.7, -16.4)
     [(-180, -17), (179, -17)]
+    >>> tile_cells(180.0, -17.0, 180.0, -16.4), tile_cells(540.0, -17.0, 180.0, -16.4)
+    ([(-180, -17)], [(-180, -17)])
     """
     from .utils_grid import unwrap_lon
     frac = _origin(origin)
@@ -247,10 +251,17 @@ def tile_cells(west, south, east, north, size=1, origin=0):
     # an edge outside -180..180 is moved by whole turns into [-180, 180); an edge on the antimeridian is then read on the
     # box's side: a west edge of 180 is -180 and an east edge of -180 is 180, unless the box is a point there, so a box
     # touching 180 makes no zero-width span
-    if not -180 <= west <= 180:
+    west_moved = not -180 <= west <= 180
+    if west_moved:
         west = unwrap_lon(west, 0.0)
     if not -180 <= east <= 180:
         east = unwrap_lon(east, 0.0)
+    # a point on the antimeridian is the point at -180 (normalize_bbox): both edges written 180, or a west edge moved by
+    # whole turns onto -180 against an east edge of 180, (540 .. 180); the whole width is only the (-180 .. 180) written so
+    if west == 180 and east == 180:
+        west = east = -180
+    elif west_moved and west == -180 and east == 180:
+        east = -180
     if west == 180 and east < 180:
         west = -180
     if east == -180 and west > -180:
@@ -962,8 +973,10 @@ def store(basedir, source, items, fetch, n_jobs=8, joblib_backend='loky', progre
     fetched and written as one NetCDF4 file (existing tile files are kept) as its fetch completes. A failed fetch does not
     stop the others: every item is attempted, the completed files are kept, and the call raises the first failure in the
     order of the items (one ERROR: line) with no VRT written, so the rerun fetches only the missing items. The VRT is
-    rebuilt over the files present after every fetch succeeded. Fetches run in joblib workers, while this process writes
-    the files and the VRT in item order, so the result equals that of n_jobs=1. An unreadable or missing
+    rebuilt over the files present after every fetch succeeded. Fetches run in joblib workers, at most 2 x n_jobs started and
+    not yet written, while this process writes each file as its fetch completes (the files are the same as those of
+    n_jobs=1; the VRT is written at the end in the order of the items); an interrupt keeps the files written and
+    loses at most the 2 x n_jobs fetches in flight. An unreadable or missing
     listed tile file raises one ERROR: line before any fetch that needs it. A bar 'Downloading <source>' counts the files
     fetched; none is shown when nothing is fetched.
 
@@ -973,9 +986,10 @@ def store(basedir, source, items, fetch, n_jobs=8, joblib_backend='loky', progre
     returning {variable: {level: 2-D array}} on the tile_nodes; called for new items only, and picklable when n_jobs is
     not 1); n_jobs (int or None, at most two fetches per CPU; negative values follow joblib: -1 all CPUs, -2 all but one, and so on;
     0 raises ValueError; None or 1 fetches here; default 8); joblib_backend (str,
-    default 'loky'); progress (bool, default True: the bar of the files fetched; False for a caller with its own bar).
-    Returns: DataFrame with columns epoch, tile, path, one row per file fetched by this call, path absolute; None when
-    nothing is fetched.
+    default 'loky' (worker processes); 'threading' (threads); 'sequential' fetches here; another value raises ValueError);
+    progress (bool, default True: the bar of the files fetched; False for a caller with its own bar).
+    Returns: DataFrame with columns epoch, tile, path, one row per file fetched by this call in the order of the items, path
+    absolute; None when nothing is fetched.
 
     Examples
     --------
@@ -1009,54 +1023,98 @@ def store(basedir, source, items, fetch, n_jobs=8, joblib_backend='loky', progre
             return False, (f'ERROR: fetch of {tile_name(lon0, lat0, offset)} at {epoch.isoformat()} failed: {text}')
 
     # the items without a tile file, in the order of the items: only these are fetched
-    parallel = bool(new) and n_jobs is not None and n_jobs != 1
+    new = list(new)
+    parallel = bool(new) and n_jobs is not None and n_jobs != 1 and joblib_backend != 'sequential'
+    pool, window = None, 0
     if parallel:
-        import joblib
         from .HTTP import download_jobs
-        from .utils_pool import release_workers
         n_jobs = download_jobs(n_jobs)
-        # the fetches run in the workers and come back in the order of the items; the parent writes each as it arrives
-        results = joblib.Parallel(n_jobs=n_jobs, backend=joblib_backend, return_as='generator')(
-            joblib.delayed(fetched)(epoch, lon0, lat0) for epoch, lon0, lat0 in new)
-    else:
-        results = (fetched(epoch, lon0, lat0) for epoch, lon0, lat0 in new)
+        # at most 2 x n_jobs fetches are started and not yet written (running, or fetched and waiting for the write): a
+        # fetch is submitted only when the file of an earlier one is written, so an interrupt loses at most that many
+        window = 2 * n_jobs
+        if joblib_backend == 'loky':
+            from joblib.externals.loky import get_reusable_executor
+            pool = get_reusable_executor(max_workers=n_jobs, timeout=300)
+        elif joblib_backend == 'threading':
+            from concurrent.futures import ThreadPoolExecutor
+            pool = ThreadPoolExecutor(max_workers=n_jobs)
+        else:
+            raise ValueError(f"ERROR: joblib_backend must be 'loky', 'threading' or 'sequential', not {joblib_backend!r}")
     # a failed fetch is a value, not an exception: no fetch is cancelled, and the failures are raised after all are written
     failures = []
     # the bar of the files fetched: none when nothing is fetched, or when the caller shows its own bar
-    from contextlib import nullcontext
-    from .progressbar_joblib import progressbar_joblib
     bar = None
     if new and progress:
         from tqdm.auto import tqdm
         bar = tqdm(desc=f'Downloading {source}'.ljust(25), total=len(new))
-    # the parallel path counts its fetches by the joblib batches; the serial path counts the files it writes
-    joblib_bar = progressbar_joblib.progressbar_joblib(bar) if parallel and bar is not None else nullcontext()
-    try:
-        with joblib_bar:
+
+    def write_one(k, ok, value):
+        """
+        Writes the file of item k, or records its failure; counts a written file on the bar (as the serial path did).
+
+        Examples
+        --------
+        >>> write_one(0, False, 'ERROR: fetch of S27E150 at 2016-05-11T00:00:00 failed: OSError: x')
+        """
+        epoch, lon0, lat0 = new[k]
+        if not ok:
+            failures.append((k, ValueError(value)))
+        else:
             try:
-                for epoch, lon0, lat0 in new:
-                    ok, value = next(results)
-                    if not ok:
-                        failures.append(ValueError(value))
-                        continue
-                    try:
-                        writer.write(epoch, lon0, lat0, value)
-                    except Exception as e:
-                        failures.append(e)
-                        continue
-                    if bar is not None and not parallel:
-                        bar.update(1)
-            finally:
-                # an unfinished parallel call is aborted here, before its workers are stopped
-                results.close()
-                if parallel:
-                    release_workers()
+                writer.write(epoch, lon0, lat0, value)
+            except Exception as e:
+                failures.append((k, e))
+            else:
+                if bar is not None:
+                    bar.update(1)
+
+    pending = {}
+    try:
+        if not parallel:
+            for k, (epoch, lon0, lat0) in enumerate(new):
+                write_one(k, *fetched(epoch, lon0, lat0))
+        else:
+            from concurrent.futures import wait, FIRST_COMPLETED
+            queue = iter(enumerate(new))
+
+            def fill():
+                """
+                Submits the next items while fewer than the window are started and not yet written.
+
+                Examples
+                --------
+                >>> fill()
+                """
+                for k, (epoch, lon0, lat0) in queue:
+                    pending[pool.submit(fetched, epoch, lon0, lat0)] = k
+                    if len(pending) >= window:
+                        break
+
+            fill()
+            while pending:
+                done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+                # each fetch is written as it completes, and the freed slot is filled at once
+                for future in done:
+                    write_one(pending.pop(future), *future.result())
+                    fill()
     finally:
+        # an unfinished parallel call is aborted here (the queued fetches are cancelled), before its workers are stopped
+        for future in pending:
+            future.cancel()
+        if parallel:
+            if joblib_backend == 'loky':
+                from .utils_pool import release_workers
+                release_workers()
+            else:
+                pool.shutdown(wait=True)
         if bar is not None:
             bar.close()
     # the files of the completed items are kept; the call raises its first failure in the order of the items, and no VRT is written
     if failures:
-        raise failures[0]
+        raise min(failures, key=lambda f: f[0])[1]
+    # the rows in the order of the items (the files are written in the order the fetches complete)
+    order = {(epoch, tile_name(lon0, lat0, offset)): k for k, (epoch, lon0, lat0) in enumerate(new)}
+    writer.rows.sort(key=lambda row: order.get((row[0], row[1]), len(order)))
     # the index over the files present, written only after every fetch of the call succeeded
     return writer.close()
 

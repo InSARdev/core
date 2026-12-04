@@ -505,7 +505,6 @@ class PRM(datagrid, PRM_gmtsar):
         - Huber, P. J. (1973). Robust regression: asymptotics, conjectures and Monte Carlo. The Annals of Statistics, 1(5), 799-821.
         """
         import numpy as np
-        from sklearn.linear_model import LinearRegression
         # scale factor for normally distributed data is 1.4826
         # https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.median_abs_deviation.html
         MAD_NORMALIZE = 1.4826
@@ -543,8 +542,13 @@ class PRM(datagrid, PRM_gmtsar):
         elif rank == 3:
             xy = np.stack([x,y]).transpose()
 
-        # create linear regression object
-        mlr = LinearRegression()
+        # weighted least squares with intercept: design matrix [1, xy], rows scaled by sqrt(w);
+        # a zero column (rank 1) gets the minimum-norm coefficient 0, the intercept is the weighted mean
+        design = np.column_stack([np.ones(z.size), xy])
+
+        def wls_fit(w):
+            sw = np.sqrt(w)
+            return np.linalg.lstsq(design * sw[:, None], z * sw, rcond=None)[0]
 
         chisqs = []
         coeffs = []
@@ -552,9 +556,9 @@ class PRM(datagrid, PRM_gmtsar):
         while True:
             iteration += 1
             # fit linear regression
-            mlr.fit(xy, z, sample_weight=w)
+            beta = wls_fit(w)
 
-            r = np.abs(z - mlr.predict(xy))
+            r = np.abs(z - design @ beta)
             chisq = np.sum((r**2*w))/(z.size-3)
             chisqs.append(chisq)
             k = 1.5 * MAD_NORMALIZE * np.median(r)
@@ -562,7 +566,7 @@ class PRM(datagrid, PRM_gmtsar):
             sig = 1 if len(chisqs)==1 else gmtstat_f_q(chisqs[-1], z.size-3, chisqs[-2], z.size-3)
             # Go back to previous model only if previous chisq < current chisq
             if len(chisqs)==1 or chisqs[-2] > chisqs[-1]:
-                coeffs = [mlr.intercept_, *mlr.coef_]
+                coeffs = list(beta)
 
             #print ('chisq', chisq, 'significant', sig)
             if sig < sig_threshold:

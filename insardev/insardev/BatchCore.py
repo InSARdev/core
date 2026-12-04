@@ -1024,8 +1024,11 @@ class BatchCore(dict):
         transform grid or a Batch of DataArrays, by design (user, 2026-10-01) -- is
         ordered by the fullBurstID numbers: within a track they count the
         acquisition cycles along the orbit, and the subswaths of a cycle are
-        acquired IW1, IW2, IW3. Bursts only some of which carry startTime, or
-        names that are not fullBurstIDs, are ordered so with a WARNING."""
+        acquired IW1, IW2, IW3. The scene names of the other preprocessors are
+        ordered the same way, by their numbers: track and frame, the frame counting
+        along the orbit (NISAR 113_079, ALOS-2 129_4450_F4, ALOS-1 216_0680_343,
+        Envisat and ERS ENV_399_2781_IS2, ERS_399_2781_IS2). Bursts only some of
+        which carry startTime, or names of no such form, are ordered so with a WARNING."""
         import re
         import dask
         keys = list(batch.keys())
@@ -1042,7 +1045,8 @@ class BatchCore(dict):
             first = {k: np.min(np.asarray(s, dtype='datetime64[us]')) for k, s in zip(keys, starts)}
             rank = {k: i for i, k in enumerate(by_name)}
             return sorted(keys, key=lambda k: (first[k], rank[k]))
-        other = [str(k) for k in keys if not re.fullmatch(r'\d+_\d+(_[A-Z]+\d+)?', str(k))]
+        # <track>_<burst or frame>[_<subswath or beam>], with the mission prefix of the ESA scenes
+        other = [str(k) for k in keys if not re.fullmatch(r'([A-Z]+_)?\d+_\d+(_[A-Z]*\d+)?', str(k))]
         if other:
             print(f"WARNING: {who}(): {', '.join(other[:3])}{', ...' if len(other) > 3 else ''} "
                   f"{'is not a fullBurstID' if len(other) == 1 else 'are not fullBurstIDs'}: bursts ordered by name.")

@@ -18,9 +18,9 @@ class Esa_slc(Satellite):
     """
     import xarray as xr
 
-    # set by the mission class: the folder pattern (e.g. ENV_399_2781_IS2), the file pattern inside it, and the mission name
-    # of the NOTE and the refusal
-    pattern_prefix: str
+    # set by the mission class: the folder pattern (e.g. ENV_399_2781_IS2; a tuple when the mission's folders have several
+    # forms, Ers), the file pattern inside it, and the mission name of the NOTE and the refusal
+    pattern_prefix: str | tuple
     pattern_file: str
     _label: str
 
@@ -34,7 +34,8 @@ class Esa_slc(Satellite):
         column 'pathNumber' is the track, 'frameNumber' the frame, 'subswath' the swath (such as IS2), 'frequency' the range
         bandwidth in whole MHz (|chirp slope| x pulse duration, rounded), 'doppler' the date's Doppler centroid at mid swath in
         Hz (the DOP CENTROID COEFFS ADS, utils_esa.esa_doppler; the image is focused at zero Doppler, the centroid is that of its
-        azimuth spectrum), and the geometry the footprint of the crop's GEOLOCATION GRID tie points (utils_esa.esa_footprint).
+        azimuth spectrum), 'doppler_bandwidth' the processed azimuth (Doppler) bandwidth of the focused product in Hz (the MAIN
+        PROCESSING PARAMS ADS, utils_esa.esa_azimuth_bandwidth; the range bandwidth is 'frequency'), and the geometry the footprint of the crop's GEOLOCATION GRID tie points (utils_esa.esa_footprint).
         The column 'mission' is the record's own, from the file: ENVISAT (.N1), ERS-1 (.E1) or ERS-2 (.E2), so one ERS group
         holds both satellites. The ERS-2 records from 2001-01-15 (the gyroscope failures, decision D-E) are accepted and
         counted in one WARNING line: their Doppler centroid is large and their alignment to other dates may fail.
@@ -61,7 +62,7 @@ class Esa_slc(Satellite):
         import pandas as pd
         import geopandas as gpd
         from insardev_toolkit.utils_files import exists
-        from .utils_esa import esa_prm, esa_timing, esa_doppler, esa_footprint
+        from .utils_esa import esa_prm, esa_timing, esa_doppler, esa_azimuth_bandwidth, esa_footprint
 
         self.datadir = datadir
         # a DEM file name is resolved here once: a dem.nc that the downloader replaced by dem.vrt is read from
@@ -75,13 +76,14 @@ class Esa_slc(Satellite):
         if DEM is not None:
             self.dem_datum()
 
+        patterns = (self.pattern_prefix,) if isinstance(self.pattern_prefix, str) else tuple(self.pattern_prefix)
         files = []
-        for prefix in sorted(glob(self.pattern_prefix, root_dir=self.datadir)):
+        for prefix in sorted({prefix for pattern in patterns for prefix in glob(pattern, root_dir=self.datadir)}):
             for name in sorted(glob(self.pattern_file, root_dir=os.path.join(self.datadir, prefix))):
                 files.append((prefix, os.path.join(self.datadir, prefix, name)))
         if len(files) == 0:
             raise ValueError(f'No {self._label} files found in {datadir} subdirectories matching '
-                             f'{self.pattern_prefix}/{self.pattern_file}')
+                             + ' or '.join(f'{pattern}/{self.pattern_file}' for pattern in patterns))
         # an empty file raises before any file is read
         for _, path in files:
             exists(path)
@@ -111,6 +113,8 @@ class Esa_slc(Satellite):
                 'frequency': int(round(abs(prm['chirp_slope']) * prm['pulse_dur'] / 1e6)),
                 # the ADS centroid at mid swath (sample num_rng_bins // 2), Hz
                 'doppler': float(esa_doppler(path, [prm['num_rng_bins'] // 2])['centroid'][0]),
+                # the processed azimuth bandwidth of the focused product, Hz (MAIN PROCESSING PARAMS ADS)
+                'doppler_bandwidth': esa_azimuth_bandwidth(path),
                 'geometry': esa_footprint(path)
             })
 

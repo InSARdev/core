@@ -100,7 +100,20 @@ class datagrid:
             epsg = target
         #print ('spatial_ref: target epsg', epsg)
 
-        if epsg == 4326:
+        if epsg == 4326 and not ('lat' in da.dims and 'lon' in da.dims) and 'y' in da.dims and 'x' in da.dims:
+            # EPSG:4326 on the y/x dimensions of a stack or a transform grid (an output grid in degrees): y is the
+            # latitude, x the longitude
+            da_spatial = (
+                da.copy(deep=False).rio.write_crs(4326, inplace=True)
+                  .rio.set_spatial_dims(y_dim='y', x_dim='x', inplace=True)
+                  .assign_coords(y=da.y.assign_attrs(axis='Y',
+                                                   standard_name='latitude',
+                                                   long_name='latitude'),
+                               x=da.x.assign_attrs(axis='X',
+                                                   standard_name='longitude',
+                                                   long_name='longitude'))
+                  .assign_attrs({'Conventions': 'CF-1.8'}))
+        elif epsg == 4326:
             # EPSG:4326 (WGS84, lat/lon)
             da_spatial = (
                 da.rio.write_crs(4326)

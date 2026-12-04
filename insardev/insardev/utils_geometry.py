@@ -582,21 +582,29 @@ def incidence_from_sine(sin_inc):
     return float(np.arcsin(sin_inc))
 
 
+def _single(data):
+    """The single-precision dtype of a result: complex64 for complex data (a fit's `seasonal`, one complex number per pixel:
+    a real scale keeps both its parts), float32 for the rest."""
+    return 'complex64' if np.iscomplexobj(data) else 'float32'
+
+
 def phase_to_los(phase, wavelength):
     """Line-of-sight displacement (metres, float32) of unwrapped phase (radians). The constant is negative to make
-    LOS = -1 * range change."""
+    LOS = -1 * range change. A complex plane (a fit's `seasonal`, complex radians) gives complex64 metres: the scale is
+    real, so its real and imaginary parts are scaled as two real planes."""
     # scale factor from phase in radians to displacement in meters
     # constant is negative to make LOS = -1 * range change
     scale = -float(wavelength) / (4 * np.pi)
-    return (phase * scale).astype('float32')
+    return (phase * scale).astype(_single(phase))
 
 
 def los_component(los, incidence, func):
-    """LOS displacement divided by a function of the incidence (func = cos for vertical, sin for east-west), float32.
+    """LOS displacement divided by a function of the incidence (func = cos for vertical, sin for east-west), float32
+    (complex64 for a complex plane, as phase_to_los).
     incidence: a scalar (the burst-centre value, one per burst) or an array on the data's own grid."""
     if np.ndim(incidence) == 0:
-        return (los / float(func(incidence))).astype('float32')
-    return (los / func(incidence)).astype('float32')
+        return (los / float(func(incidence))).astype(_single(los))
+    return (los / func(incidence)).astype(_single(los))
 
 
 def elevation_approx(phase, factor, baseline):

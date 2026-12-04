@@ -24,12 +24,16 @@ there). So alos2_image, alos2_prefix, alos2_led, alos2_slc and alos2_footprint r
 LED: CEOS records; the data set summary (type 10) holds the radar constants and the ellipsoid, the platform position data
 (type 30) the orbit: Earth-fixed state vectors 60 s apart.
 
-Line timing (alos2_timing): the lines are start + k / PRF, start the microsecond field of line 0 and PRF the mHz field (GMTSAR's
-line spacing too), and the near range is c / 2 x the window position. On the crops of raw/alos2_calbuco JAXA's per-line latitude
-and longitude on the LED orbit follow exactly this line: a constant +47 us, a slope of -0.08..-0.10 us per 1000 lines, a scatter
-of +-9.5 us (the 1e-6 degree rounding of the latitude is 16.9 us of line time); their first-pixel ranges are within 0.034 m of
-the near range. The microsecond tags of later lines drift +1 us per 1000 lines against the line (19 us over 17408 lines, 2.5 ppm),
-the millisecond field is their truncation, and the integer near-range field is off by up to 0.42 m.
+Line timing (alos2_timing): the lines are start + k / PRF, PRF the mHz field (GMTSAR's line spacing too), start the median of
+JAXA's per-line positions (the latitude and longitude of the first, mid and last pixel on the LED orbit at zero Doppler) minus
+k / PRF, and the near range is c / 2 x the window position. The microsecond tags are not used: in the range overlap of adjacent
+ScanSAR subswaths of one acquisition (one orbit) the amplitudes agree on the positions and disagree on the tags, whose offset
+from the positions is about F1 -70, F2 +685, F3 +665, F4 +70, F5 -745 us (WBD 2021-05-13 and WBS 2020-01-14, GitHub issue
+InSARdev/core#13); the tags also drift along a file against its line, by -1.1 .. +8.1 us per 1000 lines (so a crop's first tag
+depends on its first line). The offset is returned as 'tag_offset', never judged. On the crops of raw/alos2_calbuco the positions
+follow the line of the tags at +47 us, a slope of -0.08..-0.10 us per 1000 lines and a scatter of +-9.5 us (the 1e-6 degree
+rounding of the latitude is 16.9 us of line time); their first-pixel ranges are within 0.034 m of the near range. The
+millisecond field is the initial time of the position solution, and the integer near-range field is off by up to 0.42 m.
 
 Orbit: the LED vectors are densified to 10 s by the toolkit's 8-point Lagrange interpolation (alos2_orbit), the step on which
 the package's Hermite interpolation is accurate.
@@ -345,11 +349,14 @@ def alos2_timing(img_path: str, led_path: str) -> dict:
     Line timing and near range of an ALOS-2 IMG file from JAXA's fine prefix fields, checked against the per-line positions on
     the LED orbit.
 
-    The lines are start + k / prf (k the 0-based line): start is the prefix field "sensor acquisition microseconds of day"
-    (bytes 85-92, int64) of line 0 and prf the mHz PRF field (bytes 57-60), the line spacing of GMTSAR too. The near range is
-    c / 2 x the field "data record window position" (bytes 121-124, ns of two-way delay). The millisecond field (a truncation)
-    and the integer near-range field are not used for the values. The microsecond tags of later lines drift from this line:
-    returned as 'us_drift', not used (measured on raw/alos2_calbuco: +1 us per 1000 lines, 19 us over 17408 lines).
+    The lines are start + k / prf (k the 0-based line): prf is the mHz PRF field (bytes 57-60), the line spacing of GMTSAR too,
+    and start is the median over the sampled lines of t_zd - k / prf, t_zd the zero-Doppler time of JAXA's per-line latitude and
+    longitude on the LED orbit (below). The microsecond field "sensor acquisition microseconds of day" (bytes 85-92, int64) is
+    not used for the timing: on ScanSAR subswaths F2, F3 and F5 it is off from the positions by +0.69, +0.67 and -0.75 ms (F1 and
+    F4: -0.07 and +0.07 ms), while the amplitudes of adjacent subswaths agree on the positions (GitHub issue InSARdev/core#13);
+    its offset is returned as 'tag_offset' and its drift along the file as 'us_drift' (measured -1.1 .. +8.1 us per 1000 lines).
+    The near range is c / 2 x the field "data record window position" (bytes 121-124, ns of two-way delay). The millisecond
+    field (a truncation) is the initial time of the position solution only, and the integer near-range field is not used.
 
     Only the sampled lines k = 0, 64, 128, ... and the last line are read (a PRF or window change persists, so the samples
     detect it): their field-change checks, the microsecond test below and the check of the positions. The check: the latitude
@@ -357,9 +364,6 @@ def alos2_timing(img_path: str, led_path: str) -> dict:
     LED orbit to their zero-Doppler time and slant range, from the line's millisecond field. Measured on raw/alos2_calbuco:
     +47 us after the line times with a slope of -0.08..-0.10 us per 1000 lines, spread 19 us (the 1e-6 degree rounding of the
     latitude is 16.9 us of line time); first-pixel ranges within 0.034 m of the near range, spread 0.07 m.
-
-    A file whose microsecond field is zero or more than 1 ms from its millisecond field on any sampled line prints a WARNING,
-    and its start comes from the positions instead: the median of t_zd - k / prf.
 
     Parameters
     ----------
@@ -373,15 +377,18 @@ def alos2_timing(img_path: str, led_path: str) -> dict:
     dict
         'day' (datetime, midnight UTC of the date of line 1), 'start' (seconds of that day of line 1, float64), 'prf' (Hz),
         'near_range' (m), 'lines', 'pixels', 'us_drift' (s: the largest distance of the microsecond field of the sampled lines
-        from the line times; NaN without the field), 'latlon_time' (s: median of t_zd - (start + k / prf)), 'latlon_range' (m: median first-pixel slant
-        range minus near_range), 'spread_time' (s) and 'spread_range' (m): max - min of those.
+        from its own line; NaN without a valid field: zero, or more than 1 ms from the millisecond field, on a sampled line),
+        'tag_offset' (s: median of t_zd - (t_us[0] + k / prf), the positions minus the microsecond tags; NaN without a valid
+        field; reported, never judged), 'latlon_time' (s: median of t_zd - (start + k / prf), 0 by the definition of start),
+        'latlon_range' (m: median first-pixel slant range minus near_range), 'spread_time' (s) and 'spread_range' (m): max - min
+        of those.
 
     Raises
     ------
     ValueError
         The PRF, pixel count, near-range or window-position field differs between the sampled lines; or the line positions do not follow
-        the orbit (|latlon_time| or spread_time above 1 / prf, |latlon_range| or spread_range above c / (2 rng_samp_rate), or no
-        zero-Doppler solution on the orbit): the IMG and the LED do not belong together or one is damaged.
+        the orbit (spread_time above 1 / prf, |latlon_range| or spread_range above c / (2 rng_samp_rate), or no zero-Doppler
+        solution on the orbit): the IMG and the LED do not belong together or one is damaged.
 
     Examples
     --------
@@ -402,15 +409,14 @@ def alos2_timing(img_path: str, led_path: str) -> dict:
 
     # the line spacing is the mHz PRF field
     prf = float(prefix['prf'][0])
+    # the line start is JAXA's per-line positions on the orbit; the microsecond tags are reported, never used
+    start = float(np.median(t_zd - k[:, None] / prf))
     if np.all(prefix['us'] != 0) and np.all(np.abs(t_us - t_ms) <= 1e-3):
-        # the microsecond tag of line 0; the tags of later lines drift from the line, reported only
-        start = float(t_us[0])
-        us_drift = float(np.abs(t_us - (start + k / prf)).max())
+        us_drift = float(np.abs(t_us - (t_us[0] + k / prf)).max())
+        tag_offset = float(np.median(t_zd - (t_us[0] + k[:, None] / prf)))
     else:
-        print(f'WARNING: {img_path}: the microsecond time field of the lines is zero or more than 1 ms from the millisecond '
-              f'field; the line times are fitted to the line positions on the orbit of {led_path} instead.')
-        start = float(np.median(t_zd - k[:, None] / prf))
         us_drift = float('nan')
+        tag_offset = float('nan')
 
     model = t_zd - (start + k[:, None] / prf)
     first = slant_range[:, 0]
@@ -419,10 +425,9 @@ def alos2_timing(img_path: str, led_path: str) -> dict:
     spread_time = float(model.max() - model.min())
     spread_range = float(first.max() - first.min())
     spacing = SOL / (2.0 * led['rng_samp_rate'])
-    if not (abs(latlon_time) <= 1.0 / prf and spread_time <= 1.0 / prf
-            and abs(latlon_range) <= spacing and spread_range <= spacing):
-        raise ValueError(f"{img_path}: JAXA's line positions do not follow the orbit of {led_path} ({1e6 * latlon_time:+.1f} us "
-                         f"and spread {1e6 * spread_time:.1f} us in time, {latlon_range:+.3f} m and spread {spread_range:.3f} m "
+    if not (spread_time <= 1.0 / prf and abs(latlon_range) <= spacing and spread_range <= spacing):
+        raise ValueError(f"{img_path}: JAXA's line positions do not follow the orbit of {led_path} (spread "
+                         f"{1e6 * spread_time:.1f} us in time, {latlon_range:+.3f} m and spread {spread_range:.3f} m "
                          f"in range): the files do not belong together or one is damaged; download them again")
     # the day of the first line's time
     days = int(np.floor(start / 86400.0))
@@ -433,6 +438,7 @@ def alos2_timing(img_path: str, led_path: str) -> dict:
             'lines': lines,
             'pixels': pixels,
             'us_drift': us_drift,
+            'tag_offset': tag_offset,
             'latlon_time': latlon_time,
             'latlon_range': latlon_range,
             'spread_time': spread_time,

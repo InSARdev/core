@@ -804,6 +804,14 @@ def _topo_tile_windows(precise_dir, tiles, margin, azi0, rng0, block=64):
     return windows
 
 
+def _dem_file_centre(dem_path):
+    """The centre of the longitudes of the DEM file (degrees): the reference of its frame, about which a longitude is moved
+    by whole turns into it (unwrap_lon), as compute_conversion_chunked moves its bbox."""
+    from insardev_toolkit import utils_tiles
+    dem_lon = utils_tiles.open_grid(dem_path).lon
+    return 0.5 * (float(dem_lon[0]) + float(dem_lon[-1]))
+
+
 def _process_boundary_worker(args):
     """Worker function for processing a boundary chunk in spawned subprocess.
 
@@ -825,7 +833,7 @@ def _process_boundary_worker(args):
     lon_approx, lat_approx, _ = satellite_rat2llt(
         chunk_azi, chunk_rng, orbit_time, orbit_pos, orbit_vel,
         clock_start, prf, near_range, rng_samp_rate, earth_radius,
-        dem=None, max_iter=1, tol=1.0, n_chunks=1, lookdir=lookdir
+        dem=None, max_iter=1, tol=1.0, lookdir=lookdir
     )
 
     # The precise outline of the edge, for the footprint of the tile workers
@@ -846,6 +854,11 @@ def _process_boundary_worker(args):
                                        geoid_correction=False)
 
     if dem_chunk is None or dem_chunk.size == 0:
+        # no DEM post under this edge: its ellipsoid points are in the frame of the edge's first point. They are moved by
+        # whole turns into the DEM file's frame (_dem_file_centre), the frame of the edges that have a DEM window and of
+        # the bbox (compute_conversion_chunked), so the bounds of an EPSG:4326 grid are in one frame
+        from insardev_toolkit.utils_grid import unwrap_lon
+        lon_approx = unwrap_lon(lon_approx, _dem_file_centre(dem_path))
         y_proj, x_proj = proj(lat_approx.ravel(), lon_approx.ravel(), from_epsg=4326, to_epsg=epsg)
         return np.asarray(y_proj).ravel().astype(np.float32), np.asarray(x_proj).ravel().astype(np.float32), outline
 
@@ -853,7 +866,7 @@ def _process_boundary_worker(args):
     lon, lat, _ = satellite_rat2llt(
         chunk_azi, chunk_rng, orbit_time, orbit_pos, orbit_vel,
         clock_start, prf, near_range, rng_samp_rate, earth_radius,
-        dem=dem_chunk, max_iter=10, tol=0.5, n_chunks=1, lookdir=lookdir
+        dem=dem_chunk, max_iter=10, tol=0.5, lookdir=lookdir
     )
     y_proj, x_proj = proj(lat.ravel(), lon.ravel(), from_epsg=4326, to_epsg=epsg)
     return np.asarray(y_proj).ravel().astype(np.float32), np.asarray(x_proj).ravel().astype(np.float32), outline
@@ -869,9 +882,9 @@ def _precise_outline(edge_azi, edge_rng, lon0, lat0, dem_path, orbit_time, orbit
     convergence) keeps its ellipsoid point and is also solved at the lowest and at the highest DEM height of the
     window: its ground point lies between the two (_precise_footprint takes the outer one).
     The window is widened in the frame of lon0, the solutions (in the DEM's frame) moved into it by whole turns.
-    The longitudes projected to the output CRS are in one frame, the DEM window's (unwrap_lon about its centre; the
-    window's own without a DEM): the pixels without a solution keep lon0, which is in the frame of its first point, and
-    an output CRS EPSG:4326 takes the longitudes as they are.
+    The longitudes projected to the output CRS are in one frame, the DEM window's (unwrap_lon about its centre; without
+    a DEM window the DEM file's, _dem_file_centre): the pixels without a solution keep lon0, which is in the frame of its
+    first point, and an output CRS EPSG:4326 takes the longitudes as they are.
 
     Returns
     -------
@@ -899,7 +912,7 @@ def _precise_outline(edge_azi, edge_rng, lon0, lat0, dem_path, orbit_time, orbit
             break
         lon, lat, h = satellite_rat2llt(edge_azi, edge_rng, orbit_time, orbit_pos, orbit_vel, clock_start, prf,
                                         near_range, rng_samp_rate, earth_radius, dem=dem, max_iter=50, tol=0.01,
-                                        n_chunks=1, lookdir=lookdir, datum=datum)
+                                        lookdir=lookdir, datum=datum)
         dlon, dlat = dem.lon.values, dem.lat.values
         inside = ((lon > dlon.min() + 0.01) & (lon < dlon.max() - 0.01)
                   & (lat > dlat.min() + 0.01) & (lat < dlat.max() - 0.01))
@@ -921,11 +934,11 @@ def _precise_outline(edge_azi, edge_rng, lon0, lat0, dem_path, orbit_time, orbit
     lat = np.where(no_dem, lat0, lat)
     h = np.where(no_dem, 0.0, h)
     # one frame for the output CRS: the DEM window's (the solutions are in it; lon0 is in the frame of its first point),
-    # else the window's own; a longitude needing no turn keeps its bits
+    # else the DEM file's (the frame of the edges that have a window); a longitude needing no turn keeps its bits
     if dem is not None and dem.size:
         lon_ref = 0.5 * (float(dem.lon.values.min()) + float(dem.lon.values.max()))
     else:
-        lon_ref = 0.5 * (w[0] + w[2])
+        lon_ref = _dem_file_centre(dem_path)
     lon = unwrap_lon(lon, lon_ref)
 
     # the slant-range residual of each solution, on the orbit of satellite_rat2llt
@@ -960,7 +973,7 @@ def _precise_outline(edge_azi, edge_rng, lon0, lat0, dem_path, orbit_time, orbit
             lon_h, lat_h, _ = satellite_rat2llt(np.asarray(edge_azi)[unsolved], np.asarray(edge_rng)[unsolved],
                                                 orbit_time, orbit_pos, orbit_vel, clock_start, prf, near_range,
                                                 rng_samp_rate, earth_radius, dem=surface, max_iter=50, tol=0.01,
-                                                n_chunks=1, lookdir=lookdir)
+                                                lookdir=lookdir)
             y_h, x_h = proj(lat_h, lon_h, from_epsg=4326, to_epsg=epsg)
             bounds += (np.asarray(y_h, dtype=np.float64).ravel(), np.asarray(x_h, dtype=np.float64).ravel())
     return y, x, unsolved, bounds
@@ -1554,7 +1567,7 @@ def reference_surface_topo(prm, topo, height, nodes=(33, 65), iterations=4, grid
 
 def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
                       clock_start, prf, near_range, rng_samp_rate,
-                      earth_radius, dem=None, max_iter=50, tol=0.01, n_chunks=1, *, lookdir, datum=None):
+                      earth_radius, dem=None, max_iter=50, tol=0.01, *, lookdir, datum=None):
     """
     Direct radar-to-geographic coordinate transform with optional DEM.
 
@@ -1594,9 +1607,6 @@ def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
         Maximum iterations for DEM refinement (default 4)
     tol : float, optional
         Convergence tolerance in meters (default 0.1)
-    n_chunks : int, optional
-        Number of azimuth chunks computed one after another to reduce the peak memory (default 1: no chunking);
-        applied to a 2-D azi grid only.
     lookdir : str
         Look side of the scene, prm.get('lookdir'): 'R' (Sentinel-1) or 'L' (NISAR). Required, never defaulted.
     datum : str, optional
@@ -1627,7 +1637,6 @@ def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
     ... )
     """
     import xarray as xr
-    import gc
     from insardev_toolkit.utils_grid import unwrap_lon
 
     c = 299792458.0  # Speed of light
@@ -1636,42 +1645,6 @@ def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
     azi = np.asarray(azi, dtype=np.float64)
     rng = np.asarray(rng, dtype=np.float64)
 
-    # Chunked processing along azimuth dimension to reduce peak memory
-    if n_chunks > 1 and azi.ndim == 2:
-        n_azi = azi.shape[0]
-        chunk_size = (n_azi + n_chunks - 1) // n_chunks
-
-        lon_chunks = []
-        lat_chunks = []
-        height_chunks = []
-
-        for i in range(n_chunks):
-            start = i * chunk_size
-            end = min((i + 1) * chunk_size, n_azi)
-            if start >= n_azi:
-                break
-
-            # Process chunk
-            lon_c, lat_c, h_c = satellite_rat2llt(
-                azi[start:end], rng[start:end],
-                orbit_time, orbit_pos, orbit_vel,
-                clock_start, prf, near_range, rng_samp_rate,
-                earth_radius, dem=dem, max_iter=max_iter, tol=tol, n_chunks=1,
-                lookdir=lookdir
-            )
-            lon_chunks.append(lon_c)
-            lat_chunks.append(lat_c)
-            height_chunks.append(h_c)
-            gc.collect()
-
-        lon = np.concatenate(lon_chunks)
-        if dem is None and lon.size:
-            # without a DEM each chunk is continuous about its own first point: one frame, the first point of the call
-            flat = lon.ravel()
-            first = int(np.argmax(np.isfinite(flat)))
-            if np.isfinite(flat[first]):
-                lon = np.asarray(unwrap_lon(lon, flat[first]), dtype=lon.dtype)
-        return lon, np.concatenate(lat_chunks), np.concatenate(height_chunks)
     orbit_time = np.asarray(orbit_time)
     orbit_pos = np.asarray(orbit_pos)
     orbit_vel = np.asarray(orbit_vel)
@@ -2035,7 +2008,7 @@ def radar_extent_polygon(prm, native=None):
         orbit['clock'].values, orbit[['px', 'py', 'pz']].values, orbit[['vx', 'vy', 'vz']].values,
         86400.0 * prm.get('clock_start'),
         prm.get('PRF'), prm.get('near_range'), prm.get('rng_samp_rate'),
-        prm.get('earth_radius'), dem=None, max_iter=1, tol=1.0, n_chunks=1, lookdir=lookdir
+        prm.get('earth_radius'), dem=None, max_iter=1, tol=1.0, lookdir=lookdir
     )
     coords = list(zip(lon.tolist(), lat.tolist()))
     coords.append(coords[0])
@@ -4224,7 +4197,7 @@ def compute_transform_inverse(prm, dem, dem_path,
             azi_row, rng_coords,
             orbit_time, orbit_pos, orbit_vel,
             clock_start, prf, near_range, rng_samp_rate, earth_radius,
-            dem=dem, max_iter=10, tol=0.5, n_chunks=1, lookdir=lookdir, datum=datum
+            dem=dem, max_iter=10, tol=0.5, lookdir=lookdir, datum=datum
         )
         y_proj, x_proj = proj(lat, lon, from_epsg=4326, to_epsg=epsg)
         if row_azi == azi_coords[0]:
@@ -4300,7 +4273,7 @@ def compute_transform_inverse(prm, dem, dem_path,
             bnd_azi, bnd_rng,
             orbit_time, orbit_pos, orbit_vel,
             clock_start, prf, near_range, rng_samp_rate, earth_radius,
-            dem=dem, max_iter=10, tol=0.5, n_chunks=1, lookdir=lookdir, datum=datum
+            dem=dem, max_iter=10, tol=0.5, lookdir=lookdir, datum=datum
         )
         y_b, x_b = proj(lat_b, lon_b, from_epsg=4326, to_epsg=epsg)
         y_bnd_all.append(y_b)
@@ -4492,7 +4465,7 @@ def compute_transform_inverse(prm, dem, dem_path,
         _timings['inverse_transform'] = time.perf_counter() - t0
         print(f'  Inverse transform, elevations and scatter ({n_valid:,} pixels): {_timings["inverse_transform"]:.2f}s')
 
-    # Step 9: the topo on the radar grid, the mean elevation per cell (nearest-neighbour scatter), holes filled
+    # Step 9: the topo on the radar grid, the mean elevation per cell (nearest-neighbour scatter), cells without a pixel NaN
     t0 = time.perf_counter()
     if compute_topo:
         # the float64 sum / count per cell as float32, and the cells without a pixel, part by part
@@ -4501,23 +4474,51 @@ def compute_transform_inverse(prm, dem, dem_path,
         scatter.mean(ele_gmtsar_full.reshape(-1), holes.reshape(-1))
         del scatter
 
-        # Fill holes with nearest valid elevation using distance transform (O(n) algorithm)
+        # The holes (radar cells no output pixel reaches) connected to the border of the radar array, the area outside the crop, get
+        # no height (NaN), not the nearest cell's height: that height was extrapolated, one the bbox does not produce, and the
+        # output near the bbox edge depended on it through the 8 x 8 Lanczos kernel of the topo phase. cv2.remap carries a NaN
+        # through its kernel, so every output pixel that reads such a cell is NaN. The holes enclosed by cells that have a height
+        # (radar shadow) keep the nearest height, as before. A hole closer than one output pixel to a cell that has a height is
+        # a gap between output pixels (an output grid coarser than the radar cells leaves most radar cells without a pixel, and
+        # its holes all connect to the border): interpolation, it keeps the nearest height too. The output pixel is measured in
+        # radar cells: the larger of the two directions' median steps of azi and rng between neighbouring output pixels.
         if holes.any() and not holes.all():
-            from scipy.ndimage import distance_transform_edt
-            # the feature transform only, the distances were thrown away
+            from scipy.ndimage import distance_transform_edt, label
+            pix = []
+            for g in (inv_azi, inv_rng):
+                sub = g[::8, ::8]
+                step = 0.0
+                for axis in (0, 1):
+                    d = np.abs(np.diff(sub, axis=axis)).ravel() / 8
+                    d = d[np.isfinite(d)]
+                    if d.size:
+                        step = max(step, float(np.median(d)))
+                pix.append(max(step, 1e-3))
+            dist = distance_transform_edt(holes, sampling=(1 / pix[0], 1 / pix[1]), return_distances=True, return_indices=False)
+            far = holes & (dist > 1.0)
+            del dist
+            lab, _ = label(far, structure=np.ones((3, 3), dtype=bool))
+            del far
+            border = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
+            border = border[border > 0]
+            outside = np.isin(lab, border)
+            del lab
             nearest_idx = distance_transform_edt(holes, return_distances=False, return_indices=True)
             # in blocks of radar lines: the nearest cell of a hole is never a hole, so no filled value is read back
             for a0 in range(0, n_azi, 256):
-                h = holes[a0:a0 + 256]
+                h = holes[a0:a0 + 256] & ~outside[a0:a0 + 256]
                 ele_gmtsar_full[a0:a0 + 256][h] = ele_gmtsar_full[nearest_idx[0, a0:a0 + 256][h],
                                                                   nearest_idx[1, a0:a0 + 256][h]]
                 del h
             del nearest_idx
+            holes = holes & outside
+            del outside
+        ele_gmtsar_full[holes] = np.nan
         del holes
 
         if _timings is not None:
             _timings['topo_scatter'] = time.perf_counter() - t0
-            print(f'  Topo scatter+fill: {_timings["topo_scatter"]:.2f}s')
+            print(f'  Topo scatter: {_timings["topo_scatter"]:.2f}s')
     else:
         # the radar grid alone (reference_surface_topo reads only the coordinates): a zero-stride NaN array
         ele_gmtsar_full = np.broadcast_to(np.float32(np.nan), (n_azi, n_rng))
@@ -4769,9 +4770,11 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
         if debug:
             print(f'  bbox crop: y=[{y_min:.0f}, {y_max:.0f}], x=[{x_min:.0f}, {x_max:.0f}]')
 
-    # Compute grid dimensions without creating full arrays (memory-efficient)
-    n_y = int((y_max - y_min) / dy)
-    n_x = int((x_max - x_min) / dx)
+    # Compute grid dimensions without creating full arrays (memory-efficient): the bounds are whole multiples of the steps,
+    # so the quotient is a whole number up to its float rounding (a step in degrees is no exact float) and is rounded,
+    # not truncated, as compute_transform_inverse does
+    n_y = int(round((y_max - y_min) / dy))
+    n_x = int(round((x_max - x_min) / dx))
 
     if debug:
         print(f'Output grid: {n_y} x {n_x}, bounds from {n_bnd} boundary points in {time.perf_counter() - t0:.1f}s')

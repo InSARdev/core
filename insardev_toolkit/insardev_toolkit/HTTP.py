@@ -114,8 +114,8 @@ class HTTPRangeReader(io.RawIOBase):
             self.bar.close()
         return super().close()
 
-def unzip(url: str, target_dir: str|None = None, buffer_size: int = 4 << 20, retries: int = 30,
-          timeout_second: float = 3, min_rate='100KB', min_rate_window: float = 60):
+def unzip(url: str, target_dir: str|None = None, pattern: str|None = None, buffer_size: int = 4 << 20,
+          retries: int = 30, timeout_second: float = 3, min_rate='100KB', min_rate_window: float = 60):
     """
     Stream-download unpacking remote ZIP content via HTTP Range requests.
     Skips already-extracted files (filling the bar by the compressed size). Each member is written under a temporary
@@ -126,6 +126,15 @@ def unzip(url: str, target_dir: str|None = None, buffer_size: int = 4 << 20, ret
     A range slower than min_rate (bytes per second over min_rate_window seconds, a size string such as '100KB' or
     a number), or failing in any other way a retry can change, is requested again, up to retries attempts with
     timeout_second seconds between them (HTTPRangeReader).
+
+    pattern=None extracts every member. A pattern is a shell-style pattern matched against each member's name in the zip
+    (fnmatch.fnmatchcase: case-sensitive, and '*' also crosses '/', so 'InSAR/Envisat/*' takes every member below that
+    folder); a member or directory entry that does not match is skipped before any byte of it is read. A pattern that
+    matches no member raises ValueError before any member is written.
+
+    Examples
+    --------
+    >>> unzip('https://zenodo.org/api/records/5138190/files/InSAR_Results.zip/content', 'data/paper', pattern='InSAR/Envisat/*')
     """
     if target_dir is None:
         target_dir = os.path.basename(url).split('.')[0]
@@ -139,12 +148,17 @@ def unzip(url: str, target_dir: str|None = None, buffer_size: int = 4 << 20, ret
     buf = io.BufferedReader(raw, buffer_size=buffer_size)
 
     with zipfile.ZipFile(buf) as zf:
-        for info in zf.infolist():
-            # skip macOS metadata folder contents
-            # it is empty and useless but requires extra long time to extract
-            if info.filename.startswith("__MACOSX/"):
-                continue
-            
+        # skip macOS metadata folder contents
+        # it is empty and useless but requires extra long time to extract
+        members = [info for info in zf.infolist() if not info.filename.startswith("__MACOSX/")]
+        if pattern is not None:
+            from fnmatch import fnmatchcase
+            # the members that do not match are skipped before any byte of them is read
+            members = [info for info in members if fnmatchcase(info.filename, pattern)]
+            if not members:
+                raw.close()
+                raise ValueError(f"unzip: no member of {url} matches {pattern!r}")
+        for info in members:
             out_path = os.path.join(target_dir, info.filename)
 
             # create empty directories listed in zip
@@ -721,7 +735,7 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
     url : str
         URL to download.
     dst : str
-        The file to write.
+        The file to write; its folder is created when missing.
     retries : int, optional
         Number of attempts, the first one included; 0 makes one attempt, as 1 does (attempts()). Default 30.
     timeout_second : float, optional
@@ -733,6 +747,10 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
         min_rate_window (iter_body). Default '100KB'.
     min_rate_window : float, optional
         Seconds over which the rate is measured. Default 60.
+
+    Examples
+    --------
+    >>> download('https://zenodo.org/api/records/4743058/files/ALOS_SM_131_7160_7180_20070115_20110313.he5/content', 'data/paper/ALOS_SM.he5')
     """
     import os
     import time
@@ -750,6 +768,8 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
     if os.path.exists(dst):
         print(f'{dst} is incompletely downloaded, removing it.')
         os.remove(dst)
+    if os.path.dirname(dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
     n = attempts(retries)
     for attempt in range(n):
         try:

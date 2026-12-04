@@ -701,6 +701,11 @@ def _transform_slc_int16_stripmap_chunked(outdir, conversion_dir, prm_rep, prm_r
         # the scene's range bandwidth in MHz, carried from the scan record (ALOS-1), as NISAR's frequency
         if 'frequency' in record_dict:
             attrs['frequency'] = _convert_value(record_dict['frequency'])
+        # the date's Doppler centroid and processed azimuth bandwidth (Hz) of the scan record (Envisat, ERS), per date in the
+        # Stack; Stack.baseline() gives their pair differences
+        for name in ('doppler', 'doppler_bandwidth'):
+            if name in record_dict:
+                attrs[name] = _convert_value(record_dict[name])
         attrs['flightDirection'] = record_dict['flightDirection']
         attrs['lookDirection'] = record_dict['lookDirection']
         attrs['polarization'] = item['pol']

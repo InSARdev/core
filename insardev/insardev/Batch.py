@@ -1636,7 +1636,8 @@ class Batch(BatchCore):
         Returns
         -------
         Batch
-            LOS displacement grids (meters), lazily scaled by the mission wavelength.
+            LOS displacement grids (meters), lazily scaled by the mission wavelength. A complex grid
+            (a fit's `seasonal`) stays complex: both its parts are scaled.
 
         Examples
         --------

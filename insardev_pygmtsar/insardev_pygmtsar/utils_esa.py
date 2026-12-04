@@ -76,6 +76,10 @@ ESA_LOD_EPOCH = datetime(2002, 3, 1)
 # image_parameters.tx_pulse_len_value (s) and tx_pulse_bw_value (Hz), big-endian float32
 MAIN_PULSE_LENGTH = 723
 MAIN_PULSE_BANDWIDTH = 743
+# and the processed azimuth bandwidth (to_bw_az, Hz, big-endian float32; its neighbour look_bw_az is at 1270): ASAR_Main_ADSR (EPR
+# API, the Envisat ASAR product specification's table), field "Processed Azimuth bandwidth", offset = the sum of the field sizes of the
+# record (epr_api-2.3 epr_dddb.c in GMTSAR, where tx_pulse_len_value is at 723 and tx_pulse_bw_value at 743)
+MAIN_AZIMUTH_BANDWIDTH = 1274
 # the Doppler centroid ADS and the fields of its record (EPR ASAR_Doppler_Centroid_ADSR): the zero-Doppler time (MJD 2000), the
 # two-way slant range time origin t0 (float32, ns), 5 coefficients (float32, Hz / s^k), the confidence (float32) and the flag of a
 # confidence below the threshold (uchar)
@@ -347,8 +351,9 @@ def esa_prm(path: str) -> dict:
     - SC_identity: GMTSAR's 6 (.N1 Envisat), 1 (.E1 ERS-1), 2 (.E2 ERS-2), by the MPH PRODUCT's suffix;
     - orbdir 'A' when the orbit's vz at the crop's middle line is positive, else 'D'; lookdir 'R';
     - equatorial_radius, polar_radius: the WGS84 ellipsoid;
-    - the name keys 'track' (int: the code's 3-digit track field, the stack's pathNumber), 'frame' (int), 'subswath' (the swath,
-      such as IS2) and 'polarization' are technical PRM keys.
+    - the name keys 'track' (int: the track number of the code's track field, its 3 digits on the 35-day grids and the 4 digits
+      after the phase character on the others; the stack's pathNumber), 'frame' (int), 'subswath' (the swath, such as IS2) and
+      'polarization' are technical PRM keys.
 
     Parameters
     ----------
@@ -437,7 +442,7 @@ def esa_prm(path: str) -> dict:
         'orbdir': 'A' if float(velocity[2]) > 0 else 'D',
         'lookdir': 'R',
         'polarization': pol,
-        'track': int(track),
+        'track': int(track[1:] if len(track) == 5 else track),
         'frame': int(frame),
         'subswath': swath,
         'chirp_slope': pulse_bandwidth / pulse_length,
@@ -556,6 +561,39 @@ def esa_slc(path: str, row_slice: slice = None, col_slice: slice = None) -> np.n
     slc = np.empty(values.shape[:2], dtype=np.complex64)
     slc.real, slc.imag = values[..., 0], values[..., 1]
     return slc
+
+
+def esa_azimuth_bandwidth(path: str) -> float:
+    """
+    The processed azimuth (Doppler) bandwidth of a crop, Hz: to_bw_az of the MAIN PROCESSING PARAMS ADS record (1378 Hz for ERS).
+
+    Two dates share an azimuth spectrum only when their Doppler centroids differ by less than the smaller of their bandwidths.
+
+    Parameters
+    ----------
+    path : str
+        Path to the crop.
+
+    Returns
+    -------
+    float
+        The bandwidth in Hz.
+
+    Raises
+    ------
+    ValueError
+        No MAIN PROCESSING PARAMS ADS record of the expected size.
+
+    Examples
+    --------
+    >>> esa_azimuth_bandwidth('ERS_399_2781_IS2/ER2_399_2781_IS2_20020121_VV.E2')
+    """
+    header = esa_header(path)
+    found = [d for d in header['dsds'] if d['name'] == MAIN_PARAMS and d['size'] > 0]
+    if not found or found[0]['dsr_size'] < MAIN_AZIMUTH_BANDWIDTH + 4:
+        raise ValueError(f'{path}: no {MAIN_PARAMS} of the expected layout')
+    record = _read(path, found[0]['offset'], found[0]['dsr_size'], MAIN_PARAMS)
+    return float(np.frombuffer(record[MAIN_AZIMUTH_BANDWIDTH:MAIN_AZIMUTH_BANDWIDTH + 4], '>f4')[0])
 
 
 def esa_doppler(path: str, bins=None) -> dict:

@@ -69,23 +69,41 @@ def edge_weight(count):
     return np.sqrt(float(count))
 
 
-def double_difference(dd_sum, count, min_pixels=MIN_OVERLAP_PIXELS):
-    """An overlap's double difference (phase, count) from its complex sum and pixel count; None below min_pixels."""
+def double_difference(dd_sum, count, abs_sum, abs2_sum, min_pixels=MIN_OVERLAP_PIXELS):
+    """An overlap's double difference (phase, count) from its complex sum, pixel count and the sums of |dd| and |dd|^2;
+    None when the overlap has fewer than min_pixels pixels or its phase is not above the noise level.
+
+    The gate is trend2d's own rule at degree 0 (M = 1, one constant per overlap): the coherence |sum dd| / sum |dd| of the
+    magnitude-weighted sum must be above utils_detrend.trend2d_noise_level(., 0, n), the level that noise reaches with
+    probability 1/1000. The n is the effective count of that weighted sum, (sum |dd|)^2 / sum |dd|^2 (all |dd| equal: the pixel
+    count): the n for which the resultant length of weights w_p and random phases has the Rayleigh tail exp(-coherence^2 n), the
+    tail trend2d's level inverts for unit weights and n pixels."""
+    from . import utils_detrend
     cnt = int(count)
-    if cnt >= min_pixels:
-        return (float(np.angle(dd_sum / cnt)), cnt)
-    return None
+    if cnt < min_pixels:
+        return None
+    abs_sum, abs2_sum = float(abs_sum), float(abs2_sum)
+    if not (abs_sum > 0 and abs2_sum > 0):
+        return None
+    coherence = float(np.abs(dd_sum)) / abs_sum
+    n_eff = abs_sum * abs_sum / abs2_sum
+    if not coherence > utils_detrend.trend2d_noise_level(1, 0, n_eff):
+        return None
+    return (float(np.angle(dd_sum / cnt)), cnt)
 
 
 def double_difference_sums(ref_1, rep_1, ref_2, rep_2):
-    """Lazy scalars of an overlap's double difference: the nansum of its complex values and the count of finite
-    pixels. ref_k and rep_k are burst k's overlap at the reference and at the repeat date (DataArrays or arrays)."""
+    """Lazy scalars of an overlap's double difference: the nansum of its complex values, the count of finite pixels, and the
+    nansums of |dd| and |dd|^2 (for the significance gate of double_difference). ref_k and rep_k are burst k's overlap at the
+    reference and at the repeat date (DataArrays or arrays)."""
     import dask.array as da_module
     intf1 = ref_1 * rep_1.conj()
     intf2 = ref_2 * rep_2.conj()
     dd = intf1 * intf2.conj()  # lazy (y, x) overlap array
     dd_dask = dd.data  # underlying dask array
-    return da_module.nansum(dd_dask), da_module.sum(da_module.isfinite(dd_dask))
+    mag = da_module.absolute(dd_dask)
+    return (da_module.nansum(dd_dask), da_module.sum(da_module.isfinite(dd_dask)),
+            da_module.nansum(mag), da_module.nansum(mag * mag))
 
 
 def solve_offsets(rows, n_bursts):

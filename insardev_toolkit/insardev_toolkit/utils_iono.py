@@ -106,7 +106,9 @@ def _index(vrt):
     -------
     dict - {'path': the index path; 'lat', 'lon': float64 node latitudes and longitudes, degrees; 'seconds': float64 epochs,
     seconds since 1970; 'where': (day file absolute path, map index in the file) of each epoch; 'first': {integer seconds:
-    index of its first map}}.
+    index of its first map}; 'own': {(integer seconds of the first map of a day file, integer seconds of an epoch): index of
+    that day file's map of the epoch}}. The map of midnight is listed twice when both days are indexed: the 24:00 map of the
+    earlier day file and the 00:00 map of the later one, two daily solutions that differ.
 
     Raises
     ------
@@ -149,12 +151,13 @@ def _index(vrt):
             where[k] = (path, k - start)
     if any(w is None for w in where):
         raise ValueError(f'ERROR: {vrt} has maps without a day file: index_days() again over the day files')
-    first = {}
+    first, own = {}, {}
     for k, s in enumerate(seconds):
         first.setdefault(int(s), k)
+        own[(int(seconds[k - where[k][1]]), int(s))] = k
     return {'path': os.path.abspath(vrt), 'lat': np.asarray(utils_epochs._inline(group, 'lat'), dtype=np.float64),
             'lon': np.asarray(utils_epochs._inline(group, 'lon'), dtype=np.float64),
-            'seconds': seconds, 'where': where, 'first': first}
+            'seconds': seconds, 'where': where, 'first': first, 'own': own}
 
 
 def _lattice(index):
@@ -273,14 +276,18 @@ def _shell(reads):
     return first['radius'] * 1e3 + first['hgt'] * 1e3
 
 
-def _source(index, epoch):
+def _source(index, epoch, day=None):
     """
-    The day file and the map index in it of the map of one epoch.
+    The day file and the map index in it of the map of one epoch. With day, the map of the day file of that UTC day: a time takes
+    both its bracketing maps from the day file of its own day, so its value does not depend on which other days are indexed (the
+    map of midnight is in two day files, the 24:00 map of the earlier and the 00:00 map of the later, and they differ). A day
+    without that map in the index, or no day, takes the first map of the epoch in the index.
 
     Parameters
     ----------
     index : dict - The index of _index().
     epoch : pandas.Timestamp - The epoch of the map (UTC, on the whole hour, or two hours in the CODE files up to 2014).
+    day : pandas.Timestamp, optional - The UTC day (00:00) of the time the map is read for. None (default): the first map of the epoch.
 
     Returns
     -------
@@ -293,8 +300,12 @@ def _source(index, epoch):
     Examples
     --------
     >>> _source(_index('dem_tiles/IONEX.vrt'), pd.Timestamp('2016-05-11 05:00'))
+    >>> _source(_index('dem_tiles/IONEX.vrt'), pd.Timestamp('2016-05-11 00:00'), day=pd.Timestamp('2016-05-11'))
     """
-    k = index['first'].get(int(utils_epochs._seconds(epoch)))
+    second = int(utils_epochs._seconds(epoch))
+    k = None if day is None else index['own'].get((int(utils_epochs._seconds(day)), second))
+    if k is None:
+        k = index['first'].get(second)
     if k is None:
         raise ValueError(f'ERROR: the IONEX map of {epoch:%Y-%m-%d %H:%M} is not in {index["path"]}: repeat the IONEX '
                          f'download of {epoch:%Y-%m-%d}')
@@ -361,30 +372,34 @@ def _day_maps(read, k, epoch):
     return tec[np.ix_(read['rows'], read['cols'])] * read['scale']
 
 
-def _days(index, epochs, lat, lon):
-    """The day file reads and the lazy TEC grids of some epochs: one read task per day file, whatever the epochs it serves.
+def _days(index, maps, lat, lon):
+    """The day file reads and the lazy TEC grids of some maps: one read task per day file, whatever the maps it serves, and one
+    grid task per map of a day file.
 
     Parameters
     ----------
     index : dict - The index of _index().
-    epochs : list of pandas.Timestamp - The epochs.
+    maps : list of tuple - (epoch, day) per map, pandas.Timestamp each: the epoch of the map and the UTC day (00:00) of the time
+        it is read for (_source).
     lat, lon : numpy.ndarray - The lattice latitudes and longitudes, degrees.
 
     Returns
     -------
-    tuple - (reads, grids): reads {day file path: delayed _day_header}; grids {ISO datetime: delayed TEC grid}.
+    tuple - (reads, grids): reads {day file path: delayed _day_header}; grids {(epoch, day): delayed TEC grid}.
 
     Examples
     --------
-    >>> _days(_index('dem_tiles/IONEX.vrt'), [pd.Timestamp('2016-05-11 05:00')], np.array([40.0, 40.5]), np.array([10.0, 11.0]))
+    >>> _days(_index('dem_tiles/IONEX.vrt'), [(pd.Timestamp('2016-05-11 05:00'), pd.Timestamp('2016-05-11'))], np.array([40.0, 40.5]), np.array([10.0, 11.0]))
     """
     import dask
-    reads, grids = {}, {}
-    for e in epochs:
-        path, k = _source(index, e)
+    reads, tasks, grids = {}, {}, {}
+    for e, day in maps:
+        path, k = _source(index, e, day)
         if path not in reads:
             reads[path] = dask.delayed(_day_header)(path, lat, lon)
-        grids[e.isoformat()] = dask.delayed(_day_maps)(reads[path], k, e.isoformat())
+        if (path, k) not in tasks:
+            tasks[(path, k)] = dask.delayed(_day_maps)(reads[path], k, e.isoformat())
+        grids[(e, day)] = tasks[(path, k)]
     return reads, grids
 
 
@@ -461,12 +476,12 @@ def verify(path, times):
     stamps = _times(times)
     vrt = _vrt(path)
     index = _index(vrt)
-    epochs = sorted({e for e0, e1, w in _plan_maps(index, stamps) for e in (e0, e1) if e is not None})
-    key = (vrt, os.stat(vrt).st_mtime_ns, tuple(epochs))
+    maps = sorted({(e, t.normalize()) for t, (e0, e1, w) in zip(stamps, _plan_maps(index, stamps)) for e in (e0, e1) if e is not None})
+    key = (vrt, os.stat(vrt).st_mtime_ns, tuple(maps))
     if key in _VERIFIED:
         return
-    for e in epochs:
-        f, _ = _source(index, e)
+    for e, day in maps:
+        f, _ = _source(index, e, day)
         if not utils_epochs.exists_once(f):
             raise ValueError(f'ERROR: {f} listed in {vrt} is missing: repeat the IONEX download of {e:%Y-%m-%d}')
     _VERIFIED.add(key)
@@ -507,16 +522,17 @@ def delay(path, times, wavelength, factor):
     index = _index(_vrt(path))
     lat, lon = _lattice(index)
     plan = _plan_maps(index, stamps)
-    epochs = sorted({e for e0, e1, w in plan for e in (e0, e1) if e is not None})
-    reads, grids = _days(index, epochs, lat, lon)
+    # each time reads both its maps from the day file of its own UTC day (_source)
+    days = [t.normalize() for t in stamps]
+    reads, grids = _days(index, sorted({(e, d) for d, (e0, e1, w) in zip(days, plan) for e in (e0, e1) if e is not None}), lat, lon)
     shell = dask.delayed(_shell)(list(reads.values()))
     scale = _K * (lam / _C) ** 2 * fac
     shape = (lat.size, lon.size)
     values, epoch, weights = [], [], []
-    for e0, e1, w in plan:
+    for d, (e0, e1, w) in zip(days, plan):
         w0, w1 = (1.0, 0.0) if e1 is None else (1.0 - w, w)
         e1s = e0 if e1 is None else e1
-        node = dask.delayed(_value)(grids[e0.isoformat()], None if e1 is None else grids[e1.isoformat()], w0, w1, scale, shell)
+        node = dask.delayed(_value)(grids[(e0, d)], None if e1 is None else grids[(e1, d)], w0, w1, scale, shell)
         values.append(da.from_delayed(node, shape=shape, dtype=float))
         epoch.append([e0.to_datetime64(), e1s.to_datetime64()])
         weights.append([w0, w1])
