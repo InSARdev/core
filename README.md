@@ -3,17 +3,15 @@
 
 ## Python Ecosystem for Interferometric Synthetic Aperture Radar
 
-Supported missions: ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, Sentinel-1.
+Process SLC and RAW SAR imagery and perform SAR and InSAR analysis using interactive Jupyter notebooks or Python scripts. Run locally, on servers, or on Google Colab.
 
-Process SAR imagery and perform InSAR analysis across satellite missions using interactive Jupyter notebooks or Python scripts, running locally, on servers, or on Google Colab.
+Supported missions: ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel-1.
 
 ## Interactive Examples on Google Colab
 
-Most examples can run on free Google Colab runtimes (2 vCPUs, 12 GB RAM), although available resources and session duration vary. Paid runtimes can substantially reduce processing time.
+All examples can run on free Google Colab runtimes (2 vCPUs, 12 GB RAM), although available resources and session duration vary. Paid runtimes can substantially reduce processing time. **Last manually verified on free Google Colab runtimes on 4 December 2026 using InSAR.dev v2026.12.3 from PyPI.**
 
-Share notebooks and results publicly or with selected users for reproducible research, teaching, and collaboration.
-
-**Most example notebooks are freely accessible; selected notebooks are available for purchase.**
+Most example notebooks are freely accessible and can be shared for research, teaching, and collaboration. **Selected notebooks are available for purchase and must not be redistributed.** Results from either can be shared publicly or privately.
 
 ### ALOS-1
 
@@ -111,7 +109,9 @@ Uses a descending pair from 2014-11-08 and 2014-12-02, with two bursts per acqui
 
 ## InSAR.dev Premium
 
-InSAR.dev Premium modules extend the core platform with the precise ECEF preprocessor, PolSAR phase optimization, advanced per-date atmospheric trends, radiometric calibration, and more. The example notebooks are available for everyone to view on Google Colab; running them requires an active InSAR.dev Premium subscription. See [pechnikov.dev](https://pechnikov.dev).
+InSAR.dev Premium modules extend the core platform with precise ECEF preprocessing, Radiometric Terrain Correction (RTC), PolSAR amplitude and phase optimization, advanced per-date atmospheric trends, and more.
+
+The example notebooks are freely available to view on Google Colab. **Running them requires an active InSAR.dev Premium subscription and a paid Colab runtime or suitable local or server resources.** See [pechnikov.dev](https://pechnikov.dev/).
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1JMY9ocwgyajLVTXfd_5YsfEk-OEgrShf?usp=sharing) **Gastein Valley, Austria (2023–2026).** Map PS/DS LOS velocity using dual-polarization Sentinel-1 observations with Premium PolSAR phase optimization. The result includes 7,950 PS and 178,418 DS, including power-line pylons hidden in vegetation, from 91 acquisition dates.
 
@@ -125,7 +125,7 @@ Geocodes a Sentinel-1A IW SLC scene with and without ERA5 tropospheric and CODE 
 
 ## Geolocation Accuracy: Corner Reflectors
 
-The plot shows, per mission, site and track, the median offset of the corner-reflector peak from its GNSS-surveyed position in range (samples) and azimuth (lines), and the RMSE of the horizontal ground distance in metres. `insardev_ecef` removes the troposphere (ERA5) and the ionosphere (IONEX) in the transform; `insardev_pygmtsar` leaves the atmosphere to the analysis. NISAR values are from provisional pre-release products. The table with the dates and the published values: [CR.md](CR.md).
+The plot shows, per mission, site and track, the median offset of the corner-reflector peak from its GNSS-surveyed position in range (samples) and azimuth (lines), and the RMSE of the horizontal ground distance in metres. `insardev_ecef` removes the troposphere (ERA5) and the ionosphere (IONEX) in the transform; `insardev_pygmtsar` leaves the atmosphere to the analysis. NISAR values are from provisional pre-release products. The table with the dates and the published values: [CR.md](https://github.com/InSARdev/core/blob/main/CR.md).
 
 <img src="assets/CR.jpg" />
 
@@ -159,13 +159,13 @@ Publications, conference contributions, theses, and research reports citing or u
 | [insardev_pygmtsar](./insardev_pygmtsar/) | SLC preprocessing for ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel-1 | BSD 3-Clause |
 | [insardev_toolkit](./insardev_toolkit/) | Scene catalog searches and SLC and RAW downloads for ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel-1; precise orbits; Copernicus, SRTM, and ALOS DEMs; ERA5, VMF3, and IONEX atmospheric models; basemap tiles | BSD 3-Clause |
 
-For funded academic, institutional, or professional use of **insardev**, see [subscription details](https://github.com/InSARdev/core/blob/main/insardev/SUBSCRIBE). The BSD-licensed **insardev_pygmtsar** and **insardev_toolkit** do not require a subscription.
+For funded academic, institutional, or professional use of **insardev**, see [subscription options](https://pechnikov.dev/membership). The BSD-licensed **insardev_pygmtsar** and **insardev_toolkit** do not require a subscription.
 
 ## API Services
 
-The optional Cache APIs at insar.dev enable fast, credential-free downloads from NASA ASF, ESA Copernicus, and ESA ENVISAT/ERS datasets, with cloud defragmentation. You can instead download directly from the providers using your own credentials.
+The optional Cache APIs at InSAR.dev enable fast, credential-free downloads from NASA ASF, ESA Copernicus, and ESA ENVISAT/ERS datasets, with cloud defragmentation. You can instead download directly from the providers using your own credentials.
 
-The Cache APIs are free for non-commercial use; funded academic, institutional, or professional use requires a license. See [insardev/LICENSE](insardev/LICENSE) for terms.
+The Cache APIs are free for non-commercial use; funded academic, institutional, or professional use requires a license, see [subscription options](https://pechnikov.dev/membership). 
 
 Other InSAR.dev cloud services, including DEM and orbit downloads and scene catalogs, are free of charge.
 
