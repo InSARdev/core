@@ -28,6 +28,8 @@ class HTTPRangeReader(io.RawIOBase):
     """
     def __init__(self, url: str, max_retries=3, backoff=0.5, retries: int = 30, timeout_second: float = 3,
                  timeout=(10, 300), min_rate='100KB', min_rate_window: float = 60):
+        # no bar of its own: the caller sets one (unzip), and close() closes it
+        self.bar = None
         self.url = url
         self.retries, self.timeout_second, self.timeout = retries, timeout_second, timeout
         self.min_rate, self.min_rate_window = min_rate, min_rate_window
@@ -36,6 +38,14 @@ class HTTPRangeReader(io.RawIOBase):
         # fetch total size once
         head = send(requests.head, url, allow_redirects=True, timeout=timeout)
         self.total_size = int(head.headers.get("Content-Length", 0))
+        # the read limit: no range reaches at or past it (unzip sets it to the end of a member's part of the archive)
+        self.limit = self.total_size
+        # the file name the server gives (Content-Disposition), else the last part of the URL
+        self.name = os.path.basename(url)
+        for item in head.headers.get("Content-Disposition", "").split(";"):
+            key, sep, value = item.partition("=")
+            if sep and key.strip().lower() == "filename" and value.strip().strip('"'):
+                self.name = value.strip().strip('"')
         self.pos = 0
 
         # set up session + retries
@@ -49,19 +59,13 @@ class HTTPRangeReader(io.RawIOBase):
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
 
-        # progress bar for actual bytes read
-        self.bar = tqdm(
-            total=self.total_size,
-            unit="B", unit_scale=True, unit_divisor=1024,
-            desc=os.path.basename(url),
-        )
-
     def readinto(self, b: bytearray) -> int:
-        if self.pos >= self.total_size:
+        limit = min(self.limit, self.total_size)
+        if self.pos >= limit:
             return 0
         import time
         length = len(b)
-        end = min(self.pos + length - 1, self.total_size - 1)
+        end = min(self.pos + length - 1, limit - 1)
         headers = {"Range": f"bytes={self.pos}-{end}"}
         view = memoryview(b)
         n = attempts(self.retries)
@@ -84,7 +88,8 @@ class HTTPRangeReader(io.RawIOBase):
                     raise
                 time.sleep(self.timeout_second)
         self.pos += count
-        self.bar.update(count)
+        if self.bar is not None:
+            self.bar.update(count)
         return count
 
     def seek(self, offset, whence=io.SEEK_SET):
@@ -109,19 +114,22 @@ class HTTPRangeReader(io.RawIOBase):
         return True
 
     def close(self):
-        # a reader whose size request failed has no bar
-        if hasattr(self, 'bar'):
+        # the bar its caller set, if any
+        if self.bar is not None:
             self.bar.close()
         return super().close()
 
-def unzip(url: str, target_dir: str|None = None, pattern: str|None = None, buffer_size: int = 4 << 20,
+def unzip(url: str, target_dir: str|None = None, pattern: str|None = None, buffer_size: int = 64 << 20,
           retries: int = 30, timeout_second: float = 3, min_rate='100KB', min_rate_window: float = 60):
     """
     Stream-download unpacking remote ZIP content via HTTP Range requests.
-    Skips already-extracted files (filling the bar by the compressed size). Each member is written under a temporary
-    name and renamed when complete (utils_files.write_atomic): an interrupted unzip keeps the members it completed and
-    leaves no partial member.
+    Skips already-extracted files. Each member is written under a temporary name and renamed when complete
+    (utils_files.write_atomic): an interrupted unzip keeps the members it completed and leaves no partial member.
     Works well with large files on Zenodo not hummering the server.
+
+    The members are read in blocks of at most buffer_size bytes (64 MiB), each within the member's own part of the
+    archive (from its header to the next header or the central directory), and written one block at a time.
+    The bar counts the selected members (already-extracted ones at once) and is named by the archive's file name.
 
     A range slower than min_rate (bytes per second over min_rate_window seconds, a size string such as '100KB' or
     a number), or failing in any other way a retry can change, is requested again, up to retries attempts with
@@ -145,19 +153,37 @@ def unzip(url: str, target_dir: str|None = None, pattern: str|None = None, buffe
     from .utils_files import write_atomic
     raw = HTTPRangeReader(url, retries=retries, timeout_second=timeout_second,
                           min_rate=min_rate, min_rate_window=min_rate_window)
+    # buffer_size: the block of the scene downloads (64 MiB), one range request per block; Zenodo answers the first
+    # byte of a range after 2-4 s (measured 2026-12-04), so the 4 MiB ranges spent most of the time waiting
     buf = io.BufferedReader(raw, buffer_size=buffer_size)
 
-    with zipfile.ZipFile(buf) as zf:
+    # the reader closes with the bar on leaving, also on an error
+    with raw, zipfile.ZipFile(buf) as zf:
+        entries = zf.infolist()
         # skip macOS metadata folder contents
         # it is empty and useless but requires extra long time to extract
-        members = [info for info in zf.infolist() if not info.filename.startswith("__MACOSX/")]
+        members = [info for info in entries if not info.filename.startswith("__MACOSX/")]
         if pattern is not None:
             from fnmatch import fnmatchcase
             # the members that do not match are skipped before any byte of them is read
             members = [info for info in members if fnmatchcase(info.filename, pattern)]
             if not members:
-                raw.close()
                 raise ValueError(f"unzip: no member of {url} matches {pattern!r}")
+
+        # the part of the archive of a member: from its header to the next header of any entry (directories and
+        # __MACOSX/ included), else to the central directory
+        from bisect import bisect_right
+        offsets = sorted(info.header_offset for info in entries)
+
+        def part_end(info):
+            i = bisect_right(offsets, info.header_offset)
+            return offsets[i] if i < len(offsets) else zf.start_dir
+
+        files = [info for info in members if not (info.is_dir() or info.filename.endswith("/"))]
+        # the bar of the selected members; the reads of the zip directory above are not counted
+        raw.bar = tqdm(total=sum(part_end(info) - info.header_offset for info in files),
+                       unit="B", unit_scale=True, unit_divisor=1024, desc=raw.name)
+
         for info in members:
             out_path = os.path.join(target_dir, info.filename)
 
@@ -166,26 +192,23 @@ def unzip(url: str, target_dir: str|None = None, pattern: str|None = None, buffe
                 os.makedirs(out_path, exist_ok=True)
                 continue
 
-            # skip if already extracted and complete
+            end = part_end(info)
+            # skip if already extracted and complete, counting its part at once
             if os.path.exists(out_path) and os.path.getsize(out_path) == info.file_size:
-                # account compressed bytes for progress
-                raw.bar.update(info.compress_size)
+                raw.bar.update(end - info.header_offset)
                 continue
 
             # extract creating non-empty unlisted directories for all files
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            # no range reaches into another member: the member's blocks are min(buffer_size, rest of its part)
+            raw.limit = end
             with zf.open(info) as src:
                 def write(tmp):
+                    # one block at a time
                     with open(tmp, "wb") as dst:
-                        shutil.copyfileobj(src, dst, length=64 << 10)
+                        shutil.copyfileobj(src, dst, length=buffer_size)
                 write_atomic(out_path, write)
-
-    # downloaded size does not include zip header, central directory, etc.
-    # to make progress bar complete, we need to add the remaining size
-    remaining = raw.total_size - raw.bar.n
-    if remaining > 0:
-        raw.bar.update(remaining)
-    raw.close()
+            raw.limit = raw.total_size
 
 class NotFound(Exception):
     """A resource that does not exist, as the server states or as the delivered product shows (an archive without
