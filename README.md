@@ -1,4 +1,5 @@
-[![View on GitHub](https://img.shields.io/badge/GitHub-View%20on%20GitHub-blue)](https://github.com/AlexeyPechnikov/insardev)
+[![View on GitHub](https://img.shields.io/badge/GitHub-View%20on%20GitHub-blue)](https://github.com/InSARdev/core)
+[![Available on pypi](https://img.shields.io/pypi/v/insardev.svg)](https://pypi.org/search/?q=insardev)
 
 ## Python Ecosystem for Interferometric Synthetic Aperture Radar
 
@@ -158,7 +159,7 @@ Publications, conference contributions, theses, and research reports citing or u
 | [insardev_pygmtsar](./insardev_pygmtsar/) | SLC preprocessing for ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel-1 | BSD 3-Clause |
 | [insardev_toolkit](./insardev_toolkit/) | Scene catalog searches and SLC and RAW downloads for ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel-1; precise orbits; Copernicus, SRTM, and ALOS DEMs; ERA5, VMF3, and IONEX atmospheric models; basemap tiles | BSD 3-Clause |
 
-For funded academic, institutional, or professional use of **insardev**, see [subscription details](https://github.com/AlexeyPechnikov/InSARdev/blob/main/insardev/SUBSCRIBE). The BSD-licensed **insardev_pygmtsar** and **insardev_toolkit** do not require a subscription.
+For funded academic, institutional, or professional use of **insardev**, see [subscription details](https://github.com/InSARdev/core/blob/main/insardev/SUBSCRIBE). The BSD-licensed **insardev_pygmtsar** and **insardev_toolkit** do not require a subscription.
 
 ## API Services
 
