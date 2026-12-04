@@ -591,6 +591,9 @@ _NISAR_MIN_CROP_KM = 20
 _ALOS2_LINE_BLOCK = 512
 # The largest block of ALOS-2 image records read and written at once (64 MiB), below the proxy's 128 MB per range
 _ALOS2_BLOCK_BYTES = 64 * 1024 * 1024
+# The parallel ALOS-1 products and ALOS-2 granules for n_jobs=None, each read by one reader (one block after another):
+# the user's default of 2026-12-04, as NISAR's 4; capped at two per CPU (HTTP.download_jobs)
+_ALOS_JOBS = 4
 # The ALOS-2 ScanSAR subswath footprints in the catalog polygon of a scene (ASF.search: the catalog holds one polygon per
 # scene, none per subswath), measured against JAXA's line coordinates: session/patches/alos2/PLAN.md, U0 and its
 # 2026-11-20 extension (23 right- and 18 left-looking scenes). Lengths in km, in the tangent plane at the scene centre.
@@ -1681,8 +1684,8 @@ class ASF(progressbar_joblib):
         n_jobs : int or None, optional
             Parallel download jobs, at most two per CPU this process may use (a larger number is capped, with a
             note). Negative values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises ValueError.
-            None uses mission-specific defaults (S1: 8, NISAR: 4). ALOS-2 subswaths are downloaded one after
-            another whatever the value.
+            None uses mission-specific defaults (S1: 8, NISAR: 4, ALOS-1 and ALOS-2: 4). The subswaths of one
+            ALOS-2 granule are read one after another.
         joblib_backend : str, optional
             Backend for parallel processing. Default 'loky' (multiprocessing, faster on Colab).
         skip_exist : bool, optional
@@ -1896,7 +1899,7 @@ class ASF(progressbar_joblib):
         # Download ALOS-2 subswaths
         if alos2_needed:
             df = self._download_alos2(basedir, alos2_needed, pols, bbox, n_jobs, skip_exist, retries, timeout_second,
-                                      min_rate, min_rate_window, debug, origin=origin)
+                                      min_rate, min_rate_window, debug, origin=origin, joblib_backend=joblib_backend)
             if df is not None:
                 results.append(df)
 
@@ -1904,7 +1907,8 @@ class ASF(progressbar_joblib):
         # and L1.0, the cropped raw frames (ASF._download_alos1 follows info['level'])
         if alos1_needed:
             df = self._download_alos1(basedir, alos1_needed, pols, bbox, n_jobs, skip_exist, retries, timeout_second,
-                                      min_rate, min_rate_window, debug, catalog=alos1_catalog, origin=origin)
+                                      min_rate, min_rate_window, debug, catalog=alos1_catalog, origin=origin,
+                                      joblib_backend=joblib_backend)
             if df is not None:
                 results.append(df)
 
@@ -4207,7 +4211,7 @@ class ASF(progressbar_joblib):
         return read, infos, data_offset
 
     def _download_alos2(self, basedir, ids, polarizations, bbox, n_jobs, skip_exist, retries, timeout_second, min_rate,
-                        min_rate_window, debug, origin=None):
+                        min_rate_window, debug, origin=None, joblib_backend='loky'):
         """Internal: download ALOS-2 ScanSAR subswaths from ASF, cropped to a bbox: directly with an Earthdata
         account, through the cache proxy _ALOS2_CACHE_PROXY without one (the account is optional, as for NISAR).
 
@@ -4242,8 +4246,9 @@ class ASF(progressbar_joblib):
             zero Doppler. A subswath the bbox does not reach gets a WARNING and nothing is stored. None stores the whole
             subswath.
         n_jobs : int or None
-            Not used: the subswaths are downloaded one after another. Kept for the signature shared with the other
-            downloads.
+            Parallel granule downloads, at most two per CPU this process may use (HTTP.download_jobs); None uses 4
+            (_ALOS_JOBS); 1 or debug=True downloads them one after another in this process. Each granule, with its
+            subswaths, is read by one reader, one block after another.
         skip_exist : bool
             True skips the image files that exist; False downloads them again.
         retries : int
@@ -4261,6 +4266,8 @@ class ASF(progressbar_joblib):
             Print the URLs and the line windows.
         origin : str or None
             The base URL of ASF.download(origin=...) read in place of the cache proxy (ASF._alos_zip). Default None.
+        joblib_backend : str
+            The joblib backend of the parallel granule downloads. Default 'loky'.
 
         Returns
         -------
@@ -4300,12 +4307,13 @@ class ASF(progressbar_joblib):
         if missing:
             raise ValueError(f"Granules not found in ASF: {missing}")
 
-        def download_granule(fileID, subswaths, written):
+        def download_granule(fileID, subswaths, written, position=None):
             """One granule, with no retry of its own: every network operation of a granule is a byte-range read
             with its own attempts (the ZIP directory, the LED, the image heads, the blocks; the login session does
             not raise, _ASFSession.auth_with_creds falls back to basic auth), so a granule-level retry would only
             repeat a read that has used its attempts. A read that fails after its attempts raises (write_crop
-            removes its .tmp)."""
+            removes its .tmp). The names of the image files written are appended to written; position is the line
+            of the subswaths' byte bars (None: no position)."""
             url, size = catalog[fileID]
             # the reads with their attempts, the ZIP directory, the members' data (shared with ALOS-1)
             read, infos, data_offset = self._alos_zip(fileID, url, size, 'ALOS-2', retries, timeout_second, min_rate,
@@ -4367,7 +4375,8 @@ class ASF(progressbar_joblib):
                 todo = [p for p in pols if not (skip_exist and exists(ASF._alos2_path(basedir, info, p)))]
                 desc = os.path.basename(led_path)[:-len('.led')]
                 with tqdm(total=len(todo) * (end - start) * record_length, unit='B', unit_scale=True, desc=desc,
-                          leave=True, dynamic_ncols=False, ncols=80, mininterval=0.3, smoothing=0) as pbar:
+                          position=position, leave=True, dynamic_ncols=False, ncols=80, mininterval=0.3,
+                          smoothing=0) as pbar:
                     for p in todo:
                         offset, member_size = img[p]
                         own = head if p == pols[0] else read(offset, offset + 1264)
@@ -4388,17 +4397,45 @@ class ASF(progressbar_joblib):
                         if name not in written:
                             written.append(name)
 
-        # the subswaths one after another (each read with its own attempts)
+        def granule_files(fileID, subswaths, position):
+            # the names of the image files of one granule, in the order they are written
+            names = []
+            download_granule(fileID, subswaths, names, position)
+            return names
+
+        # the granules in parallel, each read by one reader (its subswaths one after another, each read with its own
+        # attempts); one worker downloads them one after another in this process
+        from .HTTP import download_jobs
+        tasks = list(granules.items())
+        jobs = download_jobs(_ALOS_JOBS if n_jobs is None else n_jobs)
+        if jobs is None or jobs < 1 or debug:
+            jobs = 1
+        workers = min(jobs, len(tasks))
+        if workers <= 1:
+            names = [granule_files(fileID, subswaths, None) for fileID, subswaths in tasks]
+        else:
+            import joblib
+            from .utils_pool import release_workers
+            # each granule's byte bars below the call's bar (position 0), at its index modulo the workers
+            with self.progressbar_joblib(tqdm(desc='Downloading ALOS-2'.ljust(25), total=len(tasks))):
+                names = joblib.Parallel(n_jobs=workers, backend=joblib_backend)(
+                    joblib.delayed(granule_files)(fileID, subswaths, k % workers + 1)
+                    for k, (fileID, subswaths) in enumerate(tasks))
+            if joblib_backend == 'loky':
+                # the idle joblib workers keep their memory: stop them
+                release_workers()
+        # the names in the order of the granules, each once
         written = []
-        for fileID, subswaths in granules.items():
-            download_granule(fileID, subswaths, written)
+        for name in (name for granule in names for name in granule):
+            if name not in written:
+                written.append(name)
 
         if written:
             return pd.DataFrame({'file': written})
         return None
 
     def _download_alos1(self, basedir, ids, polarizations, bbox, n_jobs, skip_exist, retries, timeout_second, min_rate,
-                        min_rate_window, debug, catalog=None, origin=None):
+                        min_rate_window, debug, catalog=None, origin=None, joblib_backend='loky'):
         """Internal: download ALOS-1 PALSAR L1.1 (SLC) and L1.0 (raw signal data) products from ASF, cropped to a bbox:
         directly with an Earthdata account, through the cache proxy _ALOS1_CACHE_PROXY (alos1-cache-asf.insar.dev)
         without one, SLC and raw products alike (the account is optional, as for ALOS-2 and NISAR).
@@ -4466,8 +4503,9 @@ class ASF(progressbar_joblib):
             product already stored (utils_alos2_ceos.crop_lines). A product it does not reach gets a WARNING and
             nothing is stored (no folder is created). None stores the whole image.
         n_jobs : int or None
-            Not used: the products are downloaded one after another. Kept for the signature shared with the other
-            downloads.
+            Parallel product downloads, at most two per CPU this process may use (HTTP.download_jobs); None uses 4
+            (_ALOS_JOBS); 1 or debug=True downloads them one after another in this process. Each product is read by
+            one reader, one block after another.
         skip_exist : bool
             True skips the image files that exist; False downloads them again.
         retries : int
@@ -4489,6 +4527,8 @@ class ASF(progressbar_joblib):
         origin : str or None
             The base URL of ASF.download(origin=...) read in place of the cache proxy (ASF._alos_zip), the product
             size the catalog's. Default None.
+        joblib_backend : str
+            The joblib backend of the parallel product downloads. Default 'loky'.
 
         Returns
         -------
@@ -4525,10 +4565,11 @@ class ASF(progressbar_joblib):
         if catalog is None:
             catalog = ASF._alos1_catalog(list(products), retries, timeout_second)
 
-        def download_product(fileID, info, written):
+        def download_product(fileID, info, written, position=None):
             """One product, with no retry of its own: every network operation is a byte-range read with its own
             attempts (as ASF._download_alos2). A read that fails after its attempts raises (write_crop removes its
-            .tmp)."""
+            .tmp). The names of the image files written are appended to written; position is the line of the
+            product's byte bar (None: no position)."""
             url, footprint, _, size = catalog[fileID]
             raw = info['level'] == 'L1.0'
             # the reads with their attempts, the ZIP directory (its size the one the server reports; from an origin,
@@ -4758,8 +4799,8 @@ class ASF(progressbar_joblib):
                 store_led()
             desc = os.path.basename(led_path)[:-len('.led')]
             total = None if window is None else len(todo) * (window[1] - window[0]) * record_length
-            with tqdm(total=total, unit='B', unit_scale=True, desc=desc, leave=True, dynamic_ncols=False, ncols=80,
-                      mininterval=0.3, smoothing=0) as pbar:
+            with tqdm(total=total, unit='B', unit_scale=True, desc=desc, position=position, leave=True,
+                      dynamic_ncols=False, ncols=80, mininterval=0.3, smoothing=0) as pbar:
                 for p in todo:
                     own = head if p == pols[0] else member_bytes(p, 0, head_length, 64 * 1024)
                     own_image = image_info(own, PREFIX_ALOS1, raw)
@@ -4803,10 +4844,38 @@ class ASF(progressbar_joblib):
                         written.append(name)
             store_led()
 
-        # the products one after another (each read with its own attempts)
+        def product_files(fileID, info, position):
+            # the names of the image files of one product, in the order they are written
+            names = []
+            download_product(fileID, info, names, position)
+            return names
+
+        # the products in parallel, each read by one reader (each read with its own attempts); one worker downloads
+        # them one after another in this process
+        from .HTTP import download_jobs
+        tasks = list(products.items())
+        jobs = download_jobs(_ALOS_JOBS if n_jobs is None else n_jobs)
+        if jobs is None or jobs < 1 or debug:
+            jobs = 1
+        workers = min(jobs, len(tasks))
+        if workers <= 1:
+            names = [product_files(fileID, info, None) for fileID, info in tasks]
+        else:
+            import joblib
+            from .utils_pool import release_workers
+            # each product's byte bar below the call's bar (position 0), at its index modulo the workers
+            with self.progressbar_joblib(tqdm(desc='Downloading ALOS-1'.ljust(25), total=len(tasks))):
+                names = joblib.Parallel(n_jobs=workers, backend=joblib_backend)(
+                    joblib.delayed(product_files)(fileID, info, k % workers + 1)
+                    for k, (fileID, info) in enumerate(tasks))
+            if joblib_backend == 'loky':
+                # the idle joblib workers keep their memory: stop them
+                release_workers()
+        # the names in the order of the products, each once
         written = []
-        for fileID, info in products.items():
-            download_product(fileID, info, written)
+        for name in (name for product in names for name in product):
+            if name not in written:
+                written.append(name)
 
         if written:
             return pd.DataFrame({'file': written})
