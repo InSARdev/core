@@ -17,7 +17,7 @@ Interferometric Synthetic Aperture Radar (InSAR) processing library for Python.
 ## License
 
 This software is released under the **InSAR.dev Source-Available License**.
-See [LICENSE](./LICENSE) for full terms.
+See [LICENSE](https://github.com/InSARdev/core/blob/main/insardev/LICENSE) for full terms.
 
 **Free for:**
 - Students, educators, and classroom teaching
@@ -30,7 +30,7 @@ See [LICENSE](./LICENSE) for full terms.
 - Business, consulting, or professional use
 - Government or corporate projects
 
-See [SUBSCRIBE](./SUBSCRIBE) for subscription options.
+See [SUBSCRIBE](https://github.com/InSARdev/core/blob/main/insardev/SUBSCRIBE) for subscription options.
 
 ## Contact
 

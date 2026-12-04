@@ -16,7 +16,7 @@ ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, Sentinel-1 SLC preprocessing libra
 ## License
 
 This software is released under the **BSD 3-Clause License**.
-See [LICENSE](./LICENSE) for full terms.
+See [LICENSE](https://github.com/InSARdev/core/blob/main/insardev_pygmtsar/LICENSE) for full terms.
 
 ## Contact
 

@@ -127,7 +127,7 @@ tables = opened.phase()    # ERA5, VMF3: hydro, wet (time, tile, ty, tx, height)
 ## License
 
 This software is released under the **BSD 3-Clause License**.
-See [LICENSE](./LICENSE) for full terms.
+See [LICENSE](https://github.com/InSARdev/core/blob/main/insardev_toolkit/LICENSE) for full terms.
 
 ## Contact
 
