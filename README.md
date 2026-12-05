@@ -3,13 +3,13 @@
 
 ## Python Ecosystem for Interferometric Synthetic Aperture Radar
 
-Process SLC and RAW SAR imagery and perform SAR and InSAR analysis using interactive Jupyter notebooks or Python scripts. Run locally, on servers, or on Google Colab.
+Process SLC and RAW SAR imagery and perform SAR and InSAR analysis using interactive Jupyter notebooks or Python scripts. Run locally, on servers, or on Google Colab. InSAR.dev provides **pure Python, cross-platform libraries** with **high performance and low memory usage**, using Numba’s LLVM-based just-in-time compilation **without requiring external binaries**.
 
-Supported missions: ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel-1.
+Supported missions: **ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel-1.**
 
 ## Interactive Examples on Google Colab
 
-All examples can run on free Google Colab runtimes (2 vCPUs, 12 GB RAM), although available resources and session duration vary. Paid runtimes can substantially reduce processing time. **Last manually verified on free Google Colab runtimes on 4 December 2026 using InSAR.dev v2026.12.3 from PyPI.**
+All examples can run on free Google Colab runtimes (2 vCPUs, 12 GB RAM), while free sessions may disconnect before processing finishes. Paid runtimes can substantially reduce processing time. **Last manually verified on free Google Colab runtimes on 4 December 2026 using InSAR.dev v2026.12.3 from PyPI.**
 
 Most example notebooks are freely accessible and can be shared for research, teaching, and collaboration. **Selected notebooks are available for purchase and must not be redistributed.** Results from either can be shared publicly or privately.
 
