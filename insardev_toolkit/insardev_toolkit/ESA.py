@@ -116,6 +116,10 @@ _HEAD_BYTES = 65536
 _PROCESSING_WAIT = 1800
 # the wait when a 202 answer carries no Retry-After, seconds
 _RETRY_AFTER = 60
+# the shortest wait between two requests of a product that ESA processes (HTTP 202), whatever its Retry-After asks, seconds:
+# ESA asked for 180 s (Retry-After, measured 2026-11) and processes a product in 1.7-17 min, so asking sooner gains nothing;
+# at most _PROCESSING_WAIT / _RETRY_MIN = 60 requests of a scene within its wait
+_RETRY_MIN = 30
 # the parallel scene downloads for n_jobs=None. Measured 2026-11-23 (U2b-D2, 15 MB Range reads of three processed products):
 # one connection alone 0.22 MB/s, three at once 0.20, 0.20 and 1.19 MB/s each, so the rate per connection does not drop
 # with three (the full products of the same day: 0.44-0.54 MB/s, one at a time); more were not measured. The 202 processing
@@ -1459,12 +1463,13 @@ class _Block:
 def _ranged(task, start, stop, sink, state):
     """
     Read the bytes [start, stop) of a product by HTTP Range requests (Connection: close), resumed from the last byte read when
-    a request fails, each one retried as the toolkit's downloaders do (HTTP.final, HTTP.attempts). The attempts count the
-    failed requests in a row that read no byte: a request that fails after reading bytes is no failed attempt and starts the
-    count again, so a slow transfer cut many times still ends. A 206 answer whose body brings no byte (its headers consistent)
+    a request fails, each one retried as the toolkit's downloaders do (HTTP.final, HTTP.attempts). Every failed request is an
+    attempt, one that read bytes before it failed included (the next request resumes after them), timeout_second apart: at
+    most retries failed requests per call, so a server that cuts every transfer ends the reads after the attempts, as
+    HTTP.HTTPRangeReader does. A 206 answer whose body brings no byte (its headers consistent)
     is a failed attempt as well, so a server that keeps answering so ends the reads after the attempts. An HTTP 202 answer
-    (ESA processes the product on the request) is waited for as its Retry-After asks, up to the scene's _PROCESSING_WAIT in
-    all; those waits are not attempts.
+    (ESA processes the product on the request) is waited for as its Retry-After asks, at least _RETRY_MIN (30 s), up to the
+    scene's _PROCESSING_WAIT in all; those waits are not attempts.
 
     Through the cache proxy (task['proxy'], no account) each request is the block <url>/<offset>/<length>.bin of the bytes
     still to read, answered 200, with ESA's Content-Range in X-Upstream-Range; its 202 is waited for as above, and its 502
@@ -1569,7 +1574,7 @@ def _ranged(task, start, stop, sink, state):
                     left = task['wait'] - state['waited']
                     if left <= 0:
                         raise _NotServed(f'ESA did not serve it within {task["wait"]:.0f} s of processing (HTTP 202)')
-                    wait = min(max(wait, 1.0), left)
+                    wait = min(max(wait, _RETRY_MIN), left)
                     if task['debug']:
                         print(f'ESA processes {url}: waiting {wait:.0f} s (HTTP 202)')
                     time.sleep(wait)
@@ -1602,12 +1607,9 @@ def _ranged(task, start, stop, sink, state):
             raise
         except Exception as e:
             stop_now = final(e)
-            if len(sink) > before and not stop_now:
-                # the request read bytes before it failed: no failed attempt, the next one resumes after them
-                attempt = 0
-                if task['debug']:
-                    print(f'ESA transfer cut after {len(sink) - before} bytes for {url}: {returned(e) or e}; resumed')
-                continue
+            if len(sink) > before and task['debug']:
+                # the request read bytes before it failed: a failed attempt, the next one resumes after them
+                print(f'ESA transfer cut after {len(sink) - before} bytes for {url}: {returned(e) or e}')
             attempt += 1
             if task['debug'] or stop_now or attempt == n:
                 print(f'ERROR: ESA download attempt {attempt}/{n} failed{" (not retried)" if stop_now else ""} '
@@ -2269,9 +2271,10 @@ class ESA(progressbar_joblib):
         ESA(username, password) each product is requested with that account: a browser-like sign-in to the service once per
         call, unless session is given; the account is never read from ~/.netrc. ESA processes a scene on its first request
         (HTTP 202 with Retry-After, 1.7-17 min measured; the ERS extra records 2-3 min; through the proxy the median waits
-        were 3-10 min) and keeps it; the wait is capped at 30 minutes per scene. ESA serves the scene of a 15 s archive record
-        as its 18 s scene, under another name (the served name is the PRODUCT field of the file): the served product is
-        cropped. Every direct product request is a Range request with Connection: close (ESA drops kept-alive connections),
+        were 3-10 min) and keeps it; the scene is asked again after the Retry-After of the answer, at least 30 s later, and
+        the wait is capped at 30 minutes per scene. ESA serves the scene of a 15 s archive record as its 18 s scene, under
+        another name (the served name is the PRODUCT field of the file): the served product is cropped. Every direct product
+        request is a Range request with Connection: close (ESA drops kept-alive connections),
         and every read is resumed from the last byte read when it fails. Given an origin, every product read is the plain
         file of the cache proxy's path at the origin, with no sign-in and no request to ESA.
 
@@ -2333,9 +2336,8 @@ class ESA(progressbar_joblib):
             the served scene's orbit and sensing start (ESA._existing). False downloads every scene again. Default True.
         retries : int, optional
             Attempts of each request, the first one included; 0 makes one attempt, as 1 does (HTTP.attempts). A failure a
-            retry cannot change (HTTP.final) is not retried. The 202 waits are not attempts, nor is a product request that
-            fails after reading bytes (the next one resumes after them, so a slow transfer cut many times still ends).
-            Default 30.
+            retry cannot change (HTTP.final) is not retried. The 202 waits are not attempts; a product request that fails
+            after reading bytes is one (the next one resumes after them). Default 30.
         timeout_second : int, optional
             Seconds between attempts. Default 3.
         debug : bool, optional
