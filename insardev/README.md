@@ -1,6 +1,8 @@
-# InSAR.dev (Python InSAR)
+# InSAR.dev: Python Ecosystem for Interferometric Synthetic Aperture Radar
 
-Interferometric Synthetic Aperture Radar (InSAR) processing library for Python.
+Process SLC and RAW SAR imagery and perform SAR and InSAR analysis using interactive Jupyter notebooks or Python scripts. Run locally, on servers, or on Google Colab. InSAR.dev provides **pure Python, cross-platform libraries** with **high performance and low memory usage**, using Numba’s LLVM-based just-in-time compilation **without requiring external binaries**.
+
+Supported missions: **ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel-1.**
 
 ## Features
 
