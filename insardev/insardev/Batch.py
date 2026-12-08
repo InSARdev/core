@@ -680,28 +680,52 @@ class Batch(BatchCore):
               max_seasonal: float = 0.0,
               debug: bool = False) -> 'Batch':
         """
-        Full per-pixel model on UNWRAPPED per-PAIR phase -- NO network.
+        Full per-pixel model on UNWRAPPED per-PAIR phase: the line over the dates.
 
-        The unwrapped twin of BatchComplex.fit1d(): the same model and the same
-        output, fitted by weighted least squares instead of by coherence
-        maximisation, because unwrapped phase makes the objective convex. Returns
-        the MODEL ONLY, named and scaled as fit1d_network() names and scales it, so
-        predict(model) is the one inverse for all three.
+        The unwrapped twin of BatchComplex.fit1d(): the same model, the same
+        output and the same time weighting, every date counting equally, fitted
+        by least squares instead of by coherence maximisation, because unwrapped
+        phase makes the objective convex. Returns the MODEL ONLY, named and scaled
+        as fit1d_network() names and scales it, so predict(model) is the one
+        inverse for all three.
 
-        WHY PAIRS AND NOT AN INVERTED SERIES. Multilooked phase has no zero
-        closure, so a per-date series is not recoverable without committing to
-        an inversion first. It does not need to be: every pair is the SAME
-        absolute-time model differenced at two epochs,
+        THE MODEL IS FITTED OVER THE DATES, NOT OVER THE PAIRS. Every pair is the
+        same absolute-time model differenced at two epochs,
 
             phi_p = -velocity * dt_p - height * ele2phase_p
                     - Re(seasonal) * dcos_p - Im(seasonal) * dsin_p
 
         with dt = t_rep - t_ref, ele2phase_p = dBPR_p / median(R sin(incidence)),
-        and dcos_p = cos(2 pi t_rep) - cos(2 pi t_ref). The network the lstsq()
-        inversion would solve is already IN those columns. Fitting here rather
-        than after an inversion avoids a rank-deficient solve, a datum choice,
-        and the propagation of one bad pair down a whole cumulative series --
-        it is one bad ROW instead.
+        and dcos_p = cos(2 pi t_rep) - cos(2 pi t_ref). Per pixel, the pairs are
+        first solved into a per-date series (weighted least squares of the pairs
+        on their dates), and the model is fitted to that series with every date
+        weighted equally, as BatchComplex.fit1d() and fit1d_network() weight
+        their dates. A fit on the pairs themselves weights each moment by the
+        pairs covering it (the sum of w dt over them), so on a motion that is not
+        linear its rate depends on which pairs were formed: a network crowded
+        into the fast years reports their rate. The line over the dates is set by
+        the dates alone (ERS Campi Flegrei 1992-2002 against the levelling,
+        2026-12-07: slope 1.20 and 1.19 at 150 m and 250 m baselines from the
+        pairs, 1.09 and 1.03 from the dates).
+
+        WHERE THE NETWORK SPLITS, every group of dates counts. A pair is a
+        difference, so the level of a group of dates no pair joins to the others
+        is free: each group's dates and design are centred on the group's own
+        means, the date weights of every group sum to zero, and the model is a
+        weighted sum of the pair differences. No level is fitted or needed.
+
+        AN UNWRAPPING CYCLE is absorbed where the pair closes a loop: the series
+        is solved with five L1-IRLS iterations on the pairs' residual against it,
+        which a cycle on a loop shows and the motion does not. A pair whose cycle
+        the loops cannot locate (a bridge of the pixel's pairs, in no closed loop,
+        or a pair of a two-pair cut whose loops do not close) is checked against
+        the pixel's own motion: the series of the other pairs, joined across every
+        gap by the rate of the model fitted without the checked pairs. It is used
+        when it fits within half a cycle and skipped otherwise, never corrected:
+        a skipped bridge splits its group of dates into two groups, each centred,
+        and the gap between them gets no estimate of its own. The pairs a pixel
+        uses are pixelwise, so a pixel of a redundant network can still hold such
+        pairs (utils_fit1d.fit1d_pairs).
 
         The signs are the interferometric ones and are not a convention this
         function chose: interferogram() forms ref * conj(rep) while pairs() forms
@@ -733,12 +757,13 @@ class Batch(BatchCore):
             REFERENCE: the arbitrary constant each unwrapped pair carries enters the residual, so
             reference every pair to the same point or area first.
         weight : BatchUnit or None
-            Per-pair correlation, aligned 1:1 with the pairs. Enters as
-            gamma^2, bounded at 0.999: the unbounded gamma^2/(1-gamma^2) lets
-            one pair decide a low-correlation pixel. A pixel uses the pairs of
+            Per-pair correlation, aligned 1:1 with the pairs. Enters the per-date
+            solve as gamma^2, bounded at 0.999: the unbounded gamma^2/(1-gamma^2)
+            lets one pair decide a low-correlation pixel. A pixel uses the pairs of
             positive weight: their count n_eff (every pair without a weight)
             must exceed the number of fitted parameters k, else all five
-            outputs are NaN, and rmse is inflated by n_eff/(n_eff-k).
+            outputs are NaN. rmse is inflated by n/(n-k), n the pairs kept
+            after the cycle check (see AN UNWRAPPING CYCLE).
         baseline : str
             Per-pair perpendicular baseline coordinate, default 'BPR'. RAISES
             when it is absent: a height-free fit reports a velocity that has
@@ -792,7 +817,7 @@ class Batch(BatchCore):
               `height`     rad per unit ele2phase, NaN with no baseline
               `seasonal`   complex rad, 0 when max_seasonal=0
               `coherence`  network temporal coherence of the pairs (see `threshold`), 0..1
-              `rmse`       residual of the reported linear model, radians, n_eff/(n_eff-k) inflated
+              `rmse`       residual of the reported linear model over the pairs kept, radians, n/(n-k) inflated
 
             The model carries no epoch. Rate and height need none (a pair is a
             difference), and the annual is built on CALENDAR time: its columns
@@ -811,6 +836,11 @@ class Batch(BatchCore):
             while `coherence` and `rmse` survive, which is _3d_arc_fit()'s
             convention: they describe the fit that was attempted, and a caller
             diagnosing why a pixel was refused needs them.
+
+            A pixel the cycle check leaves with no more kept pairs than k has
+            velocity, height, seasonal and rmse NaN and keeps `coherence`: its
+            pairs are coherent, a skipped pair left too few to fit, and the
+            count of such pixels is the count of coherent pixels it degraded.
 
         Examples
         --------
@@ -865,7 +895,7 @@ class Batch(BatchCore):
                    .astype('datetime64[D]').astype(np.float64))
             # the rate time: years about the median acquisition (utils_fit1d.pair_time_origin;
             # t_rep - t_ref needs no origin). The annual runs on calendar years instead
-            _, t_ref, t_rep = utils_fit1d.pair_time_origin(rd, pd_)
+            t0_day, t_ref, t_rep = utils_fit1d.pair_time_origin(rd, pd_)
             cal_ref, cal_rep = utils_fit1d.calendar_years(rd), utils_fit1d.calendar_years(pd_)
             # the pairs' date indices: the network the coherence is taken over
             pair_dates = utils_fit1d.fit1d_pair_dates(rd, pd_)
@@ -943,19 +973,22 @@ class Batch(BatchCore):
             has_h = e2p is not None
             fit_seasonal = bool(max_seasonal and max_seasonal > 0)
             A = utils_fit1d.fit1d_pair_design(e2p, t_ref, t_rep, fit_seasonal, cal_ref, cal_rep)
+            # the same columns per date: the model is fitted over the dates (utils_fit1d.fit1d_pairs)
+            G = utils_fit1d.fit1d_date_design(e2p, rd, pd_, t0_day, fit_seasonal)
             k = A.shape[1]
             if A.shape[0] < k + 1:
                 raise ValueError(
                     f"fit1d() needs more than {k} pairs to fit {k} parameters; "
                     f"burst '{key}' has {A.shape[0]}.")
-            # HOW WELL THE PAIR SET DETERMINES EACH PARAMETER, decided once,
-            # because the design is the same for every pixel. This is not the
-            # residual -- `rmse` is that, and the two are independent. A short
-            # stack fitted with an annual returns an UNBIASED rate with a huge
-            # variance while the fit looks excellent: the rate is meaningless
-            # and no residual statistic can say so. Var(theta) = sigma^2 (A'A)^-1, so
+            # HOW WELL THE DATES DETERMINE EACH PARAMETER, decided once, because
+            # the network and the design are the same for every pixel (equal
+            # weights). This is not the residual -- `rmse` is that, and the two
+            # are independent. A short stack fitted with an annual returns an
+            # UNBIASED rate with a huge variance while the fit looks excellent:
+            # the rate is meaningless and no residual statistic can say so.
+            # Var(theta) = sigma^2 M M' (utils_fit1d.fit1d_precision), so
             # sigma_velocity = rmse * `rate` below, per pixel, in mm/yr.
-            s_v, s_h, vif = utils_fit1d.fit1d_precision(A, has_h, fit_seasonal, meter2rad)
+            s_v, s_h, vif = utils_fit1d.fit1d_precision(pair_dates, G, has_h, fit_seasonal, meter2rad)
             terms = 'velocity' + (', height' if has_h else '') \
                 + (', seasonal' if fit_seasonal else '')
             msg = (f"fit1d('{key}'): {A.shape[0]} pairs, {k} parameters "
@@ -991,9 +1024,9 @@ class Batch(BatchCore):
 
             # the per-block kernel is utils_fit1d.fit1d_pairs_planes; the defaults
             # bind this key's values now, the graph runs later
-            def _blk(b, wb=None, _A=A, _hh=has_h, _se=fit_seasonal, _m2r=meter2rad,
+            def _blk(b, wb=None, _A=A, _G=G, _hh=has_h, _se=fit_seasonal, _m2r=meter2rad,
                      _mh=max_dh, _ms=max_seasonal, _thr=threshold, _pd=pair_dates):
-                return utils_fit1d.fit1d_pairs_planes(b, _A, wb, _hh, _se, _mh, _ms, _m2r, _thr, _pd)
+                return utils_fit1d.fit1d_pairs_planes(b, _A, _G, wb, _hh, _se, _mh, _ms, _m2r, _thr, _pd)
 
             # ONE TASK PER (y, x) BLOCK OF THE DATA, its pairs contracted inside (as BatchComplex.fit1d): the model keeps the data's (y, x) chunks
             args = (d_dask, 'pyx') if w_dask is None else (d_dask, 'pyx', w_dask, 'pyx')

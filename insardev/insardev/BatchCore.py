@@ -2965,7 +2965,13 @@ class BatchCore(dict):
                 src = obj[grids]
             fn = getattr(src, name)
             sig = inspect.signature(fn)
-            if "dim" in sig.parameters:
+            if name == 'median':
+                # dask's nanmedian reduces a subset of the axes only, and xarray hands it axis=None for every reduction
+                # over all the dims, so median() of a grid raised NotImplementedError (a Batch keeps dask arrays, even
+                # after compute()): a size-1 leading dim makes every reduction a subset, with numpy's nanmedian values
+                dims = list(src.dims) if dim is None else ([dim] if isinstance(dim, str) else list(dim))
+                out[key] = src.expand_dims('_median').median(dim=dims, **kwargs).squeeze('_median', drop=True)
+            elif "dim" in sig.parameters:
                 out[key] = fn(dim=dim, **kwargs)
             else:
                 out[key] = fn(**kwargs)

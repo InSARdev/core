@@ -21,216 +21,746 @@ from .utils_dask import graph_check
 
 # pixels a tile: the loops over a tile's pixels are innermost, so the compiler vectorises them
 _TILE = 64
-# L1-IRLS: iterations and the residual floor of the weights 1 / |r|
+# L1-IRLS: iterations and the residual floor of the weights 1 / |r|; the floor of the check's scales too (radians)
 _N_IRLS = 5
 _EPS_IRLS = 0.1
+# the check of the pairs no loop locates: the L1-IRLS solves of its reference series
+_N_CHECK = 3
 
 
 @_numba.njit(nogil=True, cache=True)
-def _fit1d_kernel(y, g, has_w, An, scale, lam_scale, hc, use_prior, th_out, gam_out, rmse_out):
-    """
-    The weighted least squares of fit1d() per pixel, float64 inside, over tiles of _TILE pixels: y (n_p, N) the pair
-    phases (NaN refuses the pixel: all pairs or nothing), g (n_p, N) the correlation when has_w (the weight is
-    min(g, 0.999)^2), An (n_p, k) the design scaled to unit columns, scale its column norms; with use_prior, a pass of
-    plain IRLS gives sigma_phi^2, and the height column hc is then shrunk by lambda = sigma_phi^2 * lam_scale in a
-    second IRLS pass from the base weights. A pivot that is not positive refuses the pixel. Every iteration is one sweep
-    over the pairs: the residual of the previous solution, its weight, and the pair's terms of the normal equations.
-    The pairs a pixel uses are those with a positive base weight: their count n_eff (every pair without a weight)
-    must exceed k or the pixel is refused. Writes th_out (k, N) unscaled, gam_out = exp(-rmse^2 / 2) and rmse_out
-    (from the base weights, n_eff / (n_eff - k) inflated); NaN for a refused pixel.
-    """
-    n_p, N = y.shape
-    k = An.shape[1]
-    kk = k * (k + 1) // 2
-    Q = np.empty((n_p, kk))
+def _fit1d_band_solve(B, b, x, n, bw):
+    """The banded Cholesky of the first n rows of B in place (B[i, m] holds L[i, i - m], band bw) and the solve of
+    L L' x = b. False when a pivot is not positive."""
+    for i in range(n):
+        for m in range(min(i, bw), -1, -1):
+            c_ = i - m
+            acc = B[i, m]
+            lo = i - bw if i - bw > c_ - bw else c_ - bw
+            if lo < 0:
+                lo = 0
+            for q in range(lo, c_):
+                acc -= B[i, i - q] * B[c_, c_ - q]
+            if m == 0:
+                if not acc > 0.0:
+                    return False
+                B[i, 0] = np.sqrt(acc)
+            else:
+                B[i, m] = acc / B[c_, 0]
+    for i in range(n):
+        acc = b[i]
+        lo = i - bw if i - bw > 0 else 0
+        for q in range(lo, i):
+            acc -= B[i, i - q] * x[q]
+        x[i] = acc / B[i, 0]
+    for i in range(n - 1, -1, -1):
+        acc = x[i]
+        hi = i + bw if i + bw < n - 1 else n - 1
+        for q in range(i + 1, hi + 1):
+            acc -= B[q, q - i] * x[q]
+        x[i] = acc / B[i, 0]
+    return True
+
+
+@_numba.njit(nogil=True, cache=True)
+def _fit1d_median(buf, n):
+    v = np.sort(buf[:n])
+    return 0.5 * (v[(n - 1) // 2] + v[n // 2])
+
+
+@_numba.njit(nogil=True, cache=True)
+def _fit1d_groups(w0, ref, rep, n_p, n_d, k, parent, used, pin, root):
+    """The groups of connected dates of the pairs of positive w0 (union-find into parent; used, pin and root per date).
+    Returns the number of groups, -1 when the pairs are no more than k."""
+    neff = 0
     for p in range(n_p):
-        q = 0
+        if w0[p] > 0.0:
+            neff += 1
+    if neff <= k:
+        return -1
+    for d in range(n_d):
+        parent[d] = d
+        used[d] = False
+    for p in range(n_p):
+        if w0[p] > 0.0:
+            a_ = ref[p]
+            c_ = rep[p]
+            used[a_] = True
+            used[c_] = True
+            while parent[a_] != a_:
+                a_ = parent[a_]
+            while parent[c_] != c_:
+                c_ = parent[c_]
+            if a_ != c_:
+                if a_ < c_:
+                    parent[c_] = a_
+                else:
+                    parent[a_] = c_
+    ng = 0
+    for d in range(n_d):
+        r_ = d
+        while parent[r_] != r_:
+            r_ = parent[r_]
+        root[d] = r_
+        # the first date of a group is its root (the smallest index); a date no used pair touches is fixed too
+        pin[d] = (not used[d]) or r_ == d
+        if used[d] and r_ == d:
+            ng += 1
+    return ng
+
+
+@_numba.njit(nogil=True, cache=True)
+def _fit1d_series(yv, w0, ref, rep, n_p, n_d, bw, pin, B, b, x, wv):
+    """Step 1 of _fit1d_lane(): the per-date series x by _N_IRLS L1-IRLS solves. False when a pivot is not positive."""
+    # step 1: the per-date series, L1-IRLS
+    for it in range(_N_IRLS):
+        for p in range(n_p):
+            if it == 0 or not w0[p] > 0.0:
+                wv[p] = w0[p]
+            else:
+                ar = abs(yv[p] - (x[rep[p]] - x[ref[p]]))
+                wv[p] = w0[p] / (ar if ar > _EPS_IRLS else _EPS_IRLS)
+        for d in range(n_d):
+            b[d] = 0.0
+            for m in range(bw + 1):
+                B[d, m] = 0.0
+        for p in range(n_p):
+            w = wv[p]
+            if w > 0.0:
+                a_ = ref[p]
+                c_ = rep[p]
+                lo = a_ if a_ < c_ else c_
+                hi = c_ if a_ < c_ else a_
+                B[a_, 0] += w
+                B[c_, 0] += w
+                B[hi, hi - lo] -= w
+                b[c_] += w * yv[p]
+                b[a_] -= w * yv[p]
+        for d in range(n_d):
+            if pin[d]:
+                b[d] = 0.0
+                B[d, 0] = 1.0
+                for m in range(1, bw + 1):
+                    B[d, m] = 0.0
+                    if d + m < n_d:
+                        B[d + m, m] = 0.0
+        if not _fit1d_band_solve(B, b, x, n_d, bw):
+            return False
+    return True
+
+
+@_numba.njit(nogil=True, cache=True)
+def _fit1d_model(x, used, root, ng, n_d, k, Gs, hc, use_prior, lam_scale, gsum, xsum, cnt, M, L, rhs, z, th, gc):
+    """Step 2 of _fit1d_lane(): the model over the dates of the series x, each group centred. False when refused."""
+    # step 2: the model over the dates, each group centred on its own means
+    for d in range(n_d):
+        cnt[d] = 0.0
+        xsum[d] = 0.0
+        for q in range(k):
+            gsum[d, q] = 0.0
+    n_used = 0
+    for d in range(n_d):
+        if used[d]:
+            r_ = root[d]
+            cnt[r_] += 1.0
+            xsum[r_] += x[d]
+            for q in range(k):
+                gsum[r_, q] += Gs[d, q]
+            n_used += 1
+    for a in range(k):
+        rhs[a] = 0.0
+        for c in range(k):
+            M[a, c] = 0.0
+    for d in range(n_d):
+        if used[d]:
+            r_ = root[d]
+            xc = x[d] - xsum[r_] / cnt[r_]
+            for q in range(k):
+                gc[q] = Gs[d, q] - gsum[r_, q] / cnt[r_]
+            for a in range(k):
+                rhs[a] += gc[a] * xc
+                for c in range(a + 1):
+                    M[a, c] += gc[a] * gc[c]
+    dof = n_used - ng - k
+    if dof < 1:
+        dof = 1
+    lam = 0.0
+    for pas in range(2 if use_prior else 1):
         for a in range(k):
             for c in range(a + 1):
-                Q[p, q] = An[p, a] * An[p, c]
-                q += 1
-    T = _TILE
-    yv = np.zeros((n_p, T))
-    w0 = np.zeros((n_p, T))
-    rr = np.zeros(T)
-    wv = np.zeros(T)
-    wyv = np.zeros(T)
-    Mt = np.zeros((kk, T))
-    Bt = np.zeros((k, T))
-    TH = np.zeros((k, T))
-    lam = np.zeros(T)
-    s2 = np.zeros(T)
-    wsum0 = np.zeros(T)
-    okv = np.zeros(T, np.bool_)
-    solv = np.zeros(T, np.bool_)
-    L = np.empty((k, k))
-    z = np.empty(k)
-    th = np.empty(k)
-    dof = max(n_p - k, 1)
-    neff = np.zeros(T, np.int64)
-    n_it = (2 if use_prior else 1) * _N_IRLS
-    for j0 in range(0, N, T):
-        nt = min(T, N - j0)
-        for t in range(T):
-            solv[t] = t < nt
-            wsum0[t] = 0.0
-            neff[t] = 0
-            lam[t] = 0.0
-            for a in range(k):
-                TH[a, t] = 0.0
-        for p in range(n_p):
-            for t in range(nt):
-                v = y[p, j0 + t]
-                if v != v:
-                    solv[t] = False
-                    v = 0.0
-                yv[p, t] = v
-                if has_w:
-                    gv = np.float64(g[p, j0 + t])
-                    if not np.isfinite(gv) or gv < 0.0:
-                        gv = 0.0
-                    elif gv > 0.999:
-                        gv = 0.999
-                    w0[p, t] = gv * gv
+                acc = M[a, c]
+                if a == hc and c == hc:
+                    acc += lam
+                for q in range(c):
+                    acc -= L[a, q] * L[c, q]
+                if a == c:
+                    if not acc > 0.0:
+                        return False
+                    L[a, a] = np.sqrt(acc)
                 else:
-                    w0[p, t] = 1.0
-                wsum0[t] += w0[p, t]
-                if w0[p, t] > 0.0:
-                    neff[t] += 1
-            for t in range(nt, T):
-                yv[p, t] = 0.0
-                w0[p, t] = 0.0
-        for t in range(T):
-            solv[t] = solv[t] and wsum0[t] > 0.0 and neff[t] > k
-        # a refused pixel runs on zero weights and is written NaN
-        for p in range(n_p):
-            for t in range(T):
-                if not solv[t]:
-                    w0[p, t] = 0.0
-                    yv[p, t] = 0.0
-        have_lam = False
-        for i in range(n_it + 1):
-            it = i % _N_IRLS
-            final = i == n_it
-            # a pass starts from the base weights, later iterations reweight by the previous residual
-            reweight = it > 0 and not final
-            # the prior from the residual of the plain pass, at the first iteration of the second
-            upd = use_prior and i == _N_IRLS
-            for q in range(kk):
-                for t in range(T):
-                    Mt[q, t] = 0.0
-            for a in range(k):
-                for t in range(T):
-                    Bt[a, t] = 0.0
-            for t in range(T):
-                s2[t] = 0.0
-            for p in range(n_p):
-                if i > 0:
-                    for t in range(T):
-                        rr[t] = yv[p, t]
-                    for a in range(k):
-                        ap = An[p, a]
-                        for t in range(T):
-                            rr[t] -= ap * TH[a, t]
-                if final:
-                    for t in range(T):
-                        s2[t] += w0[p, t] * rr[t] * rr[t]
-                    continue
-                if upd:
-                    for t in range(T):
-                        s2[t] += rr[t] * rr[t]
-                if reweight:
-                    for t in range(T):
-                        ar = abs(rr[t])
-                        wv[t] = w0[p, t] / (ar if ar > _EPS_IRLS else _EPS_IRLS)
-                else:
-                    for t in range(T):
-                        wv[t] = w0[p, t]
-                for t in range(T):
-                    wyv[t] = wv[t] * yv[p, t]
-                for a in range(k):
-                    ap = An[p, a]
-                    for t in range(T):
-                        Bt[a, t] += ap * wyv[t]
-                for q in range(kk):
-                    qp = Q[p, q]
-                    for t in range(T):
-                        Mt[q, t] += wv[t] * qp
-            if final:
-                break
-            if upd:
-                for t in range(T):
-                    lam[t] = s2[t] / dof * lam_scale
-                have_lam = True
-            for t in range(T):
-                ok = solv[t]
-                if ok:
-                    for a in range(k):
-                        for c in range(a + 1):
-                            acc = Mt[a * (a + 1) // 2 + c, t]
-                            if have_lam and a == hc and c == hc:
-                                acc += lam[t]
-                            for qq in range(c):
-                                acc -= L[a, qq] * L[c, qq]
-                            if a == c:
-                                if not acc > 0.0:
-                                    ok = False
-                                    break
-                                L[a, a] = np.sqrt(acc)
-                            else:
-                                L[a, c] = acc / L[c, c]
-                        if not ok:
-                            break
-                if ok:
-                    for a in range(k):
-                        acc = Bt[a, t]
-                        for qq in range(a):
-                            acc -= L[a, qq] * z[qq]
-                        z[a] = acc / L[a, a]
-                    for a in range(k - 1, -1, -1):
-                        acc = z[a]
-                        for qq in range(a + 1, k):
-                            acc -= L[qq, a] * th[qq]
-                        th[a] = acc / L[a, a]
-                    for a in range(k):
-                        if not np.isfinite(th[a]):
-                            ok = False
-                okv[t] = ok
-                for a in range(k):
-                    TH[a, t] = th[a] if ok else 0.0
-        for t in range(nt):
-            if okv[t]:
-                rm = np.sqrt(max(s2[t] / max(wsum0[t], 1e-12), 0.0) * (neff[t] / (neff[t] - k)))
-                rmse_out[j0 + t] = rm
-                gam_out[j0 + t] = min(max(np.exp(-0.5 * rm * rm), 0.0), 1.0)
-                for a in range(k):
-                    th_out[a, j0 + t] = TH[a, t] / scale[a]
-            else:
-                for a in range(k):
-                    th_out[a, j0 + t] = np.nan
-                gam_out[j0 + t] = np.nan
-                rmse_out[j0 + t] = np.nan
+                    L[a, c] = acc / L[c, c]
+        for a in range(k):
+            acc = rhs[a]
+            for q in range(a):
+                acc -= L[a, q] * z[q]
+            z[a] = acc / L[a, a]
+        for a in range(k - 1, -1, -1):
+            acc = z[a]
+            for q in range(a + 1, k):
+                acc -= L[q, a] * th[q]
+            th[a] = acc / L[a, a]
+        if use_prior and pas == 0:
+            s2 = 0.0
+            for d in range(n_d):
+                if used[d]:
+                    r_ = root[d]
+                    rd = x[d] - xsum[r_] / cnt[r_]
+                    for q in range(k):
+                        rd -= (Gs[d, q] - gsum[r_, q] / cnt[r_]) * th[q]
+                    s2 += rd * rd
+            lam = s2 / dof * lam_scale
+    for a in range(k):
+        if not np.isfinite(th[a]):
+            return False
+    return True
 
 
-def fit1d_pairs(data, A, weight=None, dh_prior=None, dh_col=None):
+@_numba.njit(nogil=True, cache=True)
+def _fit1d_lane(yv, w0, ref, rep, n_p, n_d, bw, k, Gs, hc, use_prior, lam_scale, parent, used, pin, root, B, b, x, wv,
+                gsum, xsum, cnt, M, L, rhs, z, th, gc):
     """
-    Weighted least squares of a per-pixel model on per-PAIR unwrapped phase (the estimator of Batch.fit1d()).
+    The estimator of one pixel on its pairs of positive weight w0 (their count must exceed k). The groups of dates (the
+    connected parts of the network, union-find: root, used), step 1 the per-date series x (the weighted least squares of
+    the pairs on their dates with _N_IRLS L1-IRLS solves, weights w0 / max(|r|, _EPS_IRLS), a banded Cholesky of the
+    network Laplacian in date order, the first date of every group fixed at 0), step 2 the model th over the dates (every
+    date weighted equally, each group centred on its own means, the height column shrunk by sigma^2 * lam_scale when
+    use_prior). False: refused (too few pairs, or a pivot that is not positive).
+    """
+    ng = _fit1d_groups(w0, ref, rep, n_p, n_d, k, parent, used, pin, root)
+    if ng < 0:
+        return False
+    if not _fit1d_series(yv, w0, ref, rep, n_p, n_d, bw, pin, B, b, x, wv):
+        return False
+    return _fit1d_model(x, used, root, ng, n_d, k, Gs, hc, use_prior, lam_scale, gsum, xsum, cnt, M, L, rhs, z, th, gc)
 
-    The design A (n_pairs, k) is the same for every pixel; its columns are scaled to unit norm for the solve (the rate
-    column is O(1) years, the height column O(1e-4)). The weight is the correlation squared, bounded at 0.999 (the
-    Cramer-Rao weight gamma^2 / (1 - gamma^2) is unbounded and lets one pair decide a low-correlation pixel). A pixel
-    with a NaN pair is refused: all pairs or nothing. Five iterations of L1-IRLS (weights w0 / max(|r|, 0.1)) absorb an
-    unwrapping cycle on one pair. With dh_prior (the height's sigma, radians), a plain IRLS pass gives sigma_phi^2 per
-    pixel and a second pass shrinks the height column dh_col by lambda = sigma_phi^2 / dh_prior^2. rmse is the base-
-    weighted RMS of the residual, n_eff / (n_eff - k) inflated over the pixel's n_eff pairs of positive weight, and
-    gamma = exp(-rmse^2 / 2); a pixel with n_eff <= k is refused. Float64 inside, one GIL-free call.
+
+@_numba.njit(nogil=True, cache=True)
+def _fit1d_bridges(n_d, n_p, ref, rep, w0, aptr, apair, isbr, disc, low, sv, se, si):
+    """isbr[p]: the pair p of positive weight w0 lies in no closed loop of the pairs of positive weight (a bridge of the
+    date graph). An iterative depth-first search with low links; aptr, apair the adjacency of the pair list (the pairs of
+    every date, fit1d_pairs())."""
+    for p in range(n_p):
+        isbr[p] = False
+    for d in range(n_d):
+        disc[d] = -1
+    t = 0
+    for s in range(n_d):
+        if disc[s] >= 0:
+            continue
+        disc[s] = t
+        low[s] = t
+        t += 1
+        top = 0
+        sv[0] = s
+        se[0] = -1
+        si[0] = aptr[s]
+        while top >= 0:
+            v = sv[top]
+            if si[top] < aptr[v + 1]:
+                p = apair[si[top]]
+                si[top] += 1
+                if not w0[p] > 0.0 or p == se[top]:
+                    continue
+                u = rep[p] if ref[p] == v else ref[p]
+                if disc[u] < 0:
+                    disc[u] = t
+                    low[u] = t
+                    t += 1
+                    top += 1
+                    sv[top] = u
+                    se[top] = p
+                    si[top] = aptr[u]
+                elif disc[u] < low[v]:
+                    low[v] = disc[u]
+            else:
+                top -= 1
+                if top >= 0:
+                    par = sv[top]
+                    if low[v] < low[par]:
+                        low[par] = low[v]
+                    if low[v] > disc[par]:
+                        isbr[se[top + 1]] = True
+
+
+@_numba.njit(nogil=True, cache=True)
+def _fit1d_unlocated(n_d, n_p, ref, rep, w0, aptr, apair, isbr, cls, weak, base, wt, cpar, disc, low, sv, se, si):
+    """
+    The pairs of positive weight w0 whose cycle the loops cannot locate. isbr[p]: a bridge (in no closed loop: nothing
+    checks it). cls[p]: the class of a pair in a cut of two pairs (removing one other pair makes it a bridge: the two share
+    all their loops, so a loop's closure shows a cycle on one of them but cannot say which), the smallest pair index of the
+    class, -1 for every other pair. Two pairs of the same two dates count as two pairs. Cost n_pairs * (n_pairs + n_dates).
+    """
+    for p in range(n_p):
+        wt[p] = w0[p]
+        cpar[p] = p
+    _fit1d_bridges(n_d, n_p, ref, rep, wt, aptr, apair, base, disc, low, sv, se, si)
+    for p in range(n_p):
+        weak[p] = base[p]
+    for q in range(n_p):
+        if base[q] or not w0[q] > 0.0:
+            continue
+        wt[q] = 0.0
+        _fit1d_bridges(n_d, n_p, ref, rep, wt, aptr, apair, isbr, disc, low, sv, se, si)
+        wt[q] = w0[q]
+        for p in range(n_p):
+            if isbr[p] and not base[p]:
+                weak[p] = True
+                weak[q] = True
+                a = p
+                while cpar[a] != a:
+                    a = cpar[a]
+                c = q
+                while cpar[c] != c:
+                    c = cpar[c]
+                if a < c:
+                    cpar[c] = a
+                elif c < a:
+                    cpar[a] = c
+    for p in range(n_p):
+        isbr[p] = base[p]
+        cls[p] = -1
+        if weak[p] and not base[p]:
+            a = p
+            while cpar[a] != a:
+                a = cpar[a]
+            cls[p] = a
+
+
+@_numba.njit(nogil=True, cache=True)
+def _fit1d_frame_solve(yh, wv, cref, crep, n_p, m, bw, lrhs, lw, B, b, x):
+    """The series x of the m used dates in time order from the pairs (date indices cref, crep, weights wv, 0 = out) and the
+    links x[i + 1] - x[i] = lrhs[i] (weights lw), the first date fixed at 0. False when a pivot is not positive."""
+    for d in range(m):
+        b[d] = 0.0
+        for q in range(bw + 1):
+            B[d, q] = 0.0
+    for p in range(n_p):
+        w = wv[p]
+        if w > 0.0:
+            a_ = cref[p]
+            c_ = crep[p]
+            lo = a_ if a_ < c_ else c_
+            hi = c_ if a_ < c_ else a_
+            B[a_, 0] += w
+            B[c_, 0] += w
+            B[hi, hi - lo] -= w
+            b[c_] += w * yh[p]
+            b[a_] -= w * yh[p]
+    for e in range(m - 1):
+        w = lw[e]
+        if w > 0.0:
+            B[e, 0] += w
+            B[e + 1, 0] += w
+            B[e + 1, 1] -= w
+            b[e] -= w * lrhs[e]
+            b[e + 1] += w * lrhs[e]
+    b[0] = 0.0
+    B[0, 0] = 1.0
+    for q in range(1, bw + 1):
+        if q < m:
+            B[q, q] = 0.0
+    return _fit1d_band_solve(B, b, x, m, bw)
+
+
+@_numba.njit(nogil=True, cache=True)
+def _fit1d_kernel(y, g, has_w, ref, rep, bw, Gs, A, gscale, hc, use_prior, lam_scale, aptr, apair, br_net, cls_net,
+                  th_out, rmse_out):
+    """
+    The estimator of fit1d() per pixel, float64 inside. y (n_p, N) the pair phases (NaN refuses the pixel: all pairs or
+    nothing), g (n_p, N) the correlation when has_w (the weight is w0 = min(g, 0.999)^2), ref and rep (n_p,) the pairs'
+    date indices in time order, bw the band of the network (the largest rep - ref), Gs (n_d, k) the per-date design scaled
+    by gscale (column 0 the rate), A (n_p, k) the pair design (unscaled, for rmse), hc the height column,
+    lam_scale = 1 / (dh_prior * gscale[hc])^2, aptr and apair the adjacency of the pair list, br_net and cls_net the
+    bridges and the two-pair-cut classes of the whole pair list (_fit1d_unlocated()).
+
+    The pairs a pixel uses are those of positive w0 (n_eff of them, which must exceed k). The model is _fit1d_lane() on
+    them. A cycle on a pair inside the loops is absorbed by its L1-IRLS; a cycle on a pair the loops cannot locate is
+    checked against the pixel's own motion and the pair is skipped when it does not fit:
+
+    - the pairs checked: the bridges of the pixel's pairs, and the pairs of every two-pair-cut class whose sum of |residual
+      against the series| is a half cycle or more (the closure of their loops shows a cycle it cannot place);
+    - the reference: the rate and the other columns of the model fitted WITHOUT the checked pairs (the rate of the filled
+      stretches; a slip on a checked pair never enters the reference it is judged against), the other columns removed from
+      the pairs; the series of the used dates in time order from the unchecked pairs plus a link between every two
+      time-neighbouring dates, x[i + 1] - x[i] = the reference rate times their time step, each group and gap included;
+      pairs weighted w0 / s_p^2 and links 1 / (2 s_e^2) (s_p = 1.4826 median |residual| sqrt(w0) of the unchecked pairs
+      against the series, s_e = 1.4826 median |series - model| about each group's mean, floors _EPS_IRLS, 3 values at
+      least), _N_CHECK L1-IRLS solves;
+    - a checked pair is used when its residual against that reference is within half a cycle (|r| < pi: the nearest
+      whole cycle is zero), else skipped: it gets no weight, and a skipped bridge splits its group into two centred
+      groups. The pair is never corrected by whole cycles. With a skipped pair the model is _fit1d_lane() again on the
+      pairs kept; that solve refusing refuses the pixel (no more kept pairs than k).
+    - when the pairs left out (checked, or skipped) are all bridges, the series is not solved again: removing a bridge only
+      splits its group, whose series stays the same up to a constant the centring removes; the groups and the model are
+      redone (the same model, to rounding). A pixel with fewer than 4 used dates, or whose reference cannot be
+      solved, keeps the model of all its pairs.
+
+    Writes th_out (k, N) unscaled and rmse_out, the w0-weighted RMS of the kept pairs' residual against the model,
+    n / (n - k) inflated (n the kept pairs); NaN for a refused pixel.
+    """
+    n_p, N = y.shape
+    n_d, k = Gs.shape
+    bwf = bw if bw > 2 else 2
+    B = np.zeros((n_d, bwf + 1))
+    b = np.zeros(n_d)
+    xl = np.zeros(n_d)
+    x2 = np.zeros(n_d)
+    xf = np.zeros(n_d)
+    zd = np.zeros(n_d)
+    yv = np.zeros(n_p)
+    yh = np.zeros(n_p)
+    w0 = np.zeros(n_p)
+    wl = np.zeros(n_p)
+    wb = np.zeros(n_p)
+    wv = np.zeros(n_p)
+    parent = np.zeros(n_d, np.int64)
+    used = np.zeros(n_d, np.bool_)
+    pin = np.zeros(n_d, np.bool_)
+    root = np.zeros(n_d, np.int64)
+    parent2 = np.zeros(n_d, np.int64)
+    used2 = np.zeros(n_d, np.bool_)
+    pin2 = np.zeros(n_d, np.bool_)
+    root2 = np.zeros(n_d, np.int64)
+    gsum = np.zeros((n_d, k))
+    xsum = np.zeros(n_d)
+    cnt = np.zeros(n_d)
+    M = np.zeros((k, k))
+    L = np.zeros((k, k))
+    rhs = np.zeros(k)
+    z = np.zeros(k)
+    th = np.zeros(k)
+    th2 = np.zeros(k)
+    thh = np.zeros(k)
+    gc = np.zeros(k)
+    disc = np.zeros(n_d + 1, np.int64)
+    low = np.zeros(n_d + 1, np.int64)
+    sv = np.zeros(n_d + 1, np.int64)
+    se = np.zeros(n_d + 1, np.int64)
+    si = np.zeros(n_d + 1, np.int64)
+    isbr_px = np.zeros(n_p, np.bool_)
+    cls_px = np.zeros(n_p, np.int64)
+    weak = np.zeros(n_p, np.bool_)
+    base = np.zeros(n_p, np.bool_)
+    wt = np.zeros(n_p)
+    cpar = np.zeros(n_p, np.int64)
+    last_used = np.zeros(n_p, np.bool_)
+    have_last = False
+    chk = np.zeros(n_p, np.bool_)
+    skp = np.zeros(n_p, np.bool_)
+    csum = np.zeros(n_p)
+    cidx = np.zeros(n_d, np.int64)
+    cdate = np.zeros(n_d, np.int64)
+    cref = np.zeros(n_p, np.int64)
+    crep = np.zeros(n_p, np.int64)
+    lrhs = np.zeros(n_d)
+    lw = np.zeros(n_d)
+    buf = np.zeros(max(n_p, n_d) + 1)
+    for j in range(N):
+        for q in range(k):
+            th_out[q, j] = np.nan
+        rmse_out[j] = np.nan
+        ok = True
+        wsum0 = 0.0
+        neff = 0
+        for p in range(n_p):
+            v = y[p, j]
+            if v != v:
+                ok = False
+                break
+            yv[p] = v
+            if has_w:
+                gv = np.float64(g[p, j])
+                if not np.isfinite(gv) or gv < 0.0:
+                    gv = 0.0
+                elif gv > 0.999:
+                    gv = 0.999
+                w0[p] = gv * gv
+            else:
+                w0[p] = 1.0
+            wsum0 += w0[p]
+            if w0[p] > 0.0:
+                neff += 1
+        if not ok or not wsum0 > 0.0 or neff <= k:
+            continue
+        # the bridges and the two-pair-cut classes of the pixel's own pairs (kept while the pairs used repeat)
+        isbr = br_net
+        cls = cls_net
+        if neff != n_p:
+            same = have_last
+            if same:
+                for p in range(n_p):
+                    if (w0[p] > 0.0) != last_used[p]:
+                        same = False
+                        break
+            if not same:
+                _fit1d_unlocated(n_d, n_p, ref, rep, w0, aptr, apair, isbr_px, cls_px, weak, base, wt, cpar, disc, low, sv,
+                                 se, si)
+                for p in range(n_p):
+                    last_used[p] = w0[p] > 0.0
+                have_last = True
+            isbr = isbr_px
+            cls = cls_px
+        if not _fit1d_lane(yv, w0, ref, rep, n_p, n_d, bw, k, Gs, hc, use_prior, lam_scale, parent, used, pin, root, B, b,
+                           xl, wv, gsum, xsum, cnt, M, L, rhs, z, th, gc):
+            continue
+        # the pairs checked: the bridges, and the two-pair-cut classes whose closure is a half cycle or more
+        for p in range(n_p):
+            chk[p] = isbr[p]
+            csum[p] = 0.0
+        for p in range(n_p):
+            if cls[p] >= 0 and w0[p] > 0.0:
+                csum[cls[p]] += abs(yv[p] - (xl[rep[p]] - xl[ref[p]]))
+        for p in range(n_p):
+            if cls[p] >= 0 and w0[p] > 0.0 and csum[cls[p]] >= np.pi:
+                chk[p] = True
+        nchk = 0
+        for p in range(n_p):
+            if w0[p] > 0.0 and chk[p]:
+                nchk += 1
+        m = 0
+        for d in range(n_d):
+            if used[d]:
+                cidx[d] = m
+                cdate[m] = d
+                m += 1
+        if nchk > 0 and m >= 4:
+            # the reference rate and columns: the model without the checked pairs (the filled stretches)
+            for q in range(k):
+                thh[q] = th[q]
+            for p in range(n_p):
+                wl[p] = 0.0 if chk[p] else w0[p]
+            allbr = True
+            for p in range(n_p):
+                if w0[p] > 0.0 and chk[p] and not isbr[p]:
+                    allbr = False
+            if allbr:
+                # bridges only: removing a bridge splits its group, whose series stays the same up to a constant the
+                # centring removes, so only the groups and the model are redone
+                ng2 = _fit1d_groups(wl, ref, rep, n_p, n_d, k, parent2, used2, pin2, root2)
+                if ng2 >= 0 and _fit1d_model(xl, used2, root2, ng2, n_d, k, Gs, hc, use_prior, lam_scale, gsum, xsum, cnt, M, L,
+                                             rhs, z, th2, gc):
+                    for q in range(k):
+                        thh[q] = th2[q]
+            elif _fit1d_lane(yv, wl, ref, rep, n_p, n_d, bw, k, Gs, hc, use_prior, lam_scale, parent2, used2, pin2, root2, B,
+                             b, x2, wv, gsum, xsum, cnt, M, L, rhs, z, th2, gc):
+                for q in range(k):
+                    thh[q] = th2[q]
+            # the time frame: the used dates in time order, the pairs without the reference's other columns
+            bwc = 2
+            for p in range(n_p):
+                if w0[p] > 0.0:
+                    cref[p] = cidx[ref[p]]
+                    crep[p] = cidx[rep[p]]
+                    sp_ = abs(crep[p] - cref[p])
+                    if sp_ > bwc:
+                        bwc = sp_
+                    hh = 0.0
+                    for q in range(1, k):
+                        hh += (Gs[rep[p], q] - Gs[ref[p], q]) * thh[q]
+                    yh[p] = yv[p] - hh
+            nq = 0
+            for p in range(n_p):
+                if w0[p] > 0.0 and not chk[p]:
+                    buf[nq] = abs(yv[p] - (xl[rep[p]] - xl[ref[p]])) * np.sqrt(w0[p])
+                    nq += 1
+            s_p = _EPS_IRLS
+            if nq >= 3:
+                s_p = max(1.4826 * _fit1d_median(buf, nq), _EPS_IRLS)
+            for d in range(n_d):
+                cnt[d] = 0.0
+                xsum[d] = 0.0
+            for i in range(m):
+                d = cdate[i]
+                mod = 0.0
+                for q in range(k):
+                    mod += Gs[d, q] * th[q]
+                zd[i] = xl[d] - mod
+                cnt[root[d]] += 1.0
+                xsum[root[d]] += zd[i]
+            nq = 0
+            for i in range(m):
+                r_ = root[cdate[i]]
+                if cnt[r_] >= 2.0:
+                    buf[nq] = abs(zd[i] - xsum[r_] / cnt[r_])
+                    nq += 1
+            s_e = _EPS_IRLS
+            if nq >= 3:
+                s_e = max(1.4826 * _fit1d_median(buf, nq), _EPS_IRLS)
+            for i in range(m - 1):
+                lrhs[i] = thh[0] * (Gs[cdate[i + 1], 0] - Gs[cdate[i], 0])
+            lwb = 1.0 / (2.0 * s_e * s_e)
+            for p in range(n_p):
+                wb[p] = w0[p] / (s_p * s_p)
+            # the reference series: the unchecked pairs and the links, L1-IRLS
+            okf = True
+            for it in range(_N_CHECK):
+                for p in range(n_p):
+                    if not w0[p] > 0.0 or chk[p]:
+                        wv[p] = 0.0
+                    elif it == 0:
+                        wv[p] = wb[p]
+                    else:
+                        ar = abs(yh[p] - (xf[crep[p]] - xf[cref[p]]))
+                        wv[p] = wb[p] / (ar if ar > _EPS_IRLS else _EPS_IRLS)
+                for e in range(m - 1):
+                    if it == 0:
+                        lw[e] = lwb
+                    else:
+                        ar = abs(xf[e + 1] - xf[e] - lrhs[e])
+                        lw[e] = lwb / (ar if ar > _EPS_IRLS else _EPS_IRLS)
+                if not _fit1d_frame_solve(yh, wv, cref, crep, n_p, m, bwc, lrhs, lw, B, b, xf):
+                    okf = False
+                    break
+            if okf:
+                # a checked pair is used when it fits the reference within half a cycle, else skipped
+                nskip = 0
+                for p in range(n_p):
+                    skp[p] = False
+                    if w0[p] > 0.0 and chk[p]:
+                        r = yh[p] - (xf[crep[p]] - xf[cref[p]])
+                        if not abs(r) < np.pi:
+                            skp[p] = True
+                            nskip += 1
+                if nskip > 0:
+                    skbr = True
+                    for p in range(n_p):
+                        if skp[p]:
+                            w0[p] = 0.0
+                            if not isbr[p]:
+                                skbr = False
+                    if skbr:
+                        # bridges only skipped: the series stays, the groups and the model are redone (as above)
+                        ng3 = _fit1d_groups(w0, ref, rep, n_p, n_d, k, parent, used, pin, root)
+                        if ng3 < 0 or not _fit1d_model(xl, used, root, ng3, n_d, k, Gs, hc, use_prior, lam_scale, gsum, xsum,
+                                                       cnt, M, L, rhs, z, th, gc):
+                            continue
+                    elif not _fit1d_lane(yv, w0, ref, rep, n_p, n_d, bw, k, Gs, hc, use_prior, lam_scale, parent, used, pin,
+                                         root, B, b, xl, wv, gsum, xsum, cnt, M, L, rhs, z, th, gc):
+                        continue
+        s = 0.0
+        ws = 0.0
+        nn = 0
+        for p in range(n_p):
+            if w0[p] > 0.0:
+                r = yv[p]
+                for q in range(k):
+                    r -= A[p, q] * th[q] / gscale[q]
+                s += w0[p] * r * r
+                ws += w0[p]
+                nn += 1
+        if nn <= k:
+            continue
+        rmse_out[j] = np.sqrt(max(s / max(ws, 1e-12), 0.0) * (nn / (nn - k)))
+        for q in range(k):
+            th_out[q, j] = th[q] / gscale[q]
+
+
+def fit1d_adjacency(dates, n_dates):
+    """
+    The pairs of every date of a pair network: (aptr, apair) int64, the pairs touching date d are apair[aptr[d]:aptr[d+1]].
+
+    Parameters
+    ----------
+    dates : np.ndarray
+        (n_pairs, 2) int64 reference and repeat date indices of the pairs (fit1d_pair_dates()).
+    n_dates : int
+        The number of dates.
+
+    Returns
+    -------
+    tuple
+        aptr (n_dates + 1,) and apair (2 n_pairs,).
+
+    Examples
+    --------
+    >>> aptr, apair = fit1d_adjacency(np.array([[0, 1], [1, 2], [0, 2]]), 3)
+    """
+    dates = np.asarray(dates, np.int64)
+    ends = np.concatenate([dates[:, 0], dates[:, 1]])
+    pairs = np.concatenate([np.arange(len(dates)), np.arange(len(dates))])
+    order = np.argsort(ends, kind='stable')
+    aptr = np.zeros(n_dates + 1, np.int64)
+    np.add.at(aptr, ends + 1, 1)
+    return np.cumsum(aptr), np.ascontiguousarray(pairs[order]).astype(np.int64)
+
+
+def fit1d_unlocated_pairs(dates, n_dates):
+    """
+    The pairs of a network whose unwrapping cycle the closed loops cannot locate: the bridges (in no closed loop) and the
+    two-pair-cut classes (pairs that share all their loops: a loop's closure shows a cycle on one of them but not which).
+
+    Parameters
+    ----------
+    dates : np.ndarray
+        (n_pairs, 2) int64 reference and repeat date indices of the pairs (fit1d_pair_dates()).
+    n_dates : int
+        The number of dates.
+
+    Returns
+    -------
+    tuple
+        bridge (n_pairs,) bool and cls (n_pairs,) int64, the class of a pair in a two-pair cut (the smallest pair index of
+        the class), -1 for every other pair.
+
+    Examples
+    --------
+    >>> bridge, cls = fit1d_unlocated_pairs(np.array([[0, 1], [1, 2], [0, 2], [2, 3]]), 4)
+    """
+    dates = np.asarray(dates, np.int64)
+    n_p = dates.shape[0]
+    aptr, apair = fit1d_adjacency(dates, n_dates)
+    br = np.zeros(n_p, np.bool_)
+    cls = np.full(n_p, -1, np.int64)
+    zz = lambda: np.zeros(n_dates + 1, np.int64)
+    _fit1d_unlocated(n_dates, n_p, np.ascontiguousarray(dates[:, 0]), np.ascontiguousarray(dates[:, 1]), np.ones(n_p),
+                     aptr, apair, br, cls, np.zeros(n_p, np.bool_), np.zeros(n_p, np.bool_), np.zeros(n_p),
+                     np.zeros(n_p, np.int64), zz(), zz(), zz(), zz(), zz())
+    return br, cls
+
+
+def fit1d_pairs(data, A, dates, G, weight=None, dh_prior=None, dh_col=None):
+    """
+    The estimator of Batch.fit1d() on per-PAIR unwrapped phase: the model fitted to the per-date series the pairs give, every
+    date weighted equally (_fit1d_kernel), so the result is set by the dates, not by which pairs were formed.
+
+    Per pixel, step 1 solves the per-date series from the pairs it uses (those of positive weight, n_eff of them, which must
+    exceed k): weighted least squares, the weight the correlation squared bounded at 0.999 (the Cramer-Rao weight
+    gamma^2 / (1 - gamma^2) is unbounded and lets one pair decide a low-correlation pixel), with five L1-IRLS iterations
+    (weights w0 / max(|r|, 0.1)) that absorb an unwrapping cycle on a pair of a closed loop. Step 2 fits the per-date design G
+    to that series with equal weights per date; where the pixel's network splits into groups, each group's dates are
+    centred on the group's own means, so every group's date weights sum to zero and the model is a weighted sum of the pair
+    differences (no level is fitted). With dh_prior (the height's sigma, radians), a plain solve gives sigma^2 per pixel and
+    a second solve shrinks the height column dh_col by lambda = sigma^2 / dh_prior^2.
+
+    A pair whose cycle the loops cannot locate (a bridge of the pixel's pairs, or a pair of a two-pair cut whose loops do
+    not close) is checked against the pixel's own motion: the series of the other pairs joined across every gap by the rate
+    of the model fitted without the checked pairs. It is used when it fits that reference within half a cycle and skipped
+    otherwise (never corrected); a skipped pair leaves the fit, and a skipped bridge splits its group into two centred groups
+    (_fit1d_kernel). rmse is the base-weighted RMS of the kept pairs' residual against the model, n / (n - k) inflated. A
+    pixel with a NaN pair is refused: all pairs or nothing. Float64 inside, one GIL-free call; the cost per pixel grows with
+    n_dates * band^2 (band: the largest date span of a pair, in dates), about three times that for a pixel with a checked
+    pair.
 
     Parameters
     ----------
     data : np.ndarray
         (n_pairs, ...) float32 unwrapped phase; NaN refuses the pixel.
     A : np.ndarray
-        (n_pairs, k) design.
+        (n_pairs, k) pair design (fit1d_pair_design()): the rmse is taken on it.
+    dates : np.ndarray
+        (n_pairs, 2) int64 reference and repeat date indices of the pairs (fit1d_pair_dates()), in time order.
+    G : np.ndarray
+        (n_dates, k) per-date design (fit1d_date_design()): the columns whose differences are A's, the rate first.
     weight : np.ndarray or None
         Correlation of data's shape, or None for equal weights.
     dh_prior : float or None
@@ -241,32 +771,41 @@ def fit1d_pairs(data, A, weight=None, dh_prior=None, dh_col=None):
     Returns
     -------
     tuple
-        theta (k, N) float64, gamma (N,), rmse (N,); NaN for a refused pixel.
+        theta (k, N) float64 and rmse (N,); NaN for a refused pixel.
 
     Examples
     --------
-    >>> theta, gamma, rmse = fit1d_pairs(phase, A, weight=corr, dh_prior=2266.0, dh_col=1)
+    >>> theta, rmse = fit1d_pairs(np.zeros((3, 4), np.float32), np.array([[1.0], [1.0], [2.0]]), np.array([[0, 1], [1, 2], [0, 2]]), np.array([[0.0], [1.0], [2.0]]))
     """
     n_p = data.shape[0]
     y = np.ascontiguousarray(np.asarray(data).reshape(n_p, -1), dtype=np.float32)
     N = y.shape[1]
-    Am = np.asarray(A, np.float64)
+    Am = np.ascontiguousarray(np.asarray(A, np.float64))
+    Gm = np.asarray(G, np.float64)
+    dates = np.asarray(dates, np.int64)
     k = Am.shape[1]
-    scale = np.maximum(np.linalg.norm(Am, axis=0), 1e-30)
-    An = np.ascontiguousarray(Am / scale)
+    if Gm.shape[1] != k:
+        raise ValueError(f'fit1d: the per-date design has {Gm.shape[1]} columns, the pair design {k}')
+    gscale = np.maximum(np.linalg.norm(Gm - Gm.mean(axis=0), axis=0), 1e-30)
+    Gs = np.ascontiguousarray(Gm / gscale)
     hc = k - 1 if dh_col is None else int(dh_col)
     use_prior = bool(dh_prior) and 0 <= hc < k
-    lam_scale = 1.0 / (float(dh_prior) ** 2 * scale[hc] ** 2) if use_prior else 0.0
+    lam_scale = 1.0 / (float(dh_prior) ** 2 * gscale[hc] ** 2) if use_prior else 0.0
     has_w = weight is not None
     g = (np.ascontiguousarray(np.asarray(weight).reshape(n_p, -1), dtype=np.float32) if has_w
          else np.empty((0, 0), np.float32))
     if has_w and g.shape != y.shape:
         raise ValueError(f'fit1d: weight block {g.shape} differs from the data block {y.shape}')
+    ref = np.ascontiguousarray(dates[:, 0])
+    rep = np.ascontiguousarray(dates[:, 1])
+    bw = int(np.abs(rep - ref).max()) if n_p else 0
+    n_d = Gs.shape[0]
+    aptr, apair = fit1d_adjacency(dates, n_d)
+    br, cls = fit1d_unlocated_pairs(dates, n_d)
     th = np.empty((k, N))
-    gam = np.empty(N)
     rmse = np.empty(N)
-    _fit1d_kernel(y, g, has_w, An, scale, lam_scale, hc, use_prior, th, gam, rmse)
-    return th, gam, rmse
+    _fit1d_kernel(y, g, has_w, ref, rep, bw, Gs, Am, gscale, hc, use_prior, lam_scale, aptr, apair, br, cls, th, rmse)
+    return th, rmse
 
 
 def model_time(days, t0):
@@ -5122,33 +5661,82 @@ def fit1d_pair_design(e2p, t_ref, t_rep, seasonal, cal_ref=None, cal_rep=None):
     return np.stack(cols, axis=1).astype(np.float64)
 
 
-def fit1d_precision(A, has_h, fit_seasonal, meter2rad):
-    """How well the design A determines each parameter, decided once for all pixels.
+def fit1d_date_design(e2p, ref_days, rep_days, t0_day, seasonal):
+    """Per-date design of the model, float64[n_dates, k], on the sorted distinct dates of the pairs (fit1d_pair_dates()).
 
-    Returns (s_v, s_h, vif): sigma of the velocity in mm/yr and of the height in m
-    per radian of residual (NaN without a height), and the factor by which the
-    annual inflates the rate's error (1 without an annual). This is not the
-    residual: Var(theta) = sigma^2 (A'A)^-1.
+    Columns as fit1d_pair_design()'s, per date: the rate time (days - t0_day) / 365.25, the height -ele2phase of the date, and
+    the annual cos and sin on calendar years when `seasonal` is true; a pair's row of the pair design is the difference of its
+    repeat and reference rows. The per-date ele2phase is the least-squares solution of the pairs' ele2phase on their dates
+    (exact when the pair baselines are differences of per-date ones, as pairs() forms them); its level per group of dates is
+    free and drops out of the fit, which centres every group.
+
+    Examples
+    --------
+    >>> G = fit1d_date_design(np.array([1.0, 2.0]), np.array([0.0, 12.0]), np.array([12.0, 24.0]), 12.0, False)
     """
-    k = A.shape[1]
-    try:
-        Cinv = np.linalg.inv(A.T @ A)
-        sig = np.sqrt(np.clip(np.diag(Cinv), 0, None))
-    except np.linalg.LinAlgError:
-        sig = np.full(k, np.inf)
+    ref_days = np.asarray(ref_days, np.float64)
+    rep_days = np.asarray(rep_days, np.float64)
+    days = np.unique(np.concatenate([ref_days, rep_days]))
+    cols = [(days - float(t0_day)) / 365.25]
+    if e2p is not None:
+        D = fit1d_pair_incidence(fit1d_pair_dates(ref_days, rep_days))
+        cols.append(-np.linalg.lstsq(D, np.asarray(e2p, np.float64), rcond=None)[0])
+    if seasonal:
+        cal = calendar_years(days)
+        cols.append(np.cos(2 * np.pi * cal))
+        cols.append(np.sin(2 * np.pi * cal))
+    return np.stack(cols, axis=1).astype(np.float64)
+
+
+def fit1d_precision(dates, G, has_h, fit_seasonal, meter2rad):
+    """How well the estimator of fit1d() determines each parameter, decided once for all pixels: equal weights, every pair.
+
+    Returns (s_v, s_h, vif): sigma of the velocity in mm/yr and of the height in m per radian of pair residual (NaN without a
+    height), and the factor by which the annual inflates the rate's error (1 without an annual). The estimator is linear in
+    the pairs, theta = M y with M = (Gc' Gc)^-1 Gc' L+ D' (D the pair-date incidence, L+ the pseudo-inverse of its
+    Laplacian, Gc the per-date design centred on each group of connected dates), so Var(theta) = sigma^2 M M'.
+
+    Examples
+    --------
+    >>> s_v, s_h, vif = fit1d_precision(np.array([[0, 1], [1, 2], [0, 2]]), np.array([[0.0], [1.0], [2.0]]), False, False, 100.0)
+    """
+    dates = np.asarray(dates, np.int64)
+    G = np.asarray(G, np.float64)
+    D = fit1d_pair_incidence(dates)
+    Lp, _ = _network_laplacian_inverse(D)
+    # the groups of connected dates: the null space of the Laplacian is one constant per group
+    parent = np.arange(G.shape[0])
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+    for a_, c_ in dates:
+        ra, rc = find(a_), find(c_)
+        if ra != rc:
+            parent[max(ra, rc)] = min(ra, rc)
+    roots = np.array([find(d) for d in range(G.shape[0])])
+
+    def sigma(Gk):
+        Gc = Gk.copy()
+        for r in np.unique(roots):
+            m = roots == r
+            Gc[m] -= Gc[m].mean(axis=0)
+        try:
+            M = np.linalg.solve(Gc.T @ Gc, Gc.T @ Lp @ D.T)
+        except np.linalg.LinAlgError:
+            return np.full(Gk.shape[1], np.inf)
+        return np.sqrt(np.clip(np.einsum('ij,ij->i', M, M), 0, None))
+
+    sig = sigma(G)
     s_v = float(sig[0]) / (meter2rad * 1e-3)
     s_h = (float(sig[1]) / meter2rad) if has_h else float('nan')
     # what the annual costs the rate: the same design without it
     vif = 1.0
-    if fit_seasonal and k > (2 if has_h else 1):
-        kk_ = 2 if has_h else 1
-        A0 = A[:, :kk_]
-        try:
-            vif = float(np.sqrt(np.linalg.inv(A0.T @ A0)[0, 0])
-                        / max(float(sig[0]), 1e-30))
-            vif = 1.0 / max(vif, 1e-30)
-        except np.linalg.LinAlgError:
-            vif = float('inf')
+    k0 = 2 if has_h else 1
+    if fit_seasonal and G.shape[1] > k0:
+        s0 = sigma(G[:, :k0])
+        vif = float(sig[0]) / max(float(s0[0]), 1e-30)
     return s_v, s_h, vif
 
 
@@ -5319,11 +5907,12 @@ def fit1d_network_coherence(y, use, D):
     return coh
 
 
-def fit1d_pairs_planes(b, A, wb, has_h, fit_seasonal, max_dh, max_seasonal, meter2rad, threshold, dates):
+def fit1d_pairs_planes(b, A, G, wb, has_h, fit_seasonal, max_dh, max_seasonal, meter2rad, threshold, dates):
     """One block of unwrapped pairs fitted per pixel: float32 planes stacked as complex64.
 
-    b: (pair, y, x) phase; A: the design; wb: per-pair weight or None; dates: the pairs' date indices,
-    fit1d_pair_dates(). Returns (5, y, x) complex64: velocity, height, seasonal, coherence, rmse.
+    b: (pair, y, x) phase; A: the pair design; G: the per-date design (fit1d_date_design()); wb: per-pair weight or None;
+    dates: the pairs' date indices, fit1d_pair_dates(). Returns (5, y, x) complex64: velocity, height, seasonal, coherence,
+    rmse; the estimator is fit1d_pairs().
 
     coherence is the NETWORK temporal coherence of the pairs a pixel uses (fit1d_network_coherence()), not a function
     of the fitted model's residual: it does not depend on the temporal shape of the motion. rmse is the reported
@@ -5333,14 +5922,15 @@ def fit1d_pairs_planes(b, A, wb, has_h, fit_seasonal, max_dh, max_seasonal, mete
     a pixel below it is refused like one beyond a bound. A pixel refused
     by a bound or the threshold keeps its coherence and rmse; only velocity,
     height and seasonal are NaN. A pixel with no more weighted pairs than
-    parameters is NaN in all five planes.
+    parameters is NaN in all five planes. A pixel the cycle check of fit1d_pairs() leaves with no more kept pairs than
+    parameters keeps its coherence; its velocity, height, seasonal and rmse are NaN.
     """
     _mh = float(max_dh)
     _ms = float(max_seasonal)
     _dh_prior = meter2rad * _mh / 3.0 if has_h else None
     shp = b.shape[1:]
-    th, _, rms = fit1d_pairs(b, A, weight=wb, dh_prior=_dh_prior,
-                             dh_col=(1 if has_h else None))
+    th, rms = fit1d_pairs(b, A, dates, G, weight=wb, dh_prior=_dh_prior,
+                          dh_col=(1 if has_h else None))
     nanp = np.full(shp, np.nan, np.float32)
     vel = th[0].reshape(shp).astype(np.float32)
     hgt = th[1].reshape(shp).astype(np.float32) if has_h else nanp
@@ -5354,14 +5944,22 @@ def fit1d_pairs_planes(b, A, wb, has_h, fit_seasonal, max_dh, max_seasonal, mete
         # uses at max_seasonal=0
         sea = np.zeros(shp, np.complex64)
     rms = rms.reshape(shp).astype(np.float32)
-    # the network coherence on the pixels the fit solved (a refused one is NaN in every plane); the pairs a pixel
-    # uses are those of positive base weight, as in the fit
+    # the network coherence on every pixel with a fit to attempt, as fit1d_pairs() counts them: every pair finite and
+    # more pairs of positive base weight w0 = min(g, 0.999)^2 than parameters. A pixel the cycle check left with no more
+    # kept pairs than parameters keeps it (its velocity, height, seasonal and rmse are NaN); a pixel without a fit to
+    # attempt is NaN in every plane. The pairs a pixel uses are those of positive w0, as in the fit
     y2 = b.reshape(b.shape[0], -1)
-    solved = np.flatnonzero(np.isfinite(rms).ravel())
     use = None
+    if wb is None:
+        n_use = np.full(y2.shape[1], y2.shape[0])
+    else:
+        g2 = np.minimum(np.asarray(wb).reshape(b.shape[0], -1).astype(np.float64), 0.999)
+        pos = np.isfinite(g2) & (g2 > 0.0)
+        pos[pos] = g2[pos] * g2[pos] > 0.0
+        n_use = pos.sum(axis=0)
+    solved = np.flatnonzero(np.isfinite(y2).all(axis=0) & (n_use > A.shape[1]))
     if wb is not None:
-        w2 = np.asarray(wb).reshape(b.shape[0], -1)
-        use = (np.isfinite(w2) & (w2 > 0))[:, solved]
+        use = pos[:, solved]
     gam = np.full(y2.shape[1], np.nan)
     if solved.size:
         gam[solved] = fit1d_network_coherence(y2[:, solved], use, fit1d_pair_incidence(dates))
