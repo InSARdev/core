@@ -742,23 +742,67 @@ def download_jobs(n_jobs):
     return n_jobs
 
 
+def _listing(url, body):
+    """
+    The files that a folder listing links directly in its folder url (an HTML page of links, as an Apache or nginx
+    index page): (file name, URL) pairs in the order of the page. Sort links (a query), subfolders, the parent folder
+    and links to other hosts are left out.
+
+    Examples
+    --------
+    >>> _listing('http://host/data/', b'<a href="?C=N;O=D">Name</a><a href="/">Parent</a><a href="x.shp">x.shp</a><a href="sub/">sub/</a>')
+    [('x.shp', 'http://host/data/x.shp')]
+    """
+    import html
+    import re
+    from urllib.parse import urljoin, urlsplit, unquote
+
+    base = urlsplit(url)
+    folder = re.sub('/+', '/', base.path.rsplit('/', 1)[0] + '/')
+    found = []
+    for href in re.findall(r'''href\s*=\s*["']([^"']+)["']''', body.decode('utf-8', 'replace'), re.I):
+        target = urljoin(url, html.unescape(href))
+        part = urlsplit(target)
+        path = re.sub('/+', '/', part.path)
+        if part.netloc != base.netloc or part.query or path.endswith('/') or path.rsplit('/', 1)[0] + '/' != folder:
+            continue
+        name = unquote(path.rsplit('/', 1)[1])
+        if name not in (n for n, _ in found):
+            found.append((name, target))
+    return found
+
+
 def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, timeout=(10, 300),
              min_rate='100KB', min_rate_window: float = 60):
     """
-    Download url into the file dst, written as the body arrives (iter_body), so that the memory used is one
-    network read whatever the size of the file. The body is written under the temporary name dst + '.tmp' and renamed
-    to dst when complete (utils_files.write_atomic): an interrupted transfer leaves no file under dst.
+    Download url into the file dst, or the files that a URL template matches into the folder dst. In a template the
+    file name is a shell-style pattern (fnmatch.fnmatchcase, case-sensitive, with * or [...]; ? begins the query of a
+    URL and is no wildcard): 'https://host/path/name.*' is every file of the server's folder listing of
+    https://host/path/ named name.<anything>, each written to dst under its name.
 
-    A dst whose size reaches the Content-Length is kept; an incomplete one is removed and downloaded again. Every
-    failure that a retry can change, also a transfer slower than min_rate, restarts the download from its first
-    byte on a new connection, up to retries attempts; a failure that a retry cannot change (final()) raises at once.
+    Nothing is requested when the call's data is stored: the file dst for a URL, any file of dst that matches the
+    pattern for a template. The files of a call are written as their bodies arrive (iter_body), so that the memory used
+    is one network read whatever the size of a file, under their temporary names <file>.tmp, and renamed together once
+    every one is complete: one stored file means the whole set (when stored files and temporary files of the set are
+    found together, the renames were interrupted and are completed with no request), and a call over downloaded data
+    runs offline.
+
+    The temporary files of a pattern are kept when the call fails, and the next attempt or call continues them: a
+    request for the rest of a file from the size of its temporary file (HTTP Range), so that a file already complete
+    costs one request and no body, and a partial one its missing bytes only; a server that does not answer the range
+    restarts that file from its first byte. The temporary file of a URL is removed when the call fails, and each
+    attempt downloads the file from its first byte.
+
+    Every failure that a retry can change, also a transfer slower than min_rate, repeats the request (the folder
+    listing, or one file) on a new connection, up to retries attempts; a failure that a retry cannot change (final())
+    raises at once.
 
     Parameters
     ----------
     url : str
-        URL to download.
+        URL to download, or a URL template whose file name is a pattern.
     dst : str
-        The file to write; its folder is created when missing.
+        The file to write for a URL, the folder of the files for a template; a missing folder is created.
     retries : int, optional
         Number of attempts, the first one included; 0 makes one attempt, as 1 does (attempts()). Default 30.
     timeout_second : float, optional
@@ -771,45 +815,103 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
     min_rate_window : float, optional
         Seconds over which the rate is measured. Default 60.
 
+    Raises
+    ------
+    ValueError
+        For a template that matches no file of the folder listing.
+
     Examples
     --------
     >>> download('https://zenodo.org/api/records/4743058/files/ALOS_SM_131_7160_7180_20070115_20110313.he5/content', 'data/paper/ALOS_SM.he5')
+    >>> download('http://www.geosar-iridium.cs.ingv.it/InSAR_ground_displacement_time_series/Volcanoes/Campi_Flegrei/ERS/ASC/TS_INGV_ITA_ERS_1993_2002_TRE.*', 'data/ingv')
     """
     import os
     import time
     import requests
+    from fnmatch import fnmatchcase
     from tqdm.auto import tqdm
-    from .utils_files import write_atomic
 
-    downloaded = os.path.getsize(dst) if os.path.exists(dst) else 0
-    head = send(requests.head, url, allow_redirects=True, timeout=timeout)
-    expected = int(head.headers.get("content-length", 0))
-    #print ('downloaded', downloaded, 'expected', expected)
-    if downloaded and expected and downloaded >= expected:
-        print(f"{dst} is already fully downloaded.")
-        return
-    if os.path.exists(dst):
-        print(f'{dst} is incompletely downloaded, removing it.')
-        os.remove(dst)
-    if os.path.dirname(dst):
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-    n = attempts(retries)
-    for attempt in range(n):
-        try:
-            with send(requests.get, url, stream=True, timeout=timeout) as resp:
-                total = int(resp.headers.get('content-length', 0))
-                def write(tmp):
-                    with open(tmp, 'wb') as f, \
-                         tqdm(total=total, unit="B", unit_scale=True, unit_divisor=1024,
-                              desc=os.path.basename(dst)) as bar:
-                        for chunk in iter_body(resp, min_rate, min_rate_window, progress=bar.update):
-                            f.write(chunk)
-                write_atomic(dst, write)
+    folder_url, pattern = url.split('?', 1)[0].rsplit('/', 1)
+    template = any(c in pattern for c in '*[')
+    if not template:
+        if os.path.exists(dst):
+            print(f'{dst} is already fully downloaded.')
             return
-        except Exception as e:
-            stop = final(e)
-            print(f'ERROR: download attempt {attempt + 1}/{n} failed{" (not retried)" if stop else ""} '
-                  f'for {url}: {returned(e) or e}')
-            if stop or attempt + 1 == n:
-                raise
-            time.sleep(timeout_second)
+        missing = [(url, dst)]
+    else:
+        # a stored file of the set means the whole set: the files appear together, renamed once all are complete; its
+        # temporary files found beside it are complete files whose renames were interrupted
+        names = os.listdir(dst) if os.path.isdir(dst) else []
+        if any(fnmatchcase(f, pattern) for f in names if not f.endswith('.tmp')):
+            for f in names:
+                if f.endswith('.tmp') and fnmatchcase(f[:-len('.tmp')], pattern):
+                    os.replace(os.path.join(dst, f), os.path.join(dst, f[:-len('.tmp')]))
+            print(f'{os.path.join(dst, pattern)} is already fully downloaded.')
+            return
+        listing = fetch(folder_url + '/', retries=retries, timeout_second=timeout_second, timeout=timeout,
+                        min_rate=min_rate, min_rate_window=min_rate_window)
+        missing = [(u, os.path.join(dst, name)) for name, u in _listing(folder_url + '/', listing)
+                   if fnmatchcase(name, pattern)]
+        if not missing:
+            raise ValueError(f'download: no file of {folder_url}/ matches {pattern!r}')
+    for folder in {os.path.dirname(f) for _, f in missing} - {''}:
+        os.makedirs(folder, exist_ok=True)
+    def content_range(resp):
+        # (first byte, total size) of a Content-Range 'bytes a-b/total' or 'bytes */total'; None for a missing part
+        value = resp.headers.get('content-range', '').replace('bytes', '').strip()
+        span, _, total = value.partition('/')
+        first = span.split('-', 1)[0]
+        return (int(first) if first.isdigit() else None, int(total) if total.isdigit() else None)
+
+    n = attempts(retries)
+    for u, f in missing:
+        tmp = f + '.tmp'
+        try:
+            for attempt in range(n):
+                try:
+                    # a pattern download continues its temporary file; a URL is downloaded from its first byte
+                    have = os.path.getsize(tmp) if template and os.path.exists(tmp) else 0
+                    headers = {'Range': f'bytes={have}-'} if have else None
+                    with send(requests.get, u, headers=headers, stream=True, timeout=timeout, check=False) as resp:
+                        length = int(resp.headers.get('content-length', -1))
+                        first, total = content_range(resp)
+                        if have and resp.status_code == 416 and total is None:
+                            # a 416 without the size of the file (as Apache answers it): the size from the answer
+                            # for the last byte of the temporary file
+                            with send(requests.get, u, headers={'Range': f'bytes={have - 1}-'}, stream=True,
+                                      timeout=timeout, check=False) as last:
+                                total = content_range(last)[1] if last.status_code == 206 else None
+                        # the temporary file is the whole file: nothing after its last byte, or a range ignored by
+                        # the server with the length of the file
+                        if have and ((resp.status_code == 416 and total == have)
+                                     or (resp.status_code == 200 and length == have)):
+                            break
+                        # a temporary file that is not the start of this file (longer than the file, or a range
+                        # answered from another byte): removed, the next attempt downloads the file from its first byte
+                        if have and (resp.status_code == 416 or (resp.status_code == 206 and first != have)):
+                            os.remove(tmp)
+                            raise IOError(f'{u}: the answer to the range from byte {have} is {resp.status_code} '
+                                          f'{resp.headers.get("content-range")}')
+                        raise_for_status(resp, u)
+                        done = have if resp.status_code == 206 else 0
+                        with open(tmp, 'ab' if done else 'wb') as out, \
+                             tqdm(total=done + max(length, 0), initial=done, unit="B", unit_scale=True,
+                                  unit_divisor=1024, desc=os.path.basename(f)) as bar:
+                            for chunk in iter_body(resp, min_rate, min_rate_window, progress=bar.update):
+                                out.write(chunk)
+                    break
+                except Exception as e:
+                    stop = final(e)
+                    print(f'ERROR: download attempt {attempt + 1}/{n} failed{" (not retried)" if stop else ""} '
+                          f'for {u}: {returned(e) or e}')
+                    if stop or attempt + 1 == n:
+                        raise
+                    time.sleep(timeout_second)
+        except BaseException:
+            # a URL leaves no temporary file; the temporary files of a pattern are kept for the next call
+            if not template and os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+    # every file of the call is complete: the set appears at once
+    for _, f in missing:
+        os.replace(f + '.tmp', f)
