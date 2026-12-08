@@ -9,7 +9,7 @@
 # ----------------------------------------------------------------------------
 """
 Envisat ASAR IMS (.N1) and ERS-1 / ERS-2 SAR IMS (.E1 / .E2) crops as insardev_toolkit `ESA.download` stores them: one file per date
-(`<folder>/<code>.<N1|E1|E2>`, the code `ENV|ER1|ER2_<track>_<frame>_<swath>_<yyyymmdd>_<pol>`, `ESA._code` and `ESA._path`).
+(`<folder>/<code>.<N1|E1|E2>`, the code `ENV|ER1|ER2_<track>_<frame>_<swath>_<yyyymmdd>_<pol>`, the scene index's code and `ESA._path`).
 
 A crop is the product's lines i..j in the Envisat format with its header rewritten for them and the precise orbit embedded as a 19th
 data set after MDS1 (`insardev_toolkit.utils_envisat`, module docstring). The readers here open the file by path and read only what
@@ -45,7 +45,7 @@ from insardev_toolkit.utils_envisat import MAIN_PARAMS, RECORD_HEADER
 from .utils_alos2 import SOL
 
 # the file name: platform prefix, track (3 digits on the 35-day grids, else a phase letter and 4 digits), frame, swath, date,
-# polarization, and the suffix of the platform (ESA._code, ESA._path)
+# polarization, and the suffix of the platform (the scene index's code, ESA._path)
 ESA_NAME = re.compile(r'^(ENV|ER1|ER2)_(\d{3}|[0-9A-Z]\d{4})_(\d{4})_(IS[1-7])_(\d{8})_(HH|HV|VH|VV)\.(N1|E1|E2)$')
 # the suffix of each platform prefix, and GMTSAR's SC_identity of the suffix (envi_slc_decode.c: .N1 6, .E1 1, .E2 2)
 ESA_SUFFIX = {'ENV': 'N1', 'ER1': 'E1', 'ER2': 'E2'}

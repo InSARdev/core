@@ -13,6 +13,14 @@ ESA: search and cropped download of Envisat ASAR and ERS-1 / ERS-2 Image Mode SL
 
 Facts for a future switch of source or reader (the reports are in session/patches/esa_alos1/reports):
 
+The scene index (session/patches/esa_alos1/index): ESA.search and ESA.download read the static scene index of the orbit
+repository (https://ersorbits.insar.dev/, <MISSION>/scenes/; its README, section "Scene index"), built from ESA's catalogue and the
+precise orbits: every archive record that the orbits place, with its code and its footprint over the lines of its delivered
+product. They send no catalogue query and run no orbit model or naming: the catalogue's filter, the naming and the footprints
+are the index build's (ERSorbits build_scenes.py); ESA.search only chooses among the overlapping scenes of one orbit (_choose).
+ESA.download takes the codes of the search's rows as given, a code's row from its
+band file, and a productId's row from the band files of its orbit's track (the naming rule's track count and constant, _GRIDS).
+
 The two kinds of catalogue records (SO-Cat):
 - ARCHIVE records: ESA's catalogue of its archive, one record per 15 s scene of every acquisition, complete. ESA.search lists
   them and ESA.download requests them by their productId: ESA processes an archive record's scene on request with its current
@@ -25,17 +33,24 @@ The two kinds of catalogue records (SO-Cat):
 The selection by archive spans: ESA delivers L1 as fixed standard scenes processed on request, with "an overlap between
 scenes ... added" (ESA OTF user manual v2.5): the delivered 18 s scene of an archive record is its 15 s span, 1.5 s before and
 2.5 s after (U2a; an ERS extra record is served as kind A [b - 0.998, b + 16.997] or kind B [b - 1.498, e + 0.996] around its
-acquisition b..e, U2c Q3). ESA.search selects the scenes that reach the AOI by their archive spans alone (the catalogue span of
-a regular record, the acquisition of an extra record), never by the delivered overlap: the same slots serve the AOI on every
-date, and no neighbour is listed for the overlap only. The archive spans tile the track except at data-take changes and missing
-records: on 323 of 5,840 cached dates the listed spans leave 0.02-3.58 s of the AOI's time window (U2bD3_report.md,
-U2bD3_verify.md), which the delivered overlap of the listed scenes covers. At the end of a data take ESA's delivered scene ends with
-the acquisition (measured: 0.023 s before the catalogue end, orbit 40149), so there no scene holds the missing part. The crop of a listed scene
-keeps every line of its delivered scene that holds the AOI, the overlap included.
+acquisition b..e, U2c Q3). The catalogue selection of the library before the scene index (ESA.search and ESA.download until
+2026-11-27) selected the scenes that reach the AOI by their archive spans alone (the catalogue span of a regular record, the
+acquisition of an extra record), never by the delivered overlap: the same slots served the AOI on every date, and no neighbour
+was listed for the overlap only. The archive spans tile the track except at data-take changes and missing records: on 323 of
+5,840 cached dates the listed spans left 0.02-3.58 s of the AOI's time window (U2bD3_report.md, U2bD3_verify.md), which the
+delivered overlap of the listed scenes covered. At the end of a data take ESA's delivered scene ends with the acquisition
+(measured: 0.023 s before the catalogue end, orbit 40149), so there no scene holds the missing part. The scene index's footprints
+reproduce ESA's delivered lines (2026-12-08, 863 product headers: the sensing window [begin - 1.5 s, end + 2.5 s] inside a data
+take, about begin - 0.9 s and end + 1.0 to 1.4 s at its ends, less a focusing margin of about 0.3 s per end; ERSorbits README
+"Footprints"), and ESA.search lists per orbit only the scenes that add a part of the AOI to the ones listed before them, the
+regular scenes first (_choose): on the notebooks' four searches one scene per date (the rebuilt index, 2026-12-09: Campi Flegrei
+ERS ascending 46 and descending 53, Yazd Envisat ascending 17 and descending 23). The crop of a scene keeps every line of its
+delivered scene that holds the AOI, the overlap included.
 
 Sources and access (measured 2026-11-23):
-- ESA's (A)SAR service (esar-ds.eo.esa.int): the SO-Cat catalogue is public, with no login; the products are served by their
-  archive record IDs (the 15 s records ESA.search lists) to an ESA EO Sign In account (SAML sign-in). The first request of a
+- ESA's (A)SAR service (esar-ds.eo.esa.int): the SO-Cat catalogue is public, with no login (the scene index's build reads it;
+  the library does not); the products are served by their archive record IDs (the 15 s records ESA.search lists) to an ESA EO
+  Sign In account (SAML sign-in). The first request of a
   product not yet processed answers HTTP 202 with Retry-After while ESA processes it on request (1.7-17 min; the ERS extra
   records 2-3 min), then 206 to Range requests. ESA drops kept-alive connections: every request sends Connection: close
   (PLAN.md, the measured ESA facts). The OTF user manual v2.5 limits a standard account to 20 L1 scenes per day and
@@ -50,11 +65,12 @@ Sources and access (measured 2026-11-23):
   requests, 2026-11-25..26) with no refusal; their 202 waits had medians of 3-10 min. With ESA(username, password) the downloads sign in to ESA
   directly, as before the proxy.
 - ESA processes every product requested: ESA.download first reads the scene's precise orbit (ersorbits.insar.dev, no ESA
-  request) and skips, with no request, a scene whose orbit is refused or whose delivered scene the bbox misses in time or in
-  the swath's range (_precheck; U2bD4_report.md). ESA.search itself reads no orbit: its selection is the nominal model's.
-- No ESA module reads ~/.netrc: the catalogue queries, the orbit reads and the downloads go through sessions that never look
-  it up (utils_esa_orbit._NetrcFreeSession); the account of the direct downloads is the one given to ESA(username, password),
-  and the proxy route sends none.
+  request) and skips, with no request, a scene whose orbit is refused or whose footprint in the scene index misses the bbox
+  (_precheck). ESA.search itself reads no orbit: it reads the scene index of the same repository, whose footprints the orbits
+  gave.
+- No ESA module reads ~/.netrc: the orbit and scene index reads and the downloads go through sessions that never look it up
+  (utils_esa_orbit._NetrcFreeSession); the account of the direct downloads is the one given to ESA(username, password), and the
+  proxy route sends none.
 - CDSE lists ASA_IMS_1P only offline (Online false, no size, no S3 path) and no ERS SLC (PLAN.md, U2e_report.md).
 - ASF took ERS-1 and ERS-2 out of its search and download tools on 2026-10-01; its files still answer a direct URL with an
   Earthdata login, but nothing lists them (U2d_report.md, U2e_report.md).
@@ -76,21 +92,19 @@ from .progressbar_joblib import progressbar_joblib
 from .utils_esa_orbit import _NetrcFreeSession
 import re
 
-# ESA (A)SAR Online Dissemination: the public catalogue (SO-Cat, no login)
-_SOCAT_URL = 'https://esar-ds.eo.esa.int/socat/{}/search'
-# the largest catalogue answer read, in bytes: a longer one is asked again for half the time window
-_SOCAT_LIMIT = 64 * 1024 * 1024
-# the mission spans of the two collections, the search's time window when startTime or stopTime is None
-_SOCAT_SPAN = {'ASA_IMS_1P': ('2002-03-01', '2012-05-01'), 'SAR_IMS_1P': ('1991-07-01', '2011-08-01')}
-# the bbox query is widened by this many degrees of latitude (longitude scaled by the latitude): the records of the
-# neighbouring grid slots, whose archive spans may meet the AOI's window within its margin (_FRAME_MARGIN), are in the answer
-# (the width was set for the delivered 18 s scenes, which reach 2.5 s, 17 km, beyond the archive span: a margin now)
-_SOCAT_WIDEN = 0.3
-# the ERS collection's query is widened by this many degrees of latitude instead: the catalogue footprint of an extra record is
-# trimmed at the start of the record (measured on the cached records: the served span of 0.3 % of the extra records reaches
-# more than 1.2 degree beyond their footprint, 0.9 % beyond 1.0, 45 % beyond 0.3; the acquisition lies inside the served span),
-# and an extra record covers the AOI by its acquisition
-_SOCAT_WIDEN_ERS = 1.2
+# the scene index of ESA.search and ESA.download: the folder <MISSION>/scenes/ of the orbit repository (utils_esa_orbit.BASE_URL,
+# https://ersorbits.insar.dev/; its README, section "Scene index"), 5 x 5 degree tile files and track band files of 180 frames.
+# The largest file read, in bytes (the committed index of 2026-11-27: tiles at most 136,811 bytes, band files at most
+# 1,696,402), and the attempts of each read, the first included, and the seconds between them (as the catalogue queries had)
+_INDEX_LIMIT = 16 * 1024 * 1024
+_INDEX_RETRIES = 30
+_INDEX_WAIT = 3.0
+# the index files read in this process: path -> bytes, or None for a file not served (HTTP 404, an empty tile)
+_INDEX_CACHE = {}
+# the band files of a track: 180 x (frame // 180) for the frames 0..7199 of an orbit (README "Layout and file formats"); a
+# scene moved across the ascending node (README "Names") lies in the last band of the previous orbit's track or the first band
+# of the next orbit's track
+_BANDS = tuple(range(0, 7200, 180))
 
 # the products of the ESA (A)SAR Online Dissemination service (collection, productId, extension) and its EO Sign In pages
 _OADS_URL = 'https://esar-ds.eo.esa.int/oads/data/{}/{}{}'
@@ -125,43 +139,23 @@ _RETRY_MIN = 30
 # with three (the full products of the same day: 0.44-0.54 MB/s, one at a time); more were not measured. The 202 processing
 # runs on ESA's side, so parallel requests overlap it as well.
 _JOBS = 3
-# the delivered scene of a listed scene, seconds from its catalogue begin, before the product is requested (_precheck): the
-# delivered 18 s scene of a regular record is its 15 s archive span 1.5 s before and 2.5 s after (U2a), and an archive span
-# lasts at most 15.1 s (_archive_record), so it ends at most 17.6 s after the begin; an ERS extra record is served as kind A
-# [b - 0.998, b + 16.997] or kind B [b - 1.498, e + 0.996] (U2c Q3), inside the same bounds. Measured on the 15 served
-# products whose requested archive ID is cached (U2bD4_report.md): MPH SENSING_START -1.500..+0.001 s and SENSING_STOP
-# +16.086..+17.592 s from the catalogue begin; the bounds hold 0.1 s more on each side
-_DELIVERED = (-1.6, 17.7)
-# the swath of each satellite and swath name: the look angles of its near and far edge, degrees off the geodetic nadir at the
-# satellite, on the WGS84 ellipsoid (the antenna's elevation beams are fixed to the platform; the slant range of an edge moves
-# with the orbit's height, so the edges are kept as angles and turned into slant ranges at each scene, _swath_ranges).
-# Envisat: ESA, "Impact of the Envisat Mission Extension on SAR data" v1.0 (2010-10-12), Table 1 (the Image Mode swaths at
-# the ascending node: swath width, near ground range, near slant range; the beams are those of the earlier phases, its
-# section 5). The look angles are derived at the altitude the table itself implies, not the 782.4 km of its section 4 (the
-# orbit's mean altitude): on a sphere of radius a = 6378.137 km with the satellite at a + H, the near slant range R and the
-# near ground range g of a swath satisfy R^2 = (a + H)^2 + a^2 - 2 (a + H) a cos(g / a), which gives H = 769.66..769.67 km
-# for each of the 7 swaths (the semi-major axis 7142.047 km of its section 4 is 763.9 km above the sphere, and the orbit's
-# radius at the node differs from it by at most a e = 8.3 km). At that height the near slant range gives the same near look angle as the near ground
-# range (to 0.01 degree), the far look angle is that of g + swath width: asin(a sin(g / a) / R), and the table's mid
-# elevation angle is reproduced within 0.40 degree (IS1) to 0.02 degree (IS7). The 5 cached Envisat IS2 headers (39.7-40.6 N,
-# 2007-2008, phase 2) have near 16.50..16.57 and far 23.13..23.16 degrees: 0.05-0.12 degree inside the table's 16.62 and
-# 23.19. The other swaths have no cached header. ERS (IS2 only): the 13 cached ERS-1 and ERS-2 headers of 1993-2008 at
-# 40.3-41.2 N: near 16.53..17.23, far 22.91..23.38 degrees (12 of them start at 17.12..17.23; the 2008 ERS-2 product of
-# track 36 starts 3.4 km nearer, U2c_report_final.md). The headers' look angles: their GEOLOCATION GRID tie points of the
-# first and last samples against the precise orbit (session/patches/esa_alos1 U2bD4_report.md)
-_SWATH_LOOK = {'ENVISAT': {'IS1': (12.57, 19.87), 'IS2': (16.62, 23.19), 'IS3': (22.82, 27.52), 'IS4': (27.17, 31.74),
-                           'IS5': (31.32, 34.32), 'IS6': (33.87, 37.15), 'IS7': (36.93, 39.24)},
-               'ERS-1': {'IS2': (16.53, 23.38)}, 'ERS-2': {'IS2': (16.53, 23.38)}}
-# the swath edges are widened by this many degrees of look angle on each side (about 8 km on the ground at 20 degrees). It
-# covers the 0.12 degree by which the 5 Envisat IS2 headers differ from the table's edges, and a difference of the same
-# size for the swaths without a header (not measured); the ERS edges are the widest measured, so the margin lies beyond them
-_SWATH_MARGIN = 0.5
+# ESA's sensing window of a product inside a data take, seconds from the row's begin and from its end: [begin - 1.5 s, end +
+# 2.5 s] (ERSorbits README "Footprints"), the span of the precise orbit read before the product is requested (_precheck), for
+# every kind of row
+_WINDOW = (-1.5, 2.5)
+# the longest span of a row of the scene index, seconds (README "The catalogue": records longer than 15.1 s are left out): the end
+# of a scene given without its row's end (_precheck)
+_SPAN_MAX = 15.1
 # the heights of the AOI in the checks before a request, as the crop takes them (utils_envisat.aoi_window), metres
 _HEIGHTS = (-500.0, 9000.0)
 # the smallest crop of a bbox, in lines and in range samples: a smaller block is practically an empty crop, a header only, and
 # cannot be processed (the user, 2026-11-26: "we have to set some minimal block say 512x512px"; "so user can search by any
 # block - but cannot download crops less than 512px"). ESA.search keeps no minimum
 _MIN_CROP_PIXELS = 512
+# the narrowest part of the AOI, metres, that a scene must add to the scenes of its orbit listed before it to be listed
+# (_choose): the accuracy of the index footprints (ERSorbits README "Footprints": the stored outline lies within
+# 500 m of the predicted one), below which an added strip is the outlines' own error
+_ADD_WIDTH = 500.0
 # the largest PRF (Hz) of each satellite and swath, for the bbox's own extent in lines before a request (_precheck): the
 # largest PRF gives the most lines, so a bbox is refused only when it is too small on every scene of its swath. Envisat: the
 # largest over the two phases (2 and 3) of the 437 headers decoded by IDX0h (session/patches/esa_alos1/scratch/IDX0h_verify/
@@ -179,15 +173,9 @@ _RANGE_RATE = {'ENVISAT': 19207680.0, 'ERS-1': 18962468.0, 'ERS-2': 18962468.0}
 # it stopped. ESA served 22-45 KB/s per connection for minutes on 2026-11-23 (U2b-D2: a 50 KB/s floor cut one transfer 7
 # times, each new connection as slow), so the floor only catches a stalled connection
 _MIN_RATE = '10KB'
-# a file found by skip_exist without a request: the served scene of the ID (its MPH ABS_ORBIT, and its SENSING_START
-# within this window of the ID's start, seconds; measured -0.81, -1.24, -1.31 s on the three served products of
-# U2b-D2, the served scenes start 1.0-1.5 s before the catalogue's, U2a and U2c; the next scene of the orbit starts 15 s
-# later, an off-grid one at least 4 s)
-_SKIP_MATCH = (-3.0, 1.0)
 
 # platform names of ESA.search, and the satellites each one means
 _PLATFORMS = {'ENVISAT': ('ENVISAT',), 'ERS-1': ('ERS-1',), 'ERS-2': ('ERS-2',), 'ERS': ('ERS-1', 'ERS-2')}
-_COLLECTION = {'ENVISAT': 'ASA_IMS_1P', 'ERS-1': 'SAR_IMS_1P', 'ERS-2': 'SAR_IMS_1P'}
 # code prefix and file extension per satellite, and the satellite of a code prefix
 _PREFIX = {'ENVISAT': 'ENV', 'ERS-1': 'ER1', 'ERS-2': 'ER2'}
 _EXTENSION = {'ENV': '.N1', 'ER1': '.E1', 'ER2': '.E2'}
@@ -195,33 +183,23 @@ _SATELLITE = {prefix: satellite for satellite, prefix in _PREFIX.items()}
 _SWATHS = ('IS1', 'IS2', 'IS3', 'IS4', 'IS5', 'IS6', 'IS7')
 _POLARIZATIONS = ('HH', 'HV', 'VH', 'VV')
 
-# orbit grids per (satellite, missionPhase) (session/patches/esa_alos1 U2a Q1 and Q7): the repeat period T = cycle / orbits,
-# the node longitude of track 1 lam1 (degrees; None where it is not measured) and whether it is a 35-day grid (a 3-digit track
-# field in the code; the other grids carry the phase letter before a 4-digit track)
-_DAY = 86400.0
-_T35, _T3, _T168, _T30 = 35 * _DAY / 501, 3 * _DAY / 43, 168 * _DAY / 2411, 30 * _DAY / 431
+# the mission phases per (satellite, missionPhase): the track count N and the track constant c of rule U (ERSorbits README
+# "Names", PHASES of its build_scenes.py: the track of an orbit is (orbit - c - 1) mod N + 1), and whether it is a 35-day grid (a
+# 3-digit track field in the code; the other phases carry the phase letter before a 4-digit track). ERS-1 phases R, E and F
+# (the roll-tilt campaign of 1992-04 and the 168-day phases) and ERS-2 phase X (the transition of 2011-02), without repeat
+# passes, are not in the scene index (README "The catalogue", SKIP of build_scenes.py): no N and c
 _GRIDS = {
-    ('ENVISAT', '2'): (_T35, 0.204, True), ('ENVISAT', '3'): (_T30, None, False),
-    ('ERS-1', 'R'): (_T35, 0.204, True), ('ERS-1', 'C'): (_T35, 0.204, True), ('ERS-1', 'G'): (_T35, 0.204, True),
-    ('ERS-1', 'A'): (_T3, 7.84, False), ('ERS-1', 'B'): (_T3, 5.96, False), ('ERS-1', 'D'): (_T3, 5.98, False),
-    ('ERS-1', 'E'): (_T168, 0.21, False), ('ERS-1', 'F'): (_T168, 0.25, False),
-    ('ERS-2', 'A'): (_T35, 0.204, True), ('ERS-2', 'B'): (_T3, None, False),
+    ('ENVISAT', '2'): (501, 54, True), ('ENVISAT', '3'): (431, 18, False),
+    ('ERS-1', 'R'): (None, None, True), ('ERS-1', 'C'): (501, 145, True), ('ERS-1', 'G'): (501, 489, True),
+    ('ERS-1', 'A'): (43, 11, False), ('ERS-1', 'B'): (43, 11, False), ('ERS-1', 'D'): (43, 42, False),
+    ('ERS-1', 'E'): (None, None, False), ('ERS-1', 'F'): (None, None, False),
+    ('ERS-2', 'A'): (501, 355, True), ('ERS-2', 'B'): (43, 30, False), ('ERS-2', 'X'): (None, None, False),
 }
-# nominal circular orbits (semi-major axis m, inclination deg) and the fitted correction of the zero-Doppler frame to the
-# catalogue's time from the ascending node, in frames: c0 + c1 (1 - cos u) + c2 sin u (U2a Q1, fitted on 2,412 Envisat records)
-_ORBIT = {'ENVISAT': (7159.5e3, 98.55), 'ERS-1': (7153.1e3, 98.52), 'ERS-2': (7153.1e3, 98.52)}
-_FRAME_FIT = (-0.389, 2.276, 1.026)
-_EARTH_RATE = 2 * 3.141592653589793 / 86164.0905
-_SUN_RATE = 2 * 3.141592653589793 / (365.2422 * _DAY)
-# the kinds of an ERS extra record (U2c Q3, measured on 8 products; ESA serves the two kinds, the others not as a scene) are
-# told apart by (begin - the catalogue's start time from the node) less the orbit's node time: 1 s for A, 0 for B
-_KIND_TOLERANCE = 0.05
-# margin of the AOI's time window, in frames: the model frame less the AOI's zero-Doppler frame from the precise orbit is
-# Envisat -1.27..+2.37 (p05 -0.93, p95 1.58; 2 of 146 beyond the 2-frame margin, inside the delivered overlap), ERS-1 phases C
-# and G -0.11..+0.78, ERS-2 -0.18..+0.73, ERS-1 phases A, B, D, E, F +0.10..+1.19 (FABLE_ESA_review.md F6, its b4_model.py)
-_FRAME_MARGIN = 2.0
-# a regular record starts on its grid when its start frame lies this close to a multiple of 18 frames (ERS: within 0.048)
-_ON_GRID = 0.25
+# the first date of ERS-1's 35-day phase C, YYYYMMDD: an ERS-1 code with a 3-digit track field dated earlier is of phase R, the
+# roll-tilt campaign (its 3-digit track field is that of the 35-day grids; the 3-day phases A and B before it carry their
+# letter). Measured: the earliest such code of the committed scene index (ERSorbits b681618a7, ERS1/scenes/tracks/<3 digits>/)
+# is of 1992-04-14; the catalogue's phase R records lie on 1992-04-02..13 and its phase C ones from 1992-04-14 on (the dump of 2026-11-25)
+_ERS1_PHASE_C = '19920414'
 
 _ID = re.compile(r'^(?P<collection>ASA_IMS_1P|SAR_IMS_1P)(?P<centre>N[A-Z0-9]{3}|REOD)(?P<date>\d{8})_(?P<time>\d{6})_'
                  r'(?P<duration>\d{8})(?P<phase>[0-9A-Z])(?P<cycle>\d{3})_(?P<track>\d{5})_(?P<orbit>\d{5})_(?P<counter>\d{4})$')
@@ -294,801 +272,86 @@ def _epoch(text):
     return value.timestamp()
 
 
-def _socat_page(collection, bbox, start, stop):
+def _index_get(session, path):
     """
-    One SO-Cat request: the records of a collection whose footprint meets a bbox and whose acquisition begins in [start, stop].
-
-    POST with Connection: close (the service drops kept-alive connections, PLAN.md) through a session that never reads
-    ~/.netrc (utils_esa_orbit._NetrcFreeSession); the answer is read through a capped stream and its
-    row count is checked against the X-ESA-SOCat-Record-Count header. The service returns every record at once: pageCount and
-    the page arguments change nothing (measured 2026-11-23), so the search splits long time windows itself (_socat).
+    One file of the scene index by HTTPS GET from the orbit repository (utils_esa_orbit.BASE_URL, https://ersorbits.insar.dev/),
+    with the toolkit's retries and timeouts (utils_esa_orbit._fetch: _INDEX_RETRIES attempts _INDEX_WAIT seconds apart, a
+    failure that a retry cannot change at once; read at most _INDEX_LIMIT bytes).
 
     Parameters
     ----------
-    collection : str
-        'ASA_IMS_1P' or 'SAR_IMS_1P'.
-    bbox : tuple of float
-        (minlon, minlat, maxlon, maxlat).
-    start, stop : str
-        Dates 'YYYY-MM-DD'.
+    session : requests.Session
+        The session (ESA.search opens a utils_esa_orbit._NetrcFreeSession, which never reads ~/.netrc).
+    path : str
+        The file, relative to the repository root, such as 'ENVISAT/scenes/tiles/N40E010.csv'.
 
     Returns
     -------
-    list of dict
-        The records, column name to text.
+    bytes or None
+        The body; None for a file the repository does not serve (HTTP 404 or 410): a tile without scenes.
 
     Raises
     ------
-    IOError
-        An answer longer than _SOCAT_LIMIT, or with another row count than its header.
+    Exception
+        The last failure of the read (HTTP.final, HTTP.attempts).
 
     Examples
     --------
-    >>> _socat_page('ASA_IMS_1P', (14.0, 40.7, 14.2, 40.9), '2008-01-01', '2008-02-01')
+    >>> _index_get(_NetrcFreeSession(), 'ENVISAT/scenes/tiles/N40E010.csv')[:12]
+    b'track,frame,'
     """
-    from .HTTP import send, read_body
-    data = {'service': 'SimpleOnlineCatalogue', 'version': '1.2', 'request': 'search', 'format': 'text/tab-separated-values',
-            'query.footprint.minlon': f'{bbox[0]:.6f}', 'query.footprint.minlat': f'{bbox[1]:.6f}',
-            'query.footprint.maxlon': f'{bbox[2]:.6f}', 'query.footprint.maxlat': f'{bbox[3]:.6f}',
-            'query.beginAcquisition.start': start, 'query.beginAcquisition.stop': stop}
-    headers = {'Connection': 'close', 'User-Agent': 'insardev-toolkit'}
-    with _NetrcFreeSession() as session:
-        with send(session.post, _SOCAT_URL.format(collection), data=data, stream=True, timeout=(30, 300),
-                  headers=headers) as response:
-            body = read_body(response, limit=_SOCAT_LIMIT)
-            count = response.headers.get('X-ESA-SOCat-Record-Count')
-    lines = [line for line in body.decode('utf-8', 'replace').splitlines() if line.strip()]
-    if not lines:
-        rows = []
-    else:
-        header = lines[0].split('\t')
-        rows = [dict(zip(header, line.split('\t'))) for line in lines[1:]]
-    if count is not None and int(count) != len(rows):
-        raise IOError(f'SO-Cat answer of {len(rows)} rows, its header counts {count}')
-    return rows
-
-
-def _socat(collection, bbox, start, stop, retries=30, timeout_second=3):
-    """
-    The records of a collection over a bbox and time window, by one SO-Cat request per calendar year, each retried; a year
-    whose answer exceeds the read limit is asked again in two halves. Records listed twice are kept once (by productId).
-
-    Parameters
-    ----------
-    collection : str
-        'ASA_IMS_1P' or 'SAR_IMS_1P'.
-    bbox : tuple of float
-        (minlon, minlat, maxlon, maxlat).
-    start, stop : str
-        Dates 'YYYY-MM-DD'. SO-Cat includes the stop day (the window 2008-01-15..2008-01-16 returns the records of
-        2008-01-16, FABLE_ESA_review.md F6), so the yearly windows share their end days; a record listed twice is kept once,
-        and the caller filters the times. start equal to stop sends no request.
-    retries : int, optional
-        Attempts per request, the first one included (HTTP.attempts). Default 30.
-    timeout_second : float, optional
-        Seconds between attempts. Default 3.
-
-    Returns
-    -------
-    list of dict
-
-    Examples
-    --------
-    >>> _socat('SAR_IMS_1P', (14.0, 40.7, 14.2, 40.9), '1996-01-01', '1997-01-01')
-    """
-    import time
-    from datetime import date, timedelta
-    from .HTTP import final, attempts
-    first, last = date.fromisoformat(start), date.fromisoformat(stop)
-    windows = []
-    while first < last:
-        end = min(date(first.year + 1, 1, 1), last)
-        windows.append((first, end))
-        first = end
-    records = {}
-    while windows:
-        a, b = windows.pop(0)
-        n = attempts(retries)
-        for attempt in range(n):
-            try:
-                rows = _socat_page(collection, bbox, a.isoformat(), b.isoformat())
-                break
-            except IOError as e:
-                if 'longer than' in str(e) and (b - a).days > 1:
-                    middle = a + timedelta(days=(b - a).days // 2)
-                    windows[:0] = [(a, middle), (middle, b)]
-                    rows = None
-                    break
-                error = e
-            except Exception as e:
-                error = e
-            stop_now = final(error)
-            print(f'ESA catalogue search attempt {attempt + 1} failed{" (not retried)" if stop_now else ""}: {error}')
-            if stop_now or attempt + 1 == n:
-                raise error
-            time.sleep(timeout_second)
-        for row in rows or []:
-            records.setdefault(row.get('productId', ''), row)
-    records.pop('', None)
-    return list(records.values())
-
-
-def _delivery_record(row):
-    """
-    Whether a catalogue record is a delivery record by its number formats: one of the records ESA created in 2025 for the
-    copies it delivered on request (the 18 s scenes and the short scenes of the same orbits), partial and duplicating archive
-    scenes. Its orbitNumber is zero-padded to 6 digits ('023029') and its wrsLongitudeGrid to 4 digits ('0129'), or its
-    productId has the centre field REOD ('SAR_IMS_1PREOD20110505_...'; 1,271 ERS and 217 Envisat records of the cached
-    catalogue, all created in 2025 and mostly 28-30 s long). The archive records have none of these (their orbit numbers have
-    at most 5 digits and no leading zero, and the 4-digit tracks of the ERS-1 168-day phases E and F, such as '1672', have no
-    leading zero either). Not every delivery record has a format mark: 7 of the cached catalogue (ERS-2 orbit 11061 of
-    1997-06-01, created in 2025-09, 16-18 s) have none; the second mark, the orbit's node time (_node_marked), finds them.
-
-    Parameters
-    ----------
-    row : dict
-        A SO-Cat record.
-
-    Returns
-    -------
-    bool
-
-    Examples
-    --------
-    >>> _delivery_record({'orbitNumber': '023029', 'wrsLongitudeGrid': '0129'})
-    True
-    >>> _delivery_record({'orbitNumber': '83866', 'wrsLongitudeGrid': '29', 'productId': 'SAR_IMS_1PREOD20110505_211439_00000028B189_00029_83866_0000'})
-    True
-    >>> _delivery_record({'orbitNumber': '16593', 'wrsLongitudeGrid': '1672', 'productId': 'SAR_IMS_1PNESA19940503_211738_00000015E012_01672_16593_0000'})
-    False
-    """
-    track = row['wrsLongitudeGrid']
-    return (row['orbitNumber'].startswith('0') or (len(track) >= 4 and track.startswith('0'))
-            or row.get('productId', '')[10:14] == 'REOD')
-
-
-def _archive_record(row):
-    """
-    Whether a catalogue record is an archive record of a scene: a record in the archive's format (not a delivery record,
-    _delivery_record), whose productId has a duration field of at most '00000015' and whose acquisition lasts at most 15.1 s (a
-    shorter scene ends a data take: the Envisat records of 13 s are legitimate scenes). The delivery records, the 18 s scenes
-    and short scenes inside them (36 ERS records of 3-15 s pass the duration rule), are never listed. The year of the record
-    plays no part: 1,278 ERS and 217 Envisat records in the archive's format updated in 2025 last 16-30 s and fail the duration
-    rule.
-
-    Parameters
-    ----------
-    row : dict
-        A SO-Cat record.
-
-    Returns
-    -------
-    bool
-
-    Examples
-    --------
-    >>> _archive_record({'productId': 'SAR_IMS_1PNESA19960227_211738_00000015G154_00129_24165_0000', 'orbitNumber': '24165',
-    ...                  'wrsLongitudeGrid': '129',
-    ...                  'beginAcquisition': '1996-02-27T21:17:38.000Z', 'endAcquisition': '1996-02-27T21:17:53.090Z'})
-    True
-    """
-    if _delivery_record(row):
-        return False
+    from . import HTTP
+    from .utils_esa_orbit import BASE_URL, _fetch
     try:
-        field = int(row['productId'][30:38])
-    except ValueError:
-        return False
-    duration = _epoch(row['endAcquisition']) - _epoch(row['beginAcquisition'])
-    return field <= 15 and duration <= 15.1
-
-
-def _span_matches(row):
-    """
-    Whether the time from the ascending node of a record spans its acquisition (completion - start = end - begin within 0.05 s):
-    true for a regular scene, false for an ERS extra record (1 s longer).
-
-    Parameters
-    ----------
-    row : dict
-        A SO-Cat record.
-
-    Returns
-    -------
-    bool or None
-        None for a record without readable times from the node.
-
-    Examples
-    --------
-    >>> _span_matches({'startTimeFromAscendingNode': '679042', 'completionTimeFromAscendingNode': '694132',
-    ...                'beginAcquisition': '2002-11-13T20:47:33.390Z', 'endAcquisition': '2002-11-13T20:47:48.480Z'})
-    True
-    """
-    try:
-        span = (float(row['completionTimeFromAscendingNode']) - float(row['startTimeFromAscendingNode'])) / 1000
-    except ValueError:
-        return None
-    return abs(span - (_epoch(row['endAcquisition']) - _epoch(row['beginAcquisition']))) < 0.05
-
-
-def _orbit_key(row):
-    """
-    The orbit of a record: (satellite, orbit number as an integer).
-
-    Parameters
-    ----------
-    row : dict
-        A SO-Cat record.
-
-    Returns
-    -------
-    tuple
-
-    Examples
-    --------
-    >>> _orbit_key({'productId': 'ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000', 'orbitNumber': '030744'})
-    ('ENVISAT', 30744)
-    """
-    return _platform(row), int(row['orbitNumber'])
-
-
-def _node(row):
-    """
-    The ascending node time a record implies: its begin less its time from the node (startTimeFromAscendingNode), seconds
-    since 1970; None for a record without a readable time from the node.
-
-    Parameters
-    ----------
-    row : dict
-        A SO-Cat record.
-
-    Returns
-    -------
-    float or None
-
-    Examples
-    --------
-    >>> _node({'beginAcquisition': '1970-01-01T00:11:20.000Z', 'startTimeFromAscendingNode': '679000'})
-    1.0
-    """
-    try:
-        return _epoch(row['beginAcquisition']) - float(row['startTimeFromAscendingNode']) / 1000
-    except ValueError:
+        return _fetch(session, BASE_URL + path, _INDEX_LIMIT, retries=_INDEX_RETRIES, wait=_INDEX_WAIT)
+    except HTTP.NotFound:
         return None
 
 
-def _node_marked(rows):
+def _index_read(session, path):
     """
-    The second mark of a delivery record, independent of the number formats (_delivery_record): its node time (_node). The
-    archive records of an orbit share one node time: the regular scenes within 1 ms (6,758 cached orbits), the ERS extra
-    records 1 s (kind A) or 0 s (kind B) after it (U2c Q3). The delivery records do not: 4,915 of the 4,936 cached ones
-    differ from it by more than 0.1 s, the 7 without a format mark by 1273-1333 s (FABLE_ESA_review.md F4). The orbit's node
-    time is the median over its archive records that span their acquisition (_archive_record, _span_matches), or, for an
-    orbit without one, the least over its other archive records (as _extras takes it). A record is marked when its node time
-    differs from its orbit's by neither 0 nor 1 s (within _KIND_TOLERANCE).
+    One file of the scene index, read once per process: the first read goes through _index_get and is kept in _INDEX_CACHE
+    (the body, or None for a file not served), the next ones take the kept answer with no request.
 
     Parameters
     ----------
-    rows : list of dict
-        SO-Cat records (any satellite and orbit).
+    session : requests.Session
+        The session of the read (used only for a file not read yet).
+    path : str
+        The file, relative to the repository root.
 
     Returns
     -------
-    set of str
-        The productIds of the marked records (the records marked by the formats are left to _delivery_record).
+    list of dict or None
+        The CSV rows of the file (column name to text); None for a file not served.
 
     Examples
     --------
-    >>> _node_marked([])
-    set()
+    >>> _index_read(_NetrcFreeSession(), 'ERS2/scenes/tracks/129/0720.csv')[0]['kind']
+    'regular'
     """
-    import statistics
-    regular, other = {}, {}
-    for row in rows:
-        node = _node(row)
-        if node is None or not _archive_record(row):
-            continue
-        (regular if _span_matches(row) else other).setdefault(_orbit_key(row), []).append(node)
-    marked = set()
-    for row in rows:
-        key, node = _orbit_key(row), _node(row)
-        if node is None or _delivery_record(row) or not (key in regular or key in other):
-            continue
-        reference = statistics.median(regular[key]) if key in regular else min(other[key])
-        shift = node - reference
-        if abs(shift) >= _KIND_TOLERANCE and abs(shift - 1) >= _KIND_TOLERANCE:
-            marked.add(row['productId'])
-    return marked
-
-
-def _dedupe(rows):
-    """
-    One record per group of records of one orbit whose starts lie within 0.05 s of each other (U2a E4): the latest recordLastUpdate,
-    then the smallest productId.
-
-    Parameters
-    ----------
-    rows : list of dict
-        SO-Cat records (any satellite and orbit).
-
-    Returns
-    -------
-    list of dict
-        The kept records, in time order per orbit.
-
-    Examples
-    --------
-    >>> _dedupe([])
-    []
-    """
-    orbits = {}
-    for row in rows:
-        orbits.setdefault(_orbit_key(row), []).append(row)
-    out = []
-    for orbit in orbits.values():
-        orbit.sort(key=lambda r: (_epoch(r['beginAcquisition']), r['productId']))
-        groups = [[orbit[0]]]
-        for row in orbit[1:]:
-            if _epoch(row['beginAcquisition']) - _epoch(groups[-1][-1]['beginAcquisition']) < 0.05:
-                groups[-1].append(row)
-            else:
-                groups.append([row])
-        for group in groups:
-            latest = max(r['recordLastUpdate'] for r in group)
-            out.append(sorted((r for r in group if r['recordLastUpdate'] == latest), key=lambda r: r['productId'])[0])
-    return out
-
-
-def _regular(rows):
-    """
-    The regular scenes of catalogue records (U2a E3, E4): the archive records (_archive_record) whose time from the ascending node spans their
-    acquisition (_span_matches; the ERS extra records span 1 s more) and that carry their orbit's node time (not _node_marked), then
-    one record per group of records of one orbit whose starts lie within 0.05 s of each other (_dedupe). Envisat has neither extra
-    records nor such groups.
-
-    Parameters
-    ----------
-    rows : list of dict
-        SO-Cat records (any satellite and orbit).
-
-    Returns
-    -------
-    list of dict
-        The regular records, in time order per orbit.
-
-    Examples
-    --------
-    >>> _regular([])
-    []
-    """
-    marked = _node_marked(rows)
-    return _dedupe([row for row in rows if _archive_record(row) and _span_matches(row) and row['productId'] not in marked])
-
-
-def _extras(rows, regular):
-    """
-    The ERS extra records of catalogue records: the archive records (_archive_record) whose time from the ascending node spans 1 s more than
-    their acquisition, one per group of records that start together (_dedupe, U2a E4), of the kind A or B (U2c Q3). The ascending
-    node time of the orbit is the median of (begin - start from the node) over its regular records; an extra record of kind A
-    begins 1 s after the start it carries, one of kind B at it (within 0.05 s), the others are not served as a scene and are
-    dropped. An orbit without a regular record takes the least of its extras' values (U2c). Each record is returned as a copy with
-    '_kind' ('A' or 'B') and '_span': its archive span, the acquisition begin..end, in seconds after the ascending node (the span
-    ESA serves for its URL holds it: kind A [b - 0.998, b + 16.997], kind B [b - 1.498, e + 0.996], U2c Q3).
-
-    Parameters
-    ----------
-    rows : list of dict
-        SO-Cat records (any satellite and orbit).
-    regular : list of dict
-        The regular records of the same catalogue answer (_regular), for the node time of each orbit.
-
-    Returns
-    -------
-    list of dict
-        The extra records.
-
-    Examples
-    --------
-    >>> _extras([], [])
-    []
-    """
-    import statistics
-    nodes = {}
-    for row in regular:
-        nodes.setdefault(_orbit_key(row), []).append(_epoch(row['beginAcquisition']) - float(row['startTimeFromAscendingNode']) / 1000)
-    candidates = _dedupe([row for row in rows if _archive_record(row) and _span_matches(row) is False])
-    starts = {}
-    for row in candidates:
-        starts.setdefault(_orbit_key(row), []).append(_epoch(row['beginAcquisition']) - float(row['startTimeFromAscendingNode']) / 1000)
-    out = []
-    for row in candidates:
-        key = _orbit_key(row)
-        node = statistics.median(nodes[key]) if key in nodes else min(starts[key])
-        b, e = _epoch(row['beginAcquisition']), _epoch(row['endAcquisition'])
-        shift = (b - float(row['startTimeFromAscendingNode']) / 1000) - node
-        if abs(shift - 1) < _KIND_TOLERANCE:
-            kind = 'A'
-        elif abs(shift) < _KIND_TOLERANCE:
-            kind = 'B'
-        else:
-            continue
-        out.append(dict(row, _kind=kind, _span=(b - node, e - node)))
-    return out
-
-
-def _parseable(rows):
-    """
-    Split catalogue records into those whose productId has the known fields and a real calendar date and time (ESA._parse_id reads
-    it) and those that have not: a productId of another format, and one of the format with an impossible date or time (month 13,
-    hour 25). ESA.search leaves the others out with a WARNING naming them, so that one odd record never stops a search.
-
-    Parameters
-    ----------
-    rows : list of dict
-        SO-Cat records.
-
-    Returns
-    -------
-    tuple
-        (kept, left_out): two lists of records.
-
-    Examples
-    --------
-    >>> _parseable([{'productId': 'ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000'}, {'productId': 'x'}])[1]
-    [{'productId': 'x'}]
-    >>> _parseable([{'productId': 'ASA_IMS_1PNESA20081316_254713_000000152065_00129_30744_0000'}])[0]
-    []
-    """
-    kept, left_out = [], []
-    for row in rows:
-        try:
-            ESA._parse_id(row.get('productId', ''))
-        except ValueError:
-            left_out.append(row)
-        else:
-            kept.append(row)
-    return kept, left_out
-
-
-def _platform(row):
-    """
-    The satellite of a catalogue record: 'ENVISAT', 'ERS-1' or 'ERS-2' (platformSerialIdentifier for ERS, else the productId).
-
-    Parameters
-    ----------
-    row : dict
-        A SO-Cat record.
-
-    Returns
-    -------
-    str
-
-    Examples
-    --------
-    >>> _platform({'productId': 'SAR_IMS_1PNESA19960228_211738_00000015A009_00129_04492_0000', 'platformSerialIdentifier': '2'})
-    'ERS-2'
-    """
-    serial = row.get('platformSerialIdentifier', '')
-    if row['productId'].startswith('SAR') and serial in ('1', '2'):
-        return f'ERS-{serial}'
-    return ESA._parse_id(row['productId'])['platform']
-
-
-def _slot(row, T):
-    """
-    The grid slot of a regular record and the frame of its code. Regular scenes start on frames 18 k of the 7200 frames of an
-    orbit (frame = 7200 t / T, t the time from the ascending node), fixed to the node within 1.2 ms on the 35-day grids and
-    21 ms on the 3-day grids over 1991-2011 (cached records, U2b-S); the frame of the slot is its centre, 18 k + 9, the same
-    code on every date. On the ground the Envisat grid moves with the season: the zero-Doppler frame of one point of track 129
-    runs 748.3..749.8 through each year, with single dates at 746.70 and 750.24 (3.5 frames, 20 km, over 39 dates; 6 tracks:
-    median peak-to-peak 1.6 frames), so an AOI near a slot edge is held by slot k on some dates and k + 1 on others; the ERS
-    grids are stable within 0.09 (ERS-1) and 0.13 (ERS-2) frames median, 0.44 at most (FABLE_ESA_review.md F6). For an Envisat scene shifted off the grid (at a data-take edge) it is the slot of its centre (_select may name
-    such a scene by another slot it overlaps).
-
-    Parameters
-    ----------
-    row : dict
-        A regular SO-Cat record.
-    T : float
-        The orbit period of its grid, seconds.
-
-    Returns
-    -------
-    tuple
-        (k, frame, on_grid): the slot number, 18 k + 9 and whether the record starts on the grid (within _ON_GRID frames).
-
-    Examples
-    --------
-    >>> _slot({'startTimeFromAscendingNode': '679042', 'completionTimeFromAscendingNode': '694132'}, 35 * 86400 / 501)
-    (45, 819, True)
-    """
-    start = 7200 * float(row['startTimeFromAscendingNode']) / 1000 / T
-    centre = 7200 * (float(row['startTimeFromAscendingNode']) + float(row['completionTimeFromAscendingNode'])) / 2000 / T
-    on_grid = abs(start - 18 * round(start / 18)) < _ON_GRID
-    k = round(start / 18) if on_grid else int(centre // 18)
-    return k, 18 * k + 9, on_grid
-
-
-def _gain(start, stop, spans):
-    """
-    The length of the interval [start, stop] that lies outside the union of the spans.
-
-    Parameters
-    ----------
-    start, stop : float
-        The interval.
-    spans : list of tuple
-        (start, stop) intervals.
-
-    Returns
-    -------
-    float
-        0.0 for an empty interval (stop <= start).
-
-    Examples
-    --------
-    >>> _gain(0.0, 10.0, [(-1.0, 4.0), (6.0, 11.0)])
-    2.0
-    """
-    if stop <= start:
-        return 0.0
-    total, cursor = 0.0, start
-    for a, b in sorted(spans):
-        if a > cursor:
-            total += min(a, stop) - cursor
-        cursor = max(cursor, b)
-        if cursor >= stop:
-            return total
-    return total + (stop - cursor)
-
-
-def _centre_frame(centre, used):
-    """
-    The frame of a scene that no slot is free for: its own centre frame, round(7200 t / T), or, when a listed scene of the orbit
-    uses that frame, the nearest unused integer frame on the side of the slot centre where the scene's centre lies.
-
-    Parameters
-    ----------
-    centre : float
-        The centre of the scene's catalogue span, in frames (7200 t / T).
-    used : set of int
-        The frames of the scenes listed so far.
-
-    Returns
-    -------
-    int
-
-    Examples
-    --------
-    >>> _centre_frame(2769.88, {2770, 2771})
-    2772
-    """
-    frame, step = round(centre), (1 if centre >= 18 * (centre // 18) + 9 else -1)
-    while frame in used:
-        frame += step
-    return frame
-
-
-def _select(rows, window, T):
-    """
-    The scenes of one orbit, swath and polarization that an AOI needs, and the frames of their codes. A scene reaches the AOI
-    when its archive span meets the AOI's time window: its catalogue span for a regular scene, its acquisition (_extras, '_span')
-    for an ERS extra record; the overlap ESA adds to the delivered scene plays no part (the module docstring).
-    - Every reaching regular scene on the grid is listed with the frame of its slot (the slot centre 18 k + 9), the earliest one when
-      two scenes on the grid start in one slot (overlapping Envisat data takes, 55 ms apart).
-    - Then the other reaching scenes (regular scenes off the grid, at a data-take edge, or the later of such a pair, and the extra
-      records) are listed one at a time: the one that adds the most window length that no listed scene covers (recomputed after each
-      listing; a tie goes to a regular scene, then to the earlier start, then to the smaller productId), until none adds any. The
-      rest are redundant. The result does not depend on the order of rows.
-    - A listed scene of these takes the slot of its centre, or, when a listed scene holds that frame, the nearest slot its
-      catalogue span overlaps that no listed scene holds. When there is none, it takes its own centre frame, round(7200 t / T),
-      or the nearest unused integer frame beyond it on the side of the slot centre (the scene is returned as renamed).
-
-    Parameters
-    ----------
-    rows : list of dict
-        Regular SO-Cat records (_regular) of one orbit, swath and polarization, and its extra records (_extras).
-    window : tuple of float
-        (start, stop) of the AOI, seconds after the ascending node.
-    T : float
-        The orbit period of the grid, seconds.
-
-    Returns
-    -------
-    tuple
-        (listed, redundant, renamed): listed is a list of (record, frame) in time order; redundant is the list of the productIds
-        of the reaching scenes that are not listed; renamed is the list of the productIds of the listed scenes named by their own
-        centre frame, not by a slot centre.
-
-    Examples
-    --------
-    >>> _select([{'productId': 'a', 'startTimeFromAscendingNode': '679042', 'completionTimeFromAscendingNode': '694132'}],
-    ...         (680.0, 690.0), 35 * 86400 / 501)[0][0][1]
-    819
-    """
-    def seconds(row):
-        return float(row['startTimeFromAscendingNode']) / 1000, float(row['completionTimeFromAscendingNode']) / 1000
-
-    def archive(row):
-        return row['_span'] if '_span' in row else seconds(row)
-
-    ordered = sorted(rows, key=lambda row: (seconds(row)[0], row['productId']))
-    listed, spans, used, rest = [], [], set(), []
-    for row in ordered:
-        a, b = archive(row)
-        if a > window[1] or b < window[0]:
-            continue
-        _, frame, on_grid = _slot(row, T)
-        if on_grid and frame not in used and '_kind' not in row:
-            listed.append((row, frame))
-            spans.append((a, b))
-            used.add(frame)
-        else:
-            rest.append(row)
-    renamed = []
-    while rest:
-        # the gains are rounded to the catalogue's millisecond; the first of equal gains is the earliest scene
-        gains = [round(_gain(max(archive(row)[0], window[0]), min(archive(row)[1], window[1]), spans), 6) for row in rest]
-        best = max(range(len(rest)), key=lambda i: (gains[i], '_kind' not in rest[i]))
-        if gains[best] <= 0:
-            break
-        row = rest.pop(best)
-        s, c = (7200 * value / T for value in seconds(row))
-        centre = (s + c) / 2
-        free = [j for j in range(int(s // 18), -int(-c // 18)) if 18 * j + 9 not in used]
-        if free:
-            frame = 18 * min(free, key=lambda j: (abs(18 * j + 9 - centre), j)) + 9
-        else:
-            frame = _centre_frame(centre, used)
-            renamed.append(row['productId'])
-        listed.append((row, frame))
-        spans.append(archive(row))
-        used.add(frame)
-    listed.sort(key=lambda item: (seconds(item[0])[0], item[0]['productId']))
-    return listed, [row['productId'] for row in rest], renamed
-
-
-def _check_aoi(geometry):
-    """
-    Refuse an AOI that the search does not handle: one that crosses the 180 degree meridian (longitudes beyond -180..180 or a
-    longitude extent above 180 degrees), or one with latitudes beyond -90..90.
-
-    Parameters
-    ----------
-    geometry : shapely geometry
-        The AOI, longitude and latitude.
-
-    Returns
-    -------
-    None
-
-    Raises
-    ------
-    ValueError
-        For an AOI that crosses 180 degrees or lies outside the longitude and latitude ranges.
-
-    Examples
-    --------
-    >>> from shapely.geometry import box
-    >>> _check_aoi(box(14.0, 40.7, 14.2, 40.9))
-    """
-    minlon, minlat, maxlon, maxlat = geometry.bounds
-    if minlon < -180 or maxlon > 180 or maxlon - minlon > 180:
-        raise ValueError('An AOI crossing 180 degrees of longitude is not supported: search each side separately.')
-    if minlat < -90 or maxlat > 90:
-        raise ValueError(f'AOI latitudes {minlat}..{maxlat} are outside -90..90.')
-
-
-def _model_frames(lons, lats, track, direction, platform, phase):
-    """
-    Frames (7200 t / T, unrounded) of ground points on a track of the nominal orbit (U2a Q1): the zero-Doppler time t after the
-    ascending node of each point, on a circular sun-synchronous orbit with node longitude lam1 - (track - 1) (omega_E -
-    omega_sun) T, less the fitted correction c0 + c1 (1 - cos u) + c2 sin u to the catalogue's time.
-
-    Parameters
-    ----------
-    lons, lats : array-like
-        Points, degrees.
-    track : int
-        wrsLongitudeGrid.
-    direction : str
-        'ASCENDING' or 'DESCENDING' (the pass that holds the points).
-    platform : str
-        'ENVISAT', 'ERS-1' or 'ERS-2'.
-    phase : str
-        missionPhase.
-
-    Returns
-    -------
-    numpy.ndarray or None
-        The frames; None for a grid whose lam1 is not measured.
-
-    Examples
-    --------
-    >>> _model_frames([14.125], [40.825], 129, 'ASCENDING', 'ENVISAT', '2')
-    array([811.40637747])
-    """
-    import numpy as np
-    T, lam1, _ = _GRIDS[(platform, phase)]
-    if lam1 is None:
+    import csv
+    import io
+    if path not in _INDEX_CACHE:
+        _INDEX_CACHE[path] = _index_get(session, path)
+    body = _INDEX_CACHE[path]
+    if body is None:
         return None
-    a, inc = _ORBIT[platform]
-    lons, lats = np.radians(np.asarray(lons, float)), np.radians(np.asarray(lats, float))
-    rate = _EARTH_RATE - _SUN_RATE
-    node = np.radians(lam1) - (track - 1) * rate * T
-    ci, si = np.cos(np.radians(inc)), np.sin(np.radians(inc))
-    # WGS84 points on the ellipsoid
-    e2 = 0.00669437999014
-    n = 6378137.0 / np.sqrt(1 - e2 * np.sin(lats) ** 2)
-    points = np.stack([n * np.cos(lats) * np.cos(lons), n * np.cos(lats) * np.sin(lons), n * (1 - e2) * np.sin(lats)])
-
-    def orbit(t):
-        u = 2 * np.pi * t / T
-        ln = node - rate * t
-        return a * np.stack([np.cos(u) * np.cos(ln) - np.sin(u) * ci * np.sin(ln),
-                             np.cos(u) * np.sin(ln) + np.sin(u) * ci * np.cos(ln), np.sin(u) * si])
-
-    def doppler(t):
-        return np.sum((points - orbit(t)) * (orbit(t + 0.01) - orbit(t - 0.01)) / 0.02, axis=0)
-
-    u0 = np.arcsin(np.clip(np.sin(lats) / si, -1, 1))
-    if direction.upper().startswith('D'):
-        u0 = np.pi - u0
-    t = (u0 % (2 * np.pi)) / (2 * np.pi) * T
-    for _ in range(20):
-        step = doppler(t) / ((doppler(t + 0.05) - doppler(t - 0.05)) / 0.1)
-        t = t - step
-        if np.all(np.abs(step) < 1e-5):
-            break
-    u = 2 * np.pi * t / T
-    c0, c1, c2 = _FRAME_FIT
-    return 7200 * t / T - (c0 + c1 * (1 - np.cos(u)) + c2 * np.sin(u))
+    return list(csv.DictReader(io.StringIO(body.decode('utf-8'))))
 
 
-def _aoi_window(geometry, track, direction, platform, phase):
+def _polygon(text, around=None):
     """
-    The AOI's time window after the ascending node on a track, seconds: the model frames (_model_frames) of the vertices of the
-    AOI's convex hull, widened by _FRAME_MARGIN frames on each side.
+    A polygon of the scene index ('lat lon lat lon ...', the footprint of a scene or the outline of a granule) in longitude and
+    latitude; with around, the copy of it, moved by whole turns of 360 degrees, whose longitude centre lies within 180 degrees of
+    around (an AOI's frame: a polygon across 180 is stored in 0..360, every other in -180..180, README "Across 180 degrees").
 
     Parameters
     ----------
-    geometry : shapely geometry
-        The AOI, longitude and latitude.
-    track : int
-        wrsLongitudeGrid.
-    direction : str
-        'ASCENDING' or 'DESCENDING'.
-    platform : str
-        'ENVISAT', 'ERS-1' or 'ERS-2'.
-    phase : str
-        missionPhase.
-
-    Returns
-    -------
-    tuple or None
-        (start, stop) seconds after the ascending node; None for a grid whose lam1 is not measured.
-
-    Examples
-    --------
-    >>> from shapely.geometry import box
-    >>> _aoi_window(box(14.0, 40.7, 14.2, 40.9), 129, 'ASCENDING', 'ENVISAT', '2')
-    """
-    hull = geometry.convex_hull
-    coords = list(hull.exterior.coords) if hull.geom_type == 'Polygon' else list(hull.coords)
-    frames = _model_frames([c[0] for c in coords], [c[1] for c in coords], track, direction, platform, phase)
-    if frames is None:
-        return None
-    T = _GRIDS[(platform, phase)][0]
-    return (float(frames.min()) - _FRAME_MARGIN) * T / 7200, (float(frames.max()) + _FRAME_MARGIN) * T / 7200
-
-
-def _footprint(row):
-    """
-    The footprint polygon of a catalogue record ('lat lon lat lon ...' in the record) in longitude and latitude.
-
-    Parameters
-    ----------
-    row : dict
-        A SO-Cat record.
+    text : str
+        The vertices, latitude then longitude.
+    around : float, optional
+        The longitude of the frame's centre (the AOI's). None keeps the stored longitudes.
 
     Returns
     -------
@@ -1096,134 +359,378 @@ def _footprint(row):
 
     Examples
     --------
-    >>> _footprint({'footprint': '41.18 13.82 40.30 13.64 40.21 14.38 41.09 14.57 41.18 13.82'}).bounds
-    (13.64, 40.21, 14.57, 41.18)
+    >>> _polygon('40.0 14.0 41.0 14.0 41.0 15.0').bounds
+    (14.0, 40.0, 15.0, 41.0)
+    >>> _polygon('-17.0 179.5 -16.0 179.5 -16.0 180.5', around=-179.9).bounds
+    (-180.5, -17.0, -179.5, -16.0)
     """
     from shapely.geometry import Polygon
-    values = [float(v) for v in row['footprint'].split()]
-    return Polygon(list(zip(values[1::2], values[0::2])))
+    values = [float(v) for v in text.split()]
+    polygon = Polygon(list(zip(values[1::2], values[0::2])))
+    return polygon if around is None else _turned(polygon, around)
 
 
-def _query_bbox(geometry, collection):
+def _turned(geometry, around):
     """
-    The bbox of the catalogue query of an AOI: its bounds widened by _SOCAT_WIDEN degrees of latitude (_SOCAT_WIDEN_ERS for the
-    ERS collection) and the same distance in longitude (scaled by the latitude), within -180..180 and -90..90.
+    The copy of a geometry, moved by whole turns of 360 degrees of longitude, whose longitude centre lies within 180 degrees of
+    around (an AOI's or a bbox's frame, README "Across 180 degrees").
 
     Parameters
     ----------
     geometry : shapely geometry
-        The AOI, longitude and latitude.
-    collection : str
-        'ASA_IMS_1P' or 'SAR_IMS_1P'.
+        In longitude and latitude.
+    around : float
+        The longitude of the frame's centre.
 
     Returns
     -------
-    tuple of float
-        (minlon, minlat, maxlon, maxlat).
+    shapely geometry
 
     Examples
     --------
     >>> from shapely.geometry import box
-    >>> _query_bbox(box(14.0, 40.7, 14.2, 40.9), 'ASA_IMS_1P')[1]
-    40.400000000000006
+    >>> _turned(box(179.5, -17.0, 180.5, -16.0), -179.9).bounds
+    (-180.5, -17.0, -179.5, -16.0)
     """
-    import math
-    minlon, minlat, maxlon, maxlat = geometry.bounds
-    widen_lon = _SOCAT_WIDEN / max(math.cos(math.radians(max(abs(minlat), abs(maxlat)))), 0.1)
-    widen_lat = _SOCAT_WIDEN_ERS if collection == 'SAR_IMS_1P' else _SOCAT_WIDEN
-    return (max(minlon - widen_lon, -180.0), max(minlat - widen_lat, -90.0),
-            min(maxlon + widen_lon, 180.0), min(maxlat + widen_lat, 90.0))
+    from shapely import affinity
+    from .utils_grid import unwrap_lon
+    west, _, east, _ = geometry.bounds
+    centre = (west + east) / 2
+    turns = round((unwrap_lon(centre, around) - centre) / 360.0)
+    return geometry if turns == 0 else affinity.translate(geometry, xoff=360.0 * turns)
 
 
-def _listing(records, geometry, wanted):
+def _tiles(bounds):
     """
-    The rows of ESA.search over an AOI from the catalogue records of its query: the regular scenes and the ERS extra records
-    (_regular, _extras) that wanted keeps, grouped by orbit, swath and polarization; the orbits whose footprints meet the AOI
-    widened by 0.1 degree; per orbit the AOI's time window (_aoi_window, or the span of the scenes whose footprint meets the AOI
-    widened by 0.2 degree where the grid's node longitude is not measured) and the scenes it needs with the frames of their
-    codes (_select). ESA.download takes the codes of its scenes from it, with the same AOI, so that its files carry the codes of
-    the search's rows.
+    The 5 x 5 degree tiles of the scene index that a bbox touches, named by their south-west corner as the DEM tiles are
+    (N40E010, S20W180): the tile columns of the bbox's longitudes modulo 360, so that a bbox across 180 in its 0..360 frame
+    gives the tiles of both sides (E175 and W180).
 
     Parameters
     ----------
-    records : list of dict
-        SO-Cat records with a readable productId (_parseable).
+    bounds : tuple of float
+        (west, south, east, north), degrees, in the AOI's frame (-180..180, or 0..360 across 180), south > -90, north < 90.
+
+    Returns
+    -------
+    list of str
+        The tile names, sorted.
+
+    Examples
+    --------
+    >>> _tiles((14.0, 40.7, 14.2, 40.9))
+    ['N40E010']
+    >>> _tiles((179.0, 66.0, 181.0, 66.5))
+    ['N65E175', 'N65W180']
+    """
+    import math
+    west, south, east, north = bounds
+    names = set()
+    for lat in range(5 * math.floor(south / 5), 5 * math.floor(north / 5) + 1, 5):
+        for lon in range(5 * math.floor(west / 5), 5 * math.floor(east / 5) + 1, 5):
+            lon = (lon + 180) % 360 - 180
+            names.add(f'{"N" if lat >= 0 else "S"}{abs(lat):02d}{"E" if lon >= 0 else "W"}{abs(lon):03d}')
+    return sorted(names)
+
+
+def _index_rows(geometry, satellites, first, last, direction, swaths, polarizations, read):
+    """
+    The scenes of the scene index whose footprint meets an AOI (README "Scene index", "Layout and file formats"): for each
+    mission folder of the satellites, the tile files that the AOI's bounds touch (_tiles; a tile not served is empty), the
+    granules of their rows whose outline meets the AOI and whose direction, swath and dates (first..last) pass the arguments,
+    the band file of each granule's track and slot once (<MISSION>/scenes/tracks/<track>/<180 x (frame // 180):04d>.csv), and its
+    rows whose footprint meets the AOI and whose direction, begin, and the swath and polarization of their code pass the
+    arguments. No margin: a footprint that only comes near the AOI is not a row. Every polygon is compared in the AOI's frame
+    (_polygon). Nothing is chosen among overlapping scenes, nothing is named: the code, the kind and the footprint are the
+    index row's.
+
+    Parameters
+    ----------
     geometry : shapely geometry
-        The AOI, longitude and latitude.
-    wanted : callable
-        A record -> bool filter (satellite, time, direction, swath, polarization).
+        The AOI in its frame (utils_grid.normalize_geometry).
+    satellites : list of str
+        'ENVISAT', 'ERS-1', 'ERS-2'.
+    first, last : float or None
+        The interval of the begin, seconds since 1970 (UTC); None for no bound.
+    direction : str or None
+        'ASCENDING' or 'DESCENDING'; None for both.
+    swaths, polarizations : list of str or None
+        The swaths and polarizations; None for all.
+    read : callable
+        path -> the CSV rows of an index file (list of dict), or None for a file not served (_index_read).
+
+    Returns
+    -------
+    list of dict
+        The rows of ESA.search (sceneName, code, platform, track, phase, frame, swath, polarization, flightDirection,
+        orbitNumber, startTime, stopTime, kind, geometry), in the order read.
+
+    Raises
+    ------
+    IOError
+        A band file of a granule that a tile lists is not served (HTTP 404): the index is not consistent.
+
+    Examples
+    --------
+    >>> from shapely.geometry import box
+    >>> _index_rows(box(14.0, 40.7, 14.2, 40.9), ['ENVISAT'], None, None, None, None, None, lambda path: None)
+    []
+    """
+    from datetime import datetime, timezone
+    from shapely import prepared
+    from .utils_esa_orbit import SATELLITES
+
+    west, _, east, _ = geometry.bounds
+    around = (west + east) / 2
+    aoi = prepared.prep(geometry)
+    want = None if direction is None else direction[0]
+    day = lambda t: None if t is None else datetime.fromtimestamp(t, timezone.utc).strftime('%Y%m%d')
+    first_day, last_day = day(first), day(last)
+    out, seen = [], set()
+    for satellite in satellites:
+        folder = SATELLITES[satellite]
+        granules = []
+        for tile in _tiles(geometry.bounds):
+            for row in read(f'{folder}/scenes/tiles/{tile}.csv') or []:
+                if want is not None and row['direction'] != want or swaths is not None and row['swath'] not in swaths:
+                    continue
+                if first_day is not None and row['last'] < first_day or last_day is not None and row['first'] > last_day:
+                    continue
+                if aoi.intersects(_polygon(row['outline'], around)):
+                    granules.append((row['track'], 180 * (int(row['frame']) // 180), tile))
+        bands = {}
+        for track, band, tile in granules:
+            bands.setdefault((track, band), tile)
+        for (track, band), tile in bands.items():
+            path = f'{folder}/scenes/tracks/{track}/{band:04d}.csv'
+            rows = read(path)
+            if rows is None:
+                raise IOError(f'ESA scene index: {path} of a granule of tile {tile} is not served (HTTP 404).')
+            for row in rows:
+                # <prefix>_<track field>_<frame>_<swath>_<date>_<polarization> (README "Names")
+                _, field, frame, swath, _, polarization = row['code'].split('_')
+                if want is not None and row['direction'] != want:
+                    continue
+                if swaths is not None and swath not in swaths:
+                    continue
+                if polarizations is not None and polarization not in polarizations:
+                    continue
+                begin = _epoch(row['begin'])
+                if first is not None and begin < first or last is not None and begin > last:
+                    continue
+                if row['productId'] in seen:
+                    continue
+                footprint = _polygon(row['footprint'], around)
+                if not aoi.intersects(footprint):
+                    continue
+                seen.add(row['productId'])
+                out.append(dict(sceneName=row['productId'], code=row['code'], platform=satellite,
+                                track=int(field[1:] if len(field) == 5 else field), phase=row['phase'], frame=int(frame),
+                                swath=swath, polarization=polarization,
+                                flightDirection='ASCENDING' if row['direction'] == 'A' else 'DESCENDING',
+                                orbitNumber=int(row['orbit']), startTime=row['begin'], stopTime=row['end'], kind=row['kind'],
+                                geometry=footprint))
+    return out
+
+
+def _choose(rows, geometry):
+    """
+    The rows ESA.search lists among the index rows that meet an AOI (_index_rows): per orbit, swath and polarization, the
+    regular scenes one at a time, the one whose footprint adds the most AOI area that the footprints listed for the orbit do
+    not cover, until none adds a part wider than _ADD_WIDTH; then the off-grid scenes and the ERS extra records the same way;
+    a tie goes to the earlier begin, then to the smaller productId. An AOI that is itself not wider than _ADD_WIDTH (a point,
+    a line, a box under 500 m) takes any part that is not empty, so every orbit that meets it gives a row. Of the records that share a code (the same data
+    catalogued twice) only the one ESA.download takes is a candidate: the earliest begin, on a tie the smaller productId. A
+    scene whose part of the AOI the scenes listed before it already cover is not listed (the user, 2026-12-09: regular scenes
+    are chosen by the coverage they add, as the others): on the index footprints of the delivered products, the four searches
+    of the user's notebooks (Campi Flegrei ERS ascending and descending, Yazd Envisat ascending and descending) list one
+    scene per date, the scene the notebook processes. Areas are taken in the azimuthal equidistant projection at the AOI's
+    centroid, each footprint made valid (shapely.make_valid) for the overlay.
+
+    Parameters
+    ----------
+    rows : list of dict
+        Rows of _index_rows (sceneName, code, platform, orbitNumber, swath, polarization, startTime, kind, geometry in the
+        AOI's frame).
+    geometry : shapely geometry
+        The AOI in its frame (utils_grid.normalize_geometry).
+
+    Returns
+    -------
+    list of dict
+        The rows listed, in the order of rows.
+
+    Examples
+    --------
+    >>> from shapely.geometry import box
+    >>> row = dict(sceneName='a', code='a', platform='ERS-2', orbitNumber=1, swath='IS2', polarization='VV',
+    ...            startTime='1999-01-01T00:00:00.000Z', kind='extra', geometry=box(14.0, 40.0, 15.0, 41.0))
+    >>> regular = dict(row, sceneName='b', code='b', kind='regular')
+    >>> [r['sceneName'] for r in _choose([row, regular], box(14.2, 40.2, 14.4, 40.4))]
+    ['b']
+    >>> wide = dict(row, sceneName='c', code='c', kind='regular')
+    >>> part = dict(row, sceneName='d', code='d', kind='regular', startTime='1999-01-01T00:00:15.000Z',
+    ...             geometry=box(14.0, 40.3, 15.0, 41.0))
+    >>> [r['sceneName'] for r in _choose([wide, part], box(14.2, 40.2, 14.4, 40.4))]
+    ['c']
+    >>> from shapely.geometry import Point
+    >>> [r['sceneName'] for r in _choose([wide, part], Point(14.3, 40.5))]
+    ['c']
+    """
+    import pyproj
+    import shapely
+    from shapely.ops import transform, unary_union
+
+    centre = geometry.centroid
+    crs = pyproj.CRS.from_proj4(f'+proj=aeqd +lat_0={centre.y} +lon_0={centre.x} +datum=WGS84 +units=m')
+    project = pyproj.Transformer.from_crs('EPSG:4326', crs, always_xy=True).transform
+    aoi = shapely.make_valid(transform(project, geometry))
+    # an AOI not wider than _ADD_WIDTH itself: any part that is not empty counts
+    narrow = aoi.buffer(-_ADD_WIDTH / 2).is_empty
+    # of the records of a shared code, the one ESA.download takes
+    taken = {}
+    for i, row in enumerate(rows):
+        j = taken.get(row['code'])
+        if j is None or (row['startTime'], row['sceneName']) < (rows[j]['startTime'], rows[j]['sceneName']):
+            taken[row['code']] = i
+    groups = {}
+    for i in sorted(taken.values()):
+        row = rows[i]
+        groups.setdefault((row['platform'], row['orbitNumber'], row['swath'], row['polarization']), []).append(i)
+    keep = set()
+    for members in groups.values():
+        members.sort(key=lambda i: (rows[i]['startTime'], rows[i]['sceneName']))
+        parts = {i: shapely.make_valid(transform(project, rows[i]['geometry'])).intersection(aoi) for i in members}
+        listed, cover = [], None
+        regulars = [i for i in members if rows[i]['kind'] == 'regular']
+        for rest in (regulars, [i for i in members if rows[i]['kind'] != 'regular']):
+            while rest:
+                gains = []
+                for i in rest:
+                    added = parts[i] if cover is None else parts[i].difference(cover)
+                    counts = not added.is_empty and (narrow or not added.buffer(-_ADD_WIDTH / 2).is_empty)
+                    gains.append((counts, added.area if counts else 0.0))
+                best = max(range(len(rest)), key=lambda j: (gains[j], -j))
+                if not gains[best][0]:
+                    break
+                i = rest.pop(best)
+                listed.append(i)
+                cover = parts[i] if cover is None else unary_union([cover, parts[i]])
+        keep.update(listed)
+    return [row for i, row in enumerate(rows) if i in keep]
+
+
+def _id_bands(info):
+    """
+    The band files of the scene index that may hold the row of a productId, in the order a lookup reads them (README "Names",
+    "Layout and file formats"): every band of the track of its orbit by rule U, (orbit - c - 1) mod N + 1 with the phase's N and c
+    (_GRIDS); then the last band of the track of the orbit before and the first band of the track of the orbit after, where a
+    scene moved across the ascending node lies (its row's orbit and track are the next or the previous one). No orbit model and
+    no frame: the tracks come from the orbit number alone.
+
+    Parameters
+    ----------
+    info : dict
+        The fields of the productId (ESA._parse_id).
+
+    Returns
+    -------
+    list of str or None
+        The paths, relative to the repository root; None for a phase that the scene index does not hold (no N and c: ERS-1
+        phases R, E and F, ERS-2 phase X).
+
+    Examples
+    --------
+    >>> _id_bands(ESA._parse_id('ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000'))[:2]
+    ['ENVISAT/scenes/tracks/129/0000.csv', 'ENVISAT/scenes/tracks/129/0180.csv']
+    """
+    from .utils_esa_orbit import SATELLITES
+    n, c, _ = _GRIDS.get((info['platform'], info['phase']), (None, None, None))
+    if n is None:
+        return None
+    folder = SATELLITES[info['platform']]
+    track = lambda orbit: _field(info['platform'], info['phase'], (orbit - c - 1) % n + 1)
+    own = [f'{folder}/scenes/tracks/{track(info["orbit"])}/{band:04d}.csv' for band in _BANDS]
+    moved = [f'{folder}/scenes/tracks/{track(info["orbit"] - 1)}/{_BANDS[-1]:04d}.csv',
+             f'{folder}/scenes/tracks/{track(info["orbit"] + 1)}/{_BANDS[0]:04d}.csv']
+    return own + moved
+
+
+def _index_lookup(names, read):
+    """
+    The scene index rows of productIds and codes (README "Layout and file formats"; the files read through read, once per process
+    by _index_read): a code names its band file, <MISSION>/scenes/tracks/<track field>/<180 x (frame // 180):04d>.csv, which
+    holds its rows (two or three for a shared code, README "Every granule listed"); a productId is looked up in the band files of
+    _id_bands, in their order, until its row is found. A band file not served (HTTP 404) holds no scene. A code or productId of a
+    phase the index skips (ERS-1 R, E and F, ERS-2 X; README "The catalogue") is not found, with no read: a productId's phase is
+    its field, a code's the letter of its track field, or for an ERS-1 3-digit track field a date before phase C (_ERS1_PHASE_C).
+
+    Parameters
+    ----------
+    names : list of str
+        productIds (ESA._parse_id) and codes (ESA._parse_code).
+    read : callable
+        path -> the CSV rows of an index file (list of dict), or None for a file not served (_index_read).
 
     Returns
     -------
     tuple
-        (rows, notes): rows is the list of the row dicts (sceneName, code, platform, track, phase, frame, swath, polarization,
-        flightDirection, orbitNumber, startTime, kind, geometry), in the order of the groups; notes is the list of the WARNING
-        lines (a scene named by its own centre frame, the grids with no orbit model, the grids whose node longitude is not
-        measured), in the order ESA.search prints them.
+        (rows, missing): rows maps each name found to its band rows (a productId to its one row, a code to every row of the
+        code); missing maps each name not found to the reason, a short text.
 
     Examples
     --------
-    >>> from shapely.geometry import box
-    >>> _listing([], box(14.0, 40.7, 14.2, 40.9), lambda row: True)
-    ([], [])
+    >>> _index_lookup(['ENV_129_0819_IS2_20080116_VV'], lambda path: None)
+    ({}, {'ENV_129_0819_IS2_20080116_VV': 'no row of the scene index holds it'})
+    >>> _index_lookup(['ER1_E1672_2655_IS2_19940917_VV'], lambda path: None)[1]
+    {'ER1_E1672_2655_IS2_19940917_VV': 'ERS-1 phase E is not in the scene index (a phase without repeat passes)'}
     """
-    import shapely
-
-    across = geometry.buffer(0.1)
-    near = geometry.buffer(0.2)
-    every = _regular(records)
-    regular = [row for row in every if wanted(row)] + [row for row in _extras(records, every) if wanted(row)]
-
-    groups = {}
-    for row in regular:
-        groups.setdefault((_platform(row), int(row['orbitNumber']), row['swathIdentifier'],
-                           row['polarisationChannels'].strip().upper()), []).append(row)
-    windows, unknown, rows, notes = {}, set(), [], []
-    for (sat, orbit, sw, pol), group in sorted(groups.items()):
-        footprints = {row['productId']: _footprint(row) for row in group}
-        # the convex hull of the orbit's footprints: it spans the along-track gaps that the trimmed footprints of extra records leave
-        vertices = [point for f in footprints.values() for point in f.exterior.coords]
-        if not shapely.geometry.MultiPoint(vertices).convex_hull.intersects(across):
-            continue
-        # one orbit has one mission phase, track and direction
-        phase, track, pass_ = group[0]['missionPhase'], int(group[0]['wrsLongitudeGrid']), group[0]['orbitDirection']
-        if (sat, phase) not in _GRIDS:
-            unknown.add((sat, phase))
-            continue
-        T = _GRIDS[(sat, phase)][0]
-        grid = (sat, phase, track, pass_)
-        if grid not in windows:
-            windows[grid] = _aoi_window(geometry, track, pass_, sat, phase)
-        window = windows[grid]
-        if window is None:
-            # no orbit model: the regular scenes whose footprint meets the widened AOI, and the span of their catalogue times
-            # (the extra records, whose footprints are trimmed, stay candidates)
-            group = [row for row in group if '_kind' in row or footprints[row['productId']].intersects(near)]
-            meeting = [row for row in group if '_kind' not in row]
-            if not meeting:
+    from .utils_esa_orbit import SATELLITES
+    rows, missing = {}, {}
+    wanted = {}
+    skipped = lambda platform, phase: (f'{platform} phase {phase} is not in the scene index (a phase without repeat passes)')
+    for name in names:
+        if _CODE.match(name):
+            info = ESA._parse_code(name)
+            platform = _SATELLITE[info['prefix']]
+            # a code of a phase the index skips, with no read: its phase letter (ERS-1 E and F, ERS-2 X), or an ERS-1 3-digit
+            # track dated before phase C (phase R, _ERS1_PHASE_C)
+            if len(info['track']) == 5 and _GRIDS[(platform, info['track'][0])][0] is None:
+                missing[name] = skipped(platform, info['track'][0])
                 continue
-            window = (min(float(row['startTimeFromAscendingNode']) for row in meeting) / 1000,
-                      max(float(row['completionTimeFromAscendingNode']) for row in meeting) / 1000)
-        listed, _, renamed = _select(group, window, T)
-        for row, frame in listed:
-            if row['productId'] in renamed:
-                notes.append(f'WARNING: ESA scene {row["productId"]} is {"an extra record" if "_kind" in row else "off the grid"} and '
-                             f'every slot it overlaps holds another listed scene of orbit {orbit}: it is named by its own centre frame '
-                             f'{frame}, not by a slot centre.')
-            begin = row['beginAcquisition']
-            rows.append(dict(sceneName=row['productId'],
-                             code=ESA._code(sat, phase, track, frame, sw, begin[:10].replace('-', ''), pol),
-                             platform=sat, track=track, phase=phase, frame=frame, swath=sw, polarization=pol,
-                             flightDirection=pass_, orbitNumber=orbit, startTime=begin,
-                             kind='extra' if '_kind' in row else ('regular' if _slot(row, T)[2] else 'offgrid'),
-                             geometry=footprints[row['productId']]))
-    if unknown:
-        notes.append(f'WARNING: no orbit grid known for {sorted(unknown)}: their scenes are not listed.')
-    lam1 = sorted({(g[0], g[1]) for g, w in windows.items() if w is None})
-    if lam1:
-        notes.append(f'WARNING: the node longitude of {lam1} is not measured: their AOI window is the span of the scenes whose '
-                     f'footprint meets the AOI widened by 0.2 degree.')
-    return rows, notes
+            if platform == 'ERS-1' and len(info['track']) == 3 and info['date'] < _ERS1_PHASE_C:
+                missing[name] = skipped(platform, 'R')
+                continue
+            path = (f'{SATELLITES[platform]}/scenes/tracks/{info["track"]}/'
+                    f'{180 * (info["frame"] // 180):04d}.csv')
+            found = [row for row in read(path) or [] if row['code'] == name]
+            if found:
+                rows[name] = found
+            else:
+                missing[name] = 'no row of the scene index holds it'
+            continue
+        info = ESA._parse_id(name)
+        paths = _id_bands(info)
+        if paths is None:
+            missing[name] = skipped(info['platform'], info['phase'])
+            continue
+        wanted[name] = paths
+    # the productIds of one track read its band files once each, in their order, until every one of them is found
+    left = dict(wanted)
+    while left:
+        path = next(iter(left.values()))[0]
+        band = {row['productId']: row for row in read(path) or []}
+        for name in list(left):
+            if name in band:
+                rows[name] = [band[name]]
+                del left[name]
+            elif left[name][0] == path:
+                left[name] = left[name][1:]
+                if not left[name]:
+                    missing[name] = ('no row of the scene index holds it (in its track, or its neighbours for a node move: a '
+                                     'left-out orbit, no orbit, or not in ESA\'s catalogue)')
+                    del left[name]
+    return rows, missing
 
 
 def _bbox(bbox):
@@ -1270,6 +777,39 @@ def _bbox(bbox):
     if not (values[0] < values[2] and values[1] < values[3]):
         raise ValueError(f'ESA bbox {bbox!r}: expected (west, south, east, north) in degrees, west < east and south < north.')
     return values
+
+
+def _field(platform, phase, track):
+    """
+    The track field of a code (README "Names"): <track:03d> on the 35-day grids (Envisat phase 2, ERS-1 phases C, R and G, ERS-2
+    phase A) and <phase><track:04d> on the others, so that codes that look alike are always the same ground track.
+
+    Parameters
+    ----------
+    platform : str
+        'ENVISAT', 'ERS-1' or 'ERS-2'.
+    phase : str
+        The mission phase.
+    track : int
+        The track.
+
+    Returns
+    -------
+    str
+
+    Raises
+    ------
+    ValueError
+        For a (platform, phase) of no known mission phase (_GRIDS).
+
+    Examples
+    --------
+    >>> _field('ERS-2', 'B', 22)
+    'B0022'
+    """
+    if (platform, phase) not in _GRIDS:
+        raise ValueError(f'No orbit grid known for {platform} phase {phase!r}.')
+    return f'{track:03d}' if _GRIDS[(platform, phase)][2] else f'{phase}{track:04d}'
 
 
 class _ESASession(_NetrcFreeSession):
@@ -1619,78 +1159,28 @@ def _ranged(task, start, stop, sink, state):
             time.sleep(task['timeout_second'])
 
 
-def _swath_ranges(position, velocity, looks):
-    """
-    The slant ranges at which lines of sight at given look angles meet the WGS84 ellipsoid, right of the track (ERS and
-    Envisat look right): in the zero-Doppler plane of the satellite, at the look angle off its geodetic nadir.
-
-    Parameters
-    ----------
-    position, velocity : array-like
-        The satellite's Earth-fixed position (m) and velocity (m/s).
-    looks : iterable of float
-        Look angles, degrees.
-
-    Returns
-    -------
-    list of float
-        The slant ranges, metres; NaN for a line of sight that misses the ellipsoid.
-
-    Examples
-    --------
-    >>> [round(r) for r in _swath_ranges([7159500.0, 0.0, 0.0], [0.0, 0.0, 7450.0], [0.0])]
-    [781363]
-    """
-    import math
-    import numpy as np
-    a, e2 = 6378137.0, 0.00669437999014
-    b2 = a * a * (1 - e2)
-    S, V = np.asarray(position, float), np.asarray(velocity, float)
-    # the geodetic latitude of the satellite, by iteration
-    p = math.hypot(S[0], S[1])
-    lat = math.atan2(S[2], p * (1 - e2))
-    for _ in range(6):
-        n = a / math.sqrt(1 - e2 * math.sin(lat) ** 2)
-        height = p / math.cos(lat) - n
-        lat = math.atan2(S[2], p * (1 - e2 * n / (n + height)))
-    lon = math.atan2(S[1], S[0])
-    down = -np.array([math.cos(lat) * math.cos(lon), math.cos(lat) * math.sin(lon), math.sin(lat)])
-    along = V / np.linalg.norm(V)
-    down = down - (down @ along) * along
-    down /= np.linalg.norm(down)
-    right = np.cross(down, along)
-    out = []
-    for look in looks:
-        u = math.cos(math.radians(look)) * down + math.sin(math.radians(look)) * right
-        qa = (u[0] ** 2 + u[1] ** 2) / a ** 2 + u[2] ** 2 / b2
-        qb = 2 * ((S[0] * u[0] + S[1] * u[1]) / a ** 2 + S[2] * u[2] / b2)
-        qc = (S[0] ** 2 + S[1] ** 2) / a ** 2 + S[2] ** 2 / b2 - 1
-        disc = qb * qb - 4 * qa * qc
-        out.append(float('nan') if disc < 0 else (-qb - math.sqrt(disc)) / (2 * qa))
-    return out
-
-
 def _precheck(task, session, cache):
     """
-    The checks of a scene before its product is requested, from the precise orbit of its delivered scene
-    (utils_esa_orbit.orbit_vectors over the catalogue begin + _DELIVERED; ersorbits.insar.dev, no ESA request): the orbit is
-    not refused, and, with a bbox, the bbox reaches the delivered scene. The bbox is the transform's grid region of the crop
-    (utils_grid.transform_region in the UTM zone of the bbox centre) at every height of _HEIGHTS; it reaches the scene when
-    utils_alos2_orbit.bbox_window maps it, on the precise orbit, into the scene's zero-Doppler time span and then into the
-    swath's slant range: the near and far range of _SWATH_LOOK widened by _SWATH_MARGIN on each side, turned into slant
-    ranges at the scene's middle (_swath_ranges). The crop's own window on the served header is taken after the request
-    (_fetch_scene), as before.
+    The checks of a scene before its product is requested, with no ESA request: with a bbox, the scene's footprint of the scene
+    index (the orbit's prediction of its product over the lines ESA delivers, the measured look angles of its swath; ERSorbits
+    README "Footprints") meets the bbox, with no margin; then the precise orbit of its served scene (utils_esa_orbit.orbit_vectors
+    over ESA's sensing window of the row inside a data take, [begin - 1.5 s, end + 2.5 s], _WINDOW, for every kind of row;
+    ersorbits.insar.dev) is not refused. A task without a footprint (rows given
+    without geometry) is not checked against the bbox here: the crop decides. The crop's own window on the served header is taken
+    after the request (_fetch_scene), as before.
 
-    A scene to request also gets the bbox's own extent on it (utils_envisat.bbox_extent, clip=False: the bbox itself, not the
-    transform's region, wherever it lies): in lines at the largest PRF of the satellite and swath (_PRF_MAX: the most lines, so a
-    bbox too small here is too small on every scene of its swath) and in range samples at the satellite's range sampling rate
-    (_RANGE_RATE); ESA.download refuses the call when it is under _MIN_CROP_PIXELS.
+    A scene to request also gets the bbox's own extent on it (utils_envisat.bbox_extent, clip=False: the bbox itself, wherever it
+    lies): in lines at the largest PRF of the satellite and swath (_PRF_MAX: the most lines, so a bbox too small here is too small
+    on every scene of its swath) and in range samples at the satellite's range sampling rate (_RANGE_RATE); ESA.download refuses
+    the call when it is under _MIN_CROP_PIXELS.
 
     Parameters
     ----------
     task : dict
-        The scene's task (ESA.download): scene, satellite, begin (the catalogue begin, seconds since 1970), swath, bbox (or
-        None), and begin_late (optional: seconds the true begin may lie after begin, 1 for the whole seconds of a productId).
+        The scene's task (ESA.download): scene, satellite, begin (the row's begin, seconds since 1970), swath, bbox (or None),
+        and optional: end (the row's end, seconds since 1970; default begin + _SPAN_MAX, the longest row), footprint (the row's
+        footprint, a shapely geometry in longitude and latitude; default None) and begin_late (seconds the true begin may lie
+        after begin, 1 for the whole seconds of a productId).
     session : requests.Session
         The session of the orbit reads.
     cache : dict
@@ -1701,35 +1191,38 @@ def _precheck(task, session, cache):
     tuple
         (status, reason, extent): (None, None, extent) to request the scene, extent the bbox's own (lines, range samples) on
         it, or None without a bbox or when the bbox reaches beyond the orbit's span with a part only (the crop decides);
-        ('no_orbit', the refusal, None), ('outside_time', the reason, None) or ('outside_swath', the reason, None) to skip it
-        with no product request.
+        ('outside', the reason, None) or ('no_orbit', the refusal, None) to skip it with no product request.
 
     Examples
     --------
     >>> _precheck(dict(scene='ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000', satellite='ENVISAT',
-    ...                begin=1200516433.0, swath='IS2', bbox=(14.28, 40.32, 14.46, 40.365)), _NetrcFreeSession(), {})
+    ...                begin=1200516433.693, end=1200516448.783, swath='IS2', bbox=(14.28, 40.32, 14.46, 40.365)),
+    ...           _NetrcFreeSession(), {})
     (None, None, (2033, 803))
     """
     import numpy as np
+    from shapely.geometry import box
     from . import utils_envisat, utils_esa_orbit
-    from .utils_alos2_orbit import bbox_window, orbit_state
-    from .utils_grid import get_utm_epsg, transform_region
 
+    bbox = task['bbox']
+    footprint = task.get('footprint')
+    if bbox is not None and footprint is not None:
+        # the footprint in the bbox's frame (-180..180, or 0..360 across 180), no margin
+        if not _turned(footprint, 0.5 * (bbox[0] + bbox[2])).intersects(box(*bbox)):
+            return 'outside', 'its footprint in the scene index misses the bbox', None
+    end = task.get('end')
+    end = task['begin'] + _SPAN_MAX if end is None else end
     second = np.timedelta64(1_000_000_000, 'ns')
     epoch = np.datetime64('1970-01-01T00:00:00', 'ns')
-    first = epoch + int(round((task['begin'] + _DELIVERED[0]) * 1e9)) * np.timedelta64(1, 'ns')
-    last = epoch + int(round((task['begin'] + _DELIVERED[1] + task.get('begin_late', 0.0)) * 1e9)) * np.timedelta64(1, 'ns')
+    first = epoch + int(round((task['begin'] + _WINDOW[0]) * 1e9)) * np.timedelta64(1, 'ns')
+    last = epoch + int(round((end + _WINDOW[1] + task.get('begin_late', 0.0)) * 1e9)) * np.timedelta64(1, 'ns')
     try:
         vectors = utils_esa_orbit.orbit_vectors(task['satellite'], first, last, session=session, cache=cache)
     except ValueError as e:
         return 'no_orbit', str(e), None
-    bbox = task['bbox']
     if bbox is None:
         return None, None, None
     orbit = utils_envisat.orbit_dict(vectors)
-    region = transform_region(tuple(bbox), {get_utm_epsg(0.5 * (bbox[1] + bbox[3]), 0.5 * (bbox[0] + bbox[2]))})
-    if utils_envisat._beyond(orbit, region, _HEIGHTS):
-        return 'outside_time', 'the precise orbit puts the bbox outside its delivered scene in time', None
     day = np.datetime64(orbit['date'], 'D').astype('datetime64[ns]')
     time0 = (first - day) / second
     span = (last - first) / second
@@ -1741,25 +1234,6 @@ def _precheck(task, session, cache):
     except ValueError:
         # the bbox reaches beyond the orbit's span with a part only: the crop decides
         extent = None
-    prf = 100.0
-    lines = int(np.ceil(span * prf)) + 1
-    looks = _SWATH_LOOK[task['satellite']][task['swath']]
-    position, velocity = orbit_state(orbit, time0 + span / 2)
-    near, far = _swath_ranges(position, velocity, (looks[0] - _SWATH_MARGIN, looks[1] + _SWATH_MARGIN))
-    if not (np.isfinite(near) and np.isfinite(far)):
-        return None, None, extent
-    # range bins of 10 m: the time span alone (every slant range up to 4000 km), then the swath
-    rate = 299792458.0 / 20.0
-    for status, label, low, high in (('outside_time', 'in time', 0.0, 4.0e6), ('outside_swath', 'in range: outside its swath', near, far)):
-        image = dict(lines=lines, pixels=int(np.ceil((high - low) / 10.0)) + 1, time=time0, prf=prf, near_range=low,
-                     date=orbit['date'])
-        try:
-            window = bbox_window(orbit, image, rate, region, _HEIGHTS)
-        except ValueError:
-            # the bbox reaches beyond the orbit's span with a part only: the crop decides
-            return None, None, extent
-        if window is None:
-            return status, f'the precise orbit puts the bbox outside its delivered scene {label}', None
     return None, None, extent
 
 
@@ -1968,8 +1442,8 @@ class ESA(progressbar_joblib):
         ----------
         productId : str
             Such as 'SAR_IMS_1PNESA19960227_211738_00000015G154_00129_24165_0000'. The 1,488 delivery records of the cached
-            catalogue whose centre field is REOD instead of NESA (all created in 2025, 28-30 s long, _delivery_record) have the
-            same fields and are read as well.
+            catalogue whose centre field is REOD instead of NESA (all created in 2025, 28-30 s long; the scene index leaves them
+            out) have the same fields and are read as well.
 
         Returns
         -------
@@ -2007,52 +1481,11 @@ class ESA(progressbar_joblib):
                     centre=match['centre'])
 
     @staticmethod
-    def _code(platform, phase, track, frame, swath, date, polarization):
-        """
-        The code of a scene: ENV_|ER1_|ER2_<track>_<frame:04d>_<swath>_<YYYYMMDD>_<pol>. The track field is <track:03d> on the
-        35-day grids (Envisat phase 2, ERS-1 phases C, R and G, ERS-2 phase A) and <phase><track:04d> on the others, so that
-        codes that look alike are always the same ground track.
-
-        Parameters
-        ----------
-        platform : str
-            'ENVISAT', 'ERS-1' or 'ERS-2'.
-        phase : str
-            missionPhase.
-        track : int
-            wrsLongitudeGrid.
-        frame : int
-            The slot frame (_slot).
-        swath : str
-            'IS1'..'IS7'.
-        date : str
-            'YYYYMMDD'.
-        polarization : str
-            'HH', 'HV', 'VH' or 'VV'.
-
-        Returns
-        -------
-        str
-
-        Raises
-        ------
-        ValueError
-            For a (platform, phase) of no known orbit grid.
-
-        Examples
-        --------
-        >>> ESA._code('ERS-2', 'A', 129, 819, 'IS2', '19971218', 'VV')
-        'ER2_129_0819_IS2_19971218_VV'
-        """
-        if (platform, phase) not in _GRIDS:
-            raise ValueError(f'No orbit grid known for {platform} phase {phase!r}.')
-        field = f'{track:03d}' if _GRIDS[(platform, phase)][2] else f'{phase}{track:04d}'
-        return f'{_PREFIX[platform]}_{field}_{frame:04d}_{swath}_{date}_{polarization}'
-
-    @staticmethod
     def _parse_code(code):
         """
-        The fields of a scene code (ESA._code).
+        The fields of a scene code of the scene index (ERSorbits README "Names"): ENV_|ER1_|ER2_<track>_<frame:04d>_<swath>_
+        <YYYYMMDD>_<pol>, the track field <track:03d> on the 35-day grids (Envisat phase 2, ERS-1 phases C, R and G, ERS-2 phase
+        A) and <phase><track:04d> on the others (_field).
 
         Parameters
         ----------
@@ -2090,21 +1523,23 @@ class ESA(progressbar_joblib):
     @staticmethod
     def _path(basedir, code):
         """
-        The file of a scene: <basedir>/<folder>/<code>.<N1|E1|E2>, one folder per grid slot:
-        - a 3-digit track (the 35-day phases, where ERS-1 and ERS-2 share their ground tracks): ERS_<track>_<frame>_<swath>, shared by
+        The file of a scene: <basedir>/<folder>/<code>.<N1|E1|E2>, one folder per granule, the slot that holds the code's frame,
+        18 x (frame // 18) + 9 (ERSorbits README "Names": a scene off the grid lies in the folder of the slot that holds its
+        centre):
+        - a 3-digit track (the 35-day phases, where ERS-1 and ERS-2 share their ground tracks): ERS_<track>_<slot>_<swath>, shared by
           both satellites (U2b-S round 5: on the cached records the ERS-2 footprints of the 35-day phase A lie 0.03-0.10 degree east of
           the ERS-1 footprints of the same track in the archive records, a catalogue artefact, and within 0.02 degree in the delivery
           records, against a track spacing of 0.72 degree);
-        - a phase letter plus a track (every other phase): the satellite's own folder, ER1_<phase><track>_<frame>_<swath> or
-          ER2_<phase><track>_<frame>_<swath> (ERS-1 phase B and ERS-2 phase B of one track number are ground tracks 0.67 degree apart);
-        - Envisat: ENV_<track>_<frame>_<swath> (Envisat and ERS-2 share the 35-day track numbers).
+        - a phase letter plus a track (every other phase): the satellite's own folder, ER1_<phase><track>_<slot>_<swath> or
+          ER2_<phase><track>_<slot>_<swath> (ERS-1 phase B and ERS-2 phase B of one track number are ground tracks 0.67 degree apart);
+        - Envisat: ENV_<track>_<slot>_<swath> (Envisat and ERS-2 share the 35-day track numbers).
 
         Parameters
         ----------
         basedir : str
             The download folder.
         code : str
-            The scene code (ESA._code).
+            The scene code (ESA._parse_code).
 
         Returns
         -------
@@ -2114,126 +1549,40 @@ class ESA(progressbar_joblib):
         --------
         >>> ESA._path('data', 'ER1_129_0819_IS2_19960227_VV')
         'data/ERS_129_0819_IS2/ER1_129_0819_IS2_19960227_VV.E1'
-        >>> ESA._path('data', 'ER2_B0022_2782_IS2_20110315_VV')
-        'data/ER2_B0022_2782_IS2/ER2_B0022_2782_IS2_20110315_VV.E2'
+        >>> ESA._path('data', 'ENV_129_0815_IS2_20050824_VV')
+        'data/ENV_129_0819_IS2/ENV_129_0815_IS2_20050824_VV.N1'
         """
         import os
         info = ESA._parse_code(code)
         shared = info['prefix'] != 'ENV' and len(info['track']) == 3
-        folder = f'{"ERS" if shared else info["prefix"]}_{info["track"]}_{info["frame"]:04d}_{info["swath"]}'
+        slot = 18 * (info['frame'] // 18) + 9
+        folder = f'{"ERS" if shared else info["prefix"]}_{info["track"]}_{slot:04d}_{info["swath"]}'
         return os.path.join(basedir, folder, code + _EXTENSION[info['prefix']])
 
     @staticmethod
-    def _existing(basedir, productId):
+    def _existing(basedir, code):
         """
-        The complete crop file of a scene in basedir, found with no request (the code, which holds the frame, needs the
-        catalogue): the files <basedir>/<folder>/<prefix>_<track>_*_<date>_*.<ext> of the scene's satellite, track field and
-        date whose path is their code's (ESA._path), whose header is complete (_complete) and whose served scene is the ID's:
-        the MPH ABS_ORBIT equals the ID's orbit and the MPH SENSING_START lies within _SKIP_MATCH seconds of the ID's start.
-        None unless exactly one file matches.
+        The complete crop file of a scene in basedir, found by its code with no request: the file ESA._path names, when its header
+        is complete (_complete: its MPH TOT_SIZE equals the file size and its 19th DSD is the precise orbit).
 
         Parameters
         ----------
         basedir : str
             The download folder.
-        productId : str
-            The scene (ESA.search's sceneName).
+        code : str
+            The scene's code (ESA.search's code).
 
         Returns
         -------
         str or None
-            The file.
+            The file, or None when it is absent or not complete.
 
         Examples
         --------
-        >>> ESA._existing('data', 'ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000')
+        >>> ESA._existing('data', 'ENV_129_0819_IS2_20080116_VV')
         """
-        import glob
-        import os
-        import numpy as np
-        from .utils_envisat import _sph_time
-
-        info = ESA._parse_id(productId)
-        grid = _GRIDS.get((info['platform'], info['phase']))
-        if grid is None:
-            return None
-        prefix = _PREFIX[info['platform']]
-        field = f'{info["track"]:03d}' if grid[2] else f'{info["phase"]}{info["track"]:04d}'
-        pattern = f'{prefix}_{field}_*_{info["start"]:%Y%m%d}_*{_EXTENSION[prefix]}'
-        start = info['start'].replace(tzinfo=None)
-        found = []
-        for path in sorted(glob.glob(os.path.join(glob.escape(basedir), '*', pattern))):
-            try:
-                if ESA._path(basedir, os.path.basename(path)[:-len(_EXTENSION[prefix])]) != path:
-                    continue
-            except ValueError:
-                continue
-            header = _complete(path)
-            if header is None or header['mph'].get('ABS_ORBIT') != info['orbit']:
-                continue
-            try:
-                sensing = _sph_time(header['mph'].get('SENSING_START'))
-            except ValueError:
-                continue
-            delta = (sensing - np.datetime64(start, 'ns')) / np.timedelta64(1, 's')
-            if _SKIP_MATCH[0] <= delta <= _SKIP_MATCH[1]:
-                found.append(path)
-        return found[0] if len(found) == 1 else None
-
-    @staticmethod
-    def _scene_codes(scenes, bbox, retries=30, timeout_second=3):
-        """
-        The codes of scenes as ESA.search gives them over the bbox: per orbit of the scenes one catalogue query (the bbox
-        widened as the search widens it, _query_bbox; without a bbox the whole globe; the days of the scene's start +-1 h),
-        then the search's own listing (_listing) of the orbit's records over the bbox, every swath and polarization. Without a
-        bbox the AOI of each scene is its own catalogue footprint.
-
-        Parameters
-        ----------
-        scenes : list of str
-            productIds.
-        bbox : tuple of float or None
-            (west, south, east, north).
-        retries : int, optional
-            Attempts of each catalogue request (_socat). Default 30.
-        timeout_second : float, optional
-            Seconds between attempts. Default 3.
-
-        Returns
-        -------
-        dict
-            productId -> its row (as _listing gives it); a scene that the listing does not hold is absent.
-
-        Examples
-        --------
-        >>> ESA._scene_codes(['ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000'], (14.34, 40.323, 14.4, 40.363))
-        """
-        from datetime import timedelta
-        from shapely.geometry import box
-
-        geometry = None if bbox is None else box(*bbox)
-        groups = {}
-        for scene in scenes:
-            info = ESA._parse_id(scene)
-            first = (info['start'] - timedelta(hours=1)).date()
-            last = (info['start'] + timedelta(hours=1)).date() + timedelta(days=1)
-            groups.setdefault((info['collection'], info['platform'], info['orbit'], first, last), []).append(scene)
-        codes = {}
-        for (collection, platform, orbit, first, last), names in groups.items():
-            query = (-180.0, -90.0, 180.0, 90.0) if geometry is None else _query_bbox(geometry, collection)
-            records, _ = _parseable(_socat(collection, query, first.isoformat(), last.isoformat(), retries, timeout_second))
-            records = [row for row in records if _orbit_key(row) == (platform, orbit)]
-            if geometry is not None:
-                rows, _ = _listing(records, geometry, lambda row: True)
-                codes.update({row['sceneName']: row for row in rows if row['sceneName'] in names})
-                continue
-            for name in names:
-                record = next((row for row in records if row['productId'] == name), None)
-                if record is None:
-                    continue
-                rows, _ = _listing(records, _footprint(record), lambda row: True)
-                codes.update({row['sceneName']: row for row in rows if row['sceneName'] == name})
-        return codes
+        path = ESA._path(basedir, code)
+        return path if _complete(path) is not None else None
 
     def download(self, basedir, scenes, bbox=None, session=None, n_jobs=None, joblib_backend='loky', skip_exist=True,
                  retries=30, timeout_second=3, debug=False, origin=None):
@@ -2241,26 +1590,37 @@ class ESA(progressbar_joblib):
         Download Envisat and ERS scenes from the ESA (A)SAR Online Dissemination service, cropped to a bbox, with the precise
         orbit embedded.
 
-        The scenes are the sceneName values of ESA.search (productIds of the archive records). Each is stored as one
-        file, <basedir>/<folder>/<code>.<N1|E1|E2>, with the code and folder of its ESA.search row over the same bbox:
-        ENV_129_0801_IS2/ENV_129_0801_IS2_20080116_VV.N1, ERS_129_0819_IS2/ER1_129_0819_IS2_19960227_VV.E1 (the 35-day ERS
-        tracks share their folders), ER1_E1672_2655_IS2/... for the other ERS phases (ESA._path). Given the search's rows (a
-        GeoDataFrame with sceneName and code), each scene is stored under its row's code, with no catalogue query: a search
-        over a polygon keeps its codes when the download takes the polygon's bounds. Given IDs, the code needs the frame of
-        the scene's grid slot, which comes from the catalogue: one catalogue query per orbit (no login), then the search's own
-        selection over the bbox. Without a bbox the scene's own footprint is the AOI. A scene that this selection does not list
-        (another bbox than the search's, or a neighbour that adds nothing) is not stored, with a WARNING.
+        The scenes are named by the scene index (https://ersorbits.insar.dev/, its README, section "Scene index") as ESA.search
+        lists them: the search's rows, their sceneName values (the productIds of the archive records) or their codes. Each is
+        stored as one file, <basedir>/<folder>/<code>.<N1|E1|E2>, the folder the slot that holds the code's frame (ESA._path):
+        ENV_129_0819_IS2/ENV_129_0819_IS2_20080116_VV.N1, ERS_129_0819_IS2/ER1_129_0819_IS2_19960227_VV.E1 (the 35-day ERS tracks
+        share their folders), ER1_E1672_2655_IS2/... for the other ERS phases; an off-grid scene or an ERS extra record lies in the
+        folder of the slot that holds its own frame (ENV_129_0819_IS2/ENV_129_0815_IS2_20050824_VV.N1).
+        - Given the search's rows (a DataFrame with sceneName and code): each scene is stored under its row's code, with no index
+          read; the row's startTime, stopTime and geometry (its footprint) serve the checks before the request.
+        - Given codes: the code's band file of the index (<MISSION>/scenes/tracks/<track>/<180 x (frame // 180)>.csv) gives its
+          row: the productId, the begin, the end and the footprint. A code of a phase the index skips (its track field's phase
+          letter, ERS-1 E and F or ERS-2 X, or an ERS-1 3-digit track dated before phase C, phase R) is refused with no read.
+        - Given productIds: the track of the productId's orbit by the index's naming rule (README "Names": the phase's track
+          count and constant) gives the track's band files, read until the row is found; then the last band of the previous
+          orbit's track and the first of the next one's (a scene moved across the ascending node).
+        A code or productId that no row of the index holds (a phase without repeat passes, an orbit the index leaves out, a scene
+        without an orbit, or a record not in ESA's catalogue) refuses the call with one ValueError before any product request.
+        The index files read are kept for the process. When the scenes hold two records of one code (the data ESA catalogued
+        twice, README "Every granule listed"), the one with the earliest begin is downloaded (on a tie the smaller productId) and
+        the other is not stored, with a WARNING: one file per code.
 
-        Before any product request, the precise orbit of each scene's delivered span (its catalogue begin 1.6 s before to 17.7
-        s after, _DELIVERED; from ersorbits.insar.dev, no ESA request) is read: a refused orbit, or a bbox that the orbit puts
-        outside the delivered scene in time or outside the swath's slant range (the swath's near and far look angles, ESA's
-        Envisat swath table and the measured ERS headers, widened by 0.5 degree, _SWATH_LOOK), skips the scene with no
-        product request. On each scene left, the bbox's own extent is taken on the same orbit (utils_envisat.bbox_extent): in
-        lines at the largest PRF measured for the satellite and swath (_PRF_MAX), in range samples at its range sampling rate
-        (_RANGE_RATE). When it is under 512 lines or 512 range samples (_MIN_CROP_PIXELS) on any of them, the call is refused
-        with one ValueError before any product request, file or folder: a smaller crop is practically empty and cannot be
-        processed, and the bbox is not enlarged. ESA.search has no such minimum. The crop's lines are then taken from the
-        served header, as below.
+        Before any product request, with a bbox, the scene's footprint (the index's prediction of its product over the lines
+        ESA delivers) must meet the bbox, with no margin; a footprint that misses it skips the scene with no request (rows
+        given without geometry are not checked here: the crop decides). Then the precise orbit of ESA's sensing window of the
+        row inside a data take, [begin - 1.5 s, end + 2.5 s] (_WINDOW, README "Footprints"; for every kind of row;
+        a row without its end: begin + 15.1 s, the longest row), is read from ersorbits.insar.dev (no ESA request): a refused
+        orbit skips the scene with no product request. On each scene left, the bbox's own extent is
+        taken on the same orbit (utils_envisat.bbox_extent): in lines at the largest PRF measured for the satellite and swath
+        (_PRF_MAX), in range samples at its range sampling rate (_RANGE_RATE). When it is under 512 lines or 512 range samples
+        (_MIN_CROP_PIXELS) on any of them, the call is refused with one ValueError before any product request, file or folder:
+        a smaller crop is practically empty and cannot be processed, and the bbox is not enlarged. ESA.search has no such
+        minimum. The crop's lines are then taken from the served header, as below.
 
         Without an account (ESA() and no session) every product read goes through the cache proxy esar-cache-esa.insar.dev
         (_ESA_CACHE_PROXY), which signs in to ESA with its own account (a NOTE line says so when a scene is requested): no
@@ -2296,8 +1656,9 @@ class ESA(progressbar_joblib):
         'PRECISE ORBIT STATE VECTORS', about +-14 min around the scene (Envisat 60 s, ERS 30 s steps), its FILENAME the
         source orbit files (utils_envisat.read_precise_orbit reads it). GMTSAR's envi_slc_decode reads the file.
 
-        A scene is not stored, with a WARNING naming the reason, and the call goes on: the precise orbit puts the bbox
-        outside its delivered scene (no request); its orbit is refused (no orbit, a jump between joined arcs, a window
+        A scene is not stored, with a WARNING naming the reason and its code, and the call goes on: its footprint misses the
+        bbox (no request); another scene of its code is downloaded (one file per code); its orbit is refused (no orbit, a jump
+        between joined arcs, a window
         of the repository's no_orbit.csv, a leap second inside the orbit's nodes; before the request, and again for the
         served scene's times); its served scene holds no line of the bbox; its served scene holds less than 512 lines or
         512 range samples of the bbox (utils_envisat.bbox_extent clipped to the served product, after its header, no
@@ -2306,22 +1667,23 @@ class ESA(progressbar_joblib):
         requests of the call per collection: with an account (or a session), with ESA's limit for a standard account, 20
         L1 products per day and collection (no counter is shown by ESA); through the cache proxy, marked as such and
         with no limit quoted (through the proxy's one account the units IDX0d-IDX0h read the headers of 437 Envisat and
-        445 ERS products with no refusal). The same line counts the scenes skipped with no request by the precise orbit,
-        apart: outside the bbox in time, outside its swath, and with a refused orbit (the WARNING line counts the same
-        three kinds).
+        445 ERS products with no refusal). The same line counts the scenes skipped with no request, apart: those whose
+        footprint misses the bbox and those with a refused orbit (the WARNING line counts the same two kinds).
 
         Parameters
         ----------
         basedir : str
             Output directory.
         scenes : str, list or geopandas.GeoDataFrame
-            The sceneName values of ESA.search, such as 'ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000', a
-            newline-separated string of them, or the search's rows: with a code column, each scene is stored under its row's
-            code (a code of another satellite, date or track than the scene's is refused), and its startTime is the catalogue begin
-            of the check before the request (without startTime, the productId's start and one second more).
+            The sceneName values of ESA.search, such as 'ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000', or its
+            codes, such as 'ENV_129_0819_IS2_20080116_VV' (one name, a list or a newline-separated string of them, both kinds
+            mixed), or the search's rows: with a code column, each scene is stored under its row's code (a code of another
+            satellite or date than the scene's is refused); its startTime and stopTime are the begin and the end of the checks
+            before the request (without startTime, the productId's start and one second more; without stopTime, the begin and
+            15.1 s) and its geometry the footprint checked against the bbox (without geometry, none).
         bbox : tuple or None, optional
-            (west, south, east, north) in WGS84 degrees, the bbox of the search (its codes are those of the search over it).
-            None downloads the whole products. Default None.
+            (west, south, east, north) in WGS84 degrees. A scene whose footprint misses it is not stored. None downloads the
+            whole products. Default None.
         session : requests.Session, optional
             A signed-in session; None signs in with ESA(username, password), or uses the cache proxy without an account.
             Default None.
@@ -2332,8 +1694,9 @@ class ESA(progressbar_joblib):
             Backend of the parallel downloads. Default 'loky'.
         skip_exist : bool, optional
             True skips a scene whose file exists complete (its MPH TOT_SIZE equals the file size and its 19th DSD is the
-            precise orbit) with no request at all: no catalogue query, no sign-in, no product request; the file is found by
-            the served scene's orbit and sensing start (ESA._existing). False downloads every scene again. Default True.
+            precise orbit) with no sign-in and no product request: the file named by its code (ESA._existing; given a
+            productId, its code is read from the index first; given rows or codes, no request at all). False downloads every
+            scene again. Default True.
         retries : int, optional
             Attempts of each request, the first one included; 0 makes one attempt, as 1 does (HTTP.attempts). A failure a
             retry cannot change (HTTP.final) is not retried. The 202 waits are not attempts; a product request that fails
@@ -2347,8 +1710,8 @@ class ESA(progressbar_joblib):
             'https://host[/prefix]', or a bare host such as 'esar-cache-r2.insar.dev' (https:// is added). Every product
             read is then the file <origin>/<collection>/<productId>/<offset>/<length>.bin (the header, the first and last
             records and the blocks, the same requests as through the cache proxy), with no sign-in and no account
-            (ESA(username, password) is ignored); the catalogue query, skip_exist and the precise-orbit checks are as
-            without it. A scene the origin does not hold (HTTP 404) is not stored, as 'not_in_origin', with no ESA request;
+            (ESA(username, password) is ignored); the scene index reads, skip_exist and the checks before the request are
+            as without it. A scene the origin does not hold (HTTP 404) is not stored, as 'not_in_origin', with no ESA request;
             another call without origin downloads such scenes from ESA, skip_exist skipping the stored ones. Not with a
             session. None reads from the cache proxy or ESA as above. Default None.
 
@@ -2360,10 +1723,11 @@ class ESA(progressbar_joblib):
         Raises
         ------
         ValueError
-            Before any request: no scene, a malformed sceneName or code, a row's code of another satellite, date or track, one scene
+            Before any request: no scene, a malformed sceneName or code, a row's code of another satellite or date, one scene
             given with two codes, a malformed bbox, or an origin with another scheme than http or https or together with a
-            session. Before any product request (after the catalogue query and the precise-orbit
-            checks): a bbox under 512 x 512 radar pixels on a scene to request. A refused sign-in (with an account).
+            session. Before any product request: a code or productId
+            that no row of the scene index holds (after the index reads); a bbox under 512 x 512 radar pixels on a scene to
+            request (after the precise-orbit checks). A refused sign-in (with an account).
 
         Examples
         --------
@@ -2372,6 +1736,8 @@ class ESA(progressbar_joblib):
         >>> # one Envisat scene, the lines of a bbox of about 15 x 5 km at the middle of its served product, at most 2,033 lines
         >>> # and 803 range samples (a bbox of 5 x 4.4 km there, at most 1,362 lines and 297 range samples, is refused)
         >>> esa.download('data', 'ASA_IMS_1PNESA20080116_204713_000000152065_00129_30744_0000', bbox=(14.28, 40.32, 14.46, 40.365))
+        >>> # the same scene by its code
+        >>> esa.download('data', 'ENV_129_0819_IS2_20080116_VV', bbox=(14.28, 40.32, 14.46, 40.365))
         >>> # the rows of a search
         >>> esa.download('data', ESA.search(geometry=AOI, startTime='2008-01-01', stopTime='2008-12-31'), bbox=AOI.bounds)
         >>> # the same rows read from an origin that holds the cache proxy's requests
@@ -2391,7 +1757,7 @@ class ESA(progressbar_joblib):
             if 'code' in scenes.columns:
                 # the search's rows: their codes and folders are taken as they are
                 for _, row in scenes.iterrows():
-                    item = {key: row[key] for key in ('code', 'startTime', 'swath') if key in scenes.columns}
+                    item = {key: row[key] for key in ('code', 'startTime', 'stopTime', 'geometry') if key in scenes.columns}
                     name = row['sceneName'].strip() if isinstance(row['sceneName'], str) else row['sceneName']
                     if name in given and given[name]['code'] != item['code']:
                         raise ValueError(f'ESA scene {name} is given with two codes: {given[name]["code"]}, {item["code"]}.')
@@ -2402,19 +1768,21 @@ class ESA(progressbar_joblib):
         elif hasattr(scenes, 'tolist'):
             scenes = scenes.tolist()
         elif not isinstance(scenes, (list, tuple)):
-            raise ValueError(f'ESA scenes {type(scenes).__name__}: give the sceneName values of ESA.search.')
+            raise ValueError(f'ESA scenes {type(scenes).__name__}: give the sceneName values or the codes of ESA.search.')
         scenes = list(dict.fromkeys(s.strip() if isinstance(s, str) else s for s in scenes if not isinstance(s, str) or s.strip()))
         if not scenes:
-            raise ValueError('No ESA scene to download: give the sceneName values of ESA.search.')
-        infos = {scene: ESA._parse_id(scene) for scene in scenes}
+            raise ValueError('No ESA scene to download: give the sceneName values or the codes of ESA.search.')
+        # a code of the index (ESA._parse_code) or a productId (ESA._parse_id): a malformed name raises
+        codes = [name for name in scenes if name not in given and isinstance(name, str) and _CODE.match(name)]
+        for name in codes:
+            ESA._parse_code(name)
+        infos = {name: ESA._parse_id(name) for name in scenes if name not in codes}
         for scene, item in given.items():
-            # a row's code names the scene's satellite, date and track (its track field: <track:03d>, or a phase letter and
-            # <track:04d>; the catalogue's track equals the productId's, measured on the 97,942 cached records)
+            # a row's code names the scene's satellite and date (its track may differ from the productId's: the index derives
+            # the track from the orbit, README "Names")
             code, info = ESA._parse_code(item['code']), infos[scene]
             if code['prefix'] != _PREFIX[info['platform']] or code['date'] != f'{info["start"]:%Y%m%d}':
                 raise ValueError(f'ESA scene {scene}: its code {item["code"]} names another satellite or date.')
-            if int(code['track'][-4:]) != info['track']:
-                raise ValueError(f'ESA scene {scene}: its code {item["code"]} names another track than the scene\'s {info["track"]}.')
         bbox = _bbox(bbox)
         if origin is not None:
             # 'https://host[/prefix]' or a bare host (https:// added), with no trailing '/'
@@ -2428,9 +1796,38 @@ class ESA(progressbar_joblib):
             origin = text
         jobs = download_jobs(_JOBS if n_jobs is None else n_jobs)
 
-        # the complete files, found with no request
-        existing = {scene: ESA._existing(basedir, scene) for scene in scenes} if skip_exist else {}
-        pending = [scene for scene in scenes if existing.get(scene) is None]
+        # the rows of the scenes: as given, or from the scene index; a code whose file exists needs no read
+        rows = {scene: dict(item) for scene, item in given.items()}
+        order = [scene for scene in scenes if scene in given]
+        existing = [code for code in codes if skip_exist and ESA._existing(basedir, code) is not None]
+        lookup = [name for name in scenes if name not in given and name not in existing]
+        if lookup:
+            with _NetrcFreeSession() as index_session:
+                found, missing = _index_lookup(lookup, lambda path: _index_read(index_session, path))
+            if missing:
+                listed = '; '.join(f'{name}: {reason}' for name, reason in list(missing.items())[:3])
+                more = f'; and {len(missing) - 3} more' if len(missing) > 3 else ''
+                counted = '1 ESA scene is' if len(missing) == 1 else f'{len(missing)} ESA scenes are'
+                raise ValueError(f'{counted} not in the scene index, nothing was downloaded: {listed}{more}.')
+            for name in lookup:
+                # a code of two records: the earliest begin, on a tie the smaller productId (README "Every granule listed")
+                row = min(found[name], key=lambda r: (_epoch(r['begin']), r['productId']))
+                scene = row['productId']
+                if scene not in rows:
+                    rows[scene] = dict(code=row['code'], startTime=row['begin'], stopTime=row['end'],
+                                       geometry=_polygon(row['footprint']))
+                    order.append(scene)
+                    infos.setdefault(scene, ESA._parse_id(scene))
+
+        # the row's begin, the productId's start (whole seconds) when the row has none; the row's end, None when it has none
+        begins, ends = {}, {}
+        for scene in order:
+            start, stop = rows[scene].get('startTime'), rows[scene].get('stopTime')
+            begins[scene] = _epoch(start) if isinstance(start, str) and start else infos[scene]['start'].timestamp()
+            ends[scene] = _epoch(stop) if isinstance(stop, str) and stop else None
+
+        # the complete files, found by their codes with no request
+        pending = [scene for scene in order if not (skip_exist and ESA._existing(basedir, rows[scene]['code']) is not None)]
         if not pending:
             return None
         # no account and no session: every product read goes through the cache proxy, with no sign-in
@@ -2439,36 +1836,36 @@ class ESA(progressbar_joblib):
             # an origin: every product read from it, with no sign-in and no account
             proxy = False
 
-        # the codes of the search: the rows given, or the search's selection from the catalogue
-        if given:
-            rows = {scene: given[scene] for scene in pending}
-        else:
-            rows = ESA._scene_codes(pending, bbox, retries=retries, timeout_second=timeout_second)
-        reasons, tasks = {}, []
+        reasons, tasks, by_code = {}, [], {}
         for scene in pending:
-            if scene not in rows:
-                reasons[scene] = ('not_listed', 'ESA.search does not list it over ' + ('the bbox' if bbox else 'its footprint'))
+            by_code.setdefault(rows[scene]['code'], []).append(scene)
+        for code, names in by_code.items():
+            # one file per code: the earliest begin, on a tie the smaller productId
+            taken = min(names, key=lambda scene: (begins[scene], scene))
+            for scene in names:
+                if scene != taken:
+                    reasons[scene] = ('shared', f'{taken} has the same code and is downloaded instead (the earliest begin, on a '
+                                                f'tie the smaller productId): one file per code')
+        for scene in pending:
+            if scene in reasons:
                 continue
-            path = ESA._path(basedir, rows[scene]['code'])
-            if skip_exist and _complete(path) is not None:
-                continue
-            info = infos[scene]
-            start = rows[scene].get('startTime')
-            # the catalogue begin; the productId's start (whole seconds) widened by one second when the row has none
-            begin = _epoch(str(start)) if isinstance(start, str) and start else info['start'].timestamp()
+            row, info = rows[scene], infos[scene]
+            start = row.get('startTime')
+            geometry = row.get('geometry')
             url = (f'{_ESA_CACHE_PROXY}/{info["collection"]}/{scene}' if proxy
                    else _OADS_URL.format(info['collection'], scene, _EXTENSION[_PREFIX[info['platform']]]))
             tasks.append(dict(scene=scene, satellite=info['platform'], collection=info['collection'], url=url, proxy=proxy,
-                              path=path, bbox=bbox, retries=retries, timeout_second=timeout_second, wait=_PROCESSING_WAIT,
-                              min_pixels=_MIN_CROP_PIXELS, debug=debug, begin=begin,
-                              swath=ESA._parse_code(rows[scene]['code'])['swath']))
+                              path=ESA._path(basedir, row['code']), bbox=bbox, retries=retries, timeout_second=timeout_second,
+                              wait=_PROCESSING_WAIT, min_pixels=_MIN_CROP_PIXELS, debug=debug, begin=begins[scene], end=ends[scene],
+                              footprint=geometry if getattr(geometry, 'is_empty', True) is False else None,
+                              swath=ESA._parse_code(row['code'])['swath']))
             if origin is not None:
                 tasks[-1].update(url=f'{origin}/{info["collection"]}/{scene}', origin=True)
             if not (isinstance(start, str) and start):
                 tasks[-1]['begin_late'] = 1.0
 
-        # the precise orbit of each scene before its request: a refused orbit, or a bbox outside the delivered scene, is
-        # skipped with no product request
+        # the footprint and the precise orbit of each scene before its request: a footprint that misses the bbox, or a refused
+        # orbit, is skipped with no product request
         skipped, extents = {}, {}
         if tasks:
             cache = {}
@@ -2477,7 +1874,7 @@ class ESA(progressbar_joblib):
                     t0 = time.monotonic()
                     status, reason, extent = _precheck(task, orbit_session, cache)
                     if debug:
-                        print(f'ESA {task["scene"]}: precise orbit check {status or "requested"}'
+                        print(f'ESA {task["scene"]}: footprint and precise orbit check {status or "requested"}'
                               f'{"" if extent is None else f", the bbox {extent[0]} lines x {extent[1]} range samples"} '
                               f'in {time.monotonic() - t0:.1f} s')
                     if status is not None:
@@ -2533,7 +1930,7 @@ class ESA(progressbar_joblib):
 
         for scene in pending:
             if scene in reasons:
-                print(f'WARNING: ESA scene {scene} is not stored: {reasons[scene][1]}.')
+                print(f'WARNING: ESA scene {scene} ({rows[scene]["code"]}) is not stored: {reasons[scene][1]}.')
         counts = {collection: 0 for collection in dict.fromkeys(infos[scene]['collection'] for scene in pending)}
         for task, result in zip(tasks, results):
             counts[task['collection']] += bool(result['requested'])
@@ -2548,16 +1945,14 @@ class ESA(progressbar_joblib):
             for task, result in zip(tasks, results):
                 read[task['collection']] += bool(result['requested']) and result['status'] != 'not_in_origin'
             requested = f'none; read from the origin {origin}: {", ".join(f"{c} {n}" for c, n in read.items())}'
-        print(f'ESA product requests in this call: {requested}; skipped with no request by the precise orbit: '
-              f'{kinds.count("outside_time")} outside the bbox in time, {kinds.count("outside_swath")} outside its swath, '
-              f'{kinds.count("no_orbit")} with a refused orbit.')
+        print(f'ESA product requests in this call: {requested}; skipped with no request: {kinds.count("outside")} whose footprint '
+              f'misses the bbox, {kinds.count("no_orbit")} with a refused orbit.')
         if reasons:
             kinds = [kind for kind, _ in reasons.values()]
             absent = '' if origin is None else f', {kinds.count("not_in_origin")} not in the origin'
-            print(f'WARNING: {len(reasons)} of {len(scenes)} ESA scenes are not stored ({kinds.count("not_listed")} not listed '
-                  f'for the {"bbox" if bbox else "footprint"}, {kinds.count("outside_time")} skipped with no request as the '
-                  f'precise orbit puts the bbox outside them in time, {kinds.count("outside_swath")} outside their swath, '
-                  f'{kinds.count("no_orbit")} without an orbit, {kinds.count("no_aoi")} '
+            print(f'WARNING: {len(reasons)} of {len(scenes)} ESA scenes {"is" if len(reasons) == 1 else "are"} not stored ({kinds.count("outside")} skipped with no '
+                  f'request as their footprint misses the bbox, {kinds.count("shared")} sharing the code of a scene downloaded '
+                  f'instead, {kinds.count("no_orbit")} without an orbit, {kinds.count("no_aoi")} '
                   f'without a line of the bbox, {kinds.count("small")} with less than {_MIN_CROP_PIXELS} x {_MIN_CROP_PIXELS} '
                   f'radar pixels of the bbox, {kinds.count("not_served")} not served by ESA within {_PROCESSING_WAIT / 60:g} '
                   f'min, {kinds.count("failed")} failed to download{absent}): '
@@ -2571,56 +1966,48 @@ class ESA(progressbar_joblib):
     @staticmethod
     def search(geometry, startTime=None, stopTime=None, flightDirection=None, platform='ENVISAT', polarization=None, swath=None):
         """
-        Search the ESA catalogue (SO-Cat, no login) for the Envisat and ERS scenes that the AOI may reach.
+        Search the Envisat and ERS scene index (https://ersorbits.insar.dev/, no login) for the scenes whose footprint meets the AOI.
 
-        One row per scene that the AOI may reach, per orbit, swath and polarization. Every scene is downloaded and cropped on its own
-        and stored as its own file; the core library merges them. The AOI may be of any size: the search has no minimum (ESA.download
-        refuses a bbox under 512 x 512 radar pixels). The scenes are the regular scenes (U2a: the archive records
-        of 15 s, with one record of each group of records that start together) and, for ERS, the extra records (the records whose
-        catalogue span is 1 s longer than the acquisition) that fill a part of the AOI that no regular scene covers, such as a slot
-        whose regular record is missing from the catalogue. A record is an archive record of a scene when it is not a delivery
-        record (the records ESA created in 2025 for the copies it delivered on request have a zero-padded orbit number and track,
-        or the centre field REOD, and are never listed) and its acquisition lasts at most 15.1 s. A scene may reach the AOI when its
-        archive span meets the AOI's time window after the ascending node: the nominal-orbit model of the AOI's vertices (U2a Q1)
-        widened by 2 frames (1.7 s) for the model's error. The archive span of a regular scene is its catalogue span, that of an
-        extra record its acquisition. ESA delivers fixed standard scenes with "an overlap between scenes ... added" (ESA OTF user
-        manual v2.5: 1.5 s before and 2.5 s after the 15 s span, U2a); the overlap selects nothing, so the same slots serve the AOI on
-        every date (the crop keeps the overlap's lines of a listed scene). The archive spans tile the track except at data-take
-        changes and missing records, where the delivered overlap of the listed scenes covers the gap; at the end of a data take no
-        scene holds data past the acquisition. A
-        neighbour that holds no AOI line is skipped by the download with a WARNING. The orbits are those with a scene whose footprint meets the AOI widened by 0.1 degree
-        (the ERS-2 footprints of the catalogue sit up to 0.08 degree east). On the grids whose node longitude is not measured (Envisat
-        phase 3, ERS-2 phase B) the AOI's time window is the span of the scenes whose footprint meets the AOI widened by 0.2 degree,
-        with a WARNING. A catalogue record whose productId has no known format, or holds an impossible date or time (month 13,
-        hour 25), is left out with a WARNING naming it (the delivery records with the centre field REOD are read; they are never
-        listed, like the other delivery records).
+        The index lists every Envisat ASAR (ASA_IMS_1P) and ERS-1/2 SAR (SAR_IMS_1P) archive scene of ESA's catalogue that the
+        precise orbits of the same repository place, with a stable code, its acquisition and the footprint of its product
+        predicted from the orbit over the lines ESA delivers: ESA's sensing window, [begin - 1.5 s, end + 2.5 s] clipped at
+        the ends of the data take, less the focusing margin of the satellite and swath (the repository's README, sections
+        "Scene index" and "Footprints"). The search reads the 5 x 5 degree tile files that the AOI's bounds touch (a tile
+        without scenes is not served, HTTP 404, and lists nothing), takes the granules (track, slot, swath, direction) whose
+        outline meets the AOI, reads the band file of each granule's track and slot, and keeps the rows whose footprint meets
+        the AOI, no margin and no orbit model (_index_rows). Among them, per orbit, swath and polarization, it lists a scene
+        only for a part of the AOI wider than 500 m that the scenes listed before it do not cover, the one adding most first,
+        the regular scenes before the off-grid scenes and the ERS extra records (_choose): a scene whose part of the AOI
+        another scene of its orbit covers is not listed. An AOI that is itself not wider than 500 m (a point, a small box)
+        takes any part that is not empty, so every orbit that meets it gives a row. Of two regular records under one code
+        (the same data catalogued twice) the earlier is listed, the one ESA.download takes. The index files read are kept for
+        the process (_INDEX_CACHE): a file is read once. The AOI may be of any size: the search has no minimum (ESA.download
+        refuses a bbox under 512 x 512 radar pixels).
 
-        The frame of a code is its scene's grid slot: regular scenes start on every 18th frame of the 7200 frames of an orbit,
-        fixed to the ascending node, and the slot centre 18 k + 9 is the same code on every date. On the ground the Envisat
-        grid moves with the season (up to 3.5 frames, 20 km, on track 129), so an Envisat AOI near a slot edge is held by one
-        slot on some dates and the next on others; ERS is stable within 0.44 frame (FABLE_ESA_review.md F6). Every regular scene on the grid that may
-        reach the AOI is listed. A regular scene shifted off the grid at a data-take edge (or the later of two scenes starting
-        together) and the extra records are listed only when they cover a part of the AOI's window that no other listed scene covers:
-        the scene that adds the most is listed first (a regular scene before an extra record when they add the same), and the listing
-        goes on until none adds any (the result does not depend on the order of the catalogue's answer). Such a scene takes the slot
-        of its centre, or, when a listed scene of its orbit holds that slot, the nearest free slot it overlaps. When there is none, it
-        is named by its own centre frame, round(7200 t / T), with a WARNING.
+        The AOI is taken in its frame (utils_grid.normalize_geometry): -180..180, or 0..360 when it crosses 180 degrees
+        (continuous longitudes past 180 or below -180, or a MultiPolygon split at 180), and its footprints are given in that
+        frame. An AOI with a pole inside or wider than 180 degrees is refused before any request.
 
-        The folder of a scene (ESA._path): ERS_<track>_<frame>_<swath> for the 35-day phases, shared by ERS-1 and ERS-2 (a 3-digit track
-        in the code); ER1_<phase><track>_<frame>_<swath> or ER2_<phase><track>_<frame>_<swath> for every other phase of ERS (ERS-1 and
-        ERS-2 of one track number there are different ground tracks); ENV_<track>_<frame>_<swath> for Envisat.
+        The code is the index's: <ENV|ER1|ER2>_<track>_<frame:04d>_<swath>_<YYYYMMDD>_<pol>, the track with 3 digits on the
+        35-day grids and the phase letter and 4 digits on the others, the frame from the scene's time after the ascending node on
+        ESA's catalogue grid (a regular scene the centre of its slot, 18 k + 9; an off-grid scene or an ERS extra record its own
+        frame). The folder of a scene (ESA._path), named by the slot that holds its frame, 18 x (frame // 18) + 9:
+        ERS_<track>_<slot>_<swath> for the 35-day phases, shared by ERS-1 and ERS-2 (a 3-digit track in the code);
+        ER1_<phase><track>_<slot>_<swath> or ER2_<phase><track>_<slot>_<swath> for every other phase of ERS;
+        ENV_<track>_<slot>_<swath> for Envisat.
 
         Parameters
         ----------
         geometry : shapely geometry, geopandas.GeoDataFrame or geopandas.GeoSeries
-            The AOI in longitude and latitude; a closed LineString is taken as its Polygon.
+            The AOI in longitude and latitude; across 180 degrees, continuous longitudes or a MultiPolygon split at 180 (a
+            polygon whose vertices jump across 180 is refused); a closed LineString is taken as its Polygon.
         startTime, stopTime : str, optional
-            The time interval; a date 'YYYY-MM-DD' covers the whole day. None: the start or end of the missions.
+            The time interval of the scene's begin; a date 'YYYY-MM-DD' covers the whole day. None: no bound.
         flightDirection : str, optional
             'A' or 'ASCENDING', 'D' or 'DESCENDING'; None for both.
         platform : str or list, optional
-            'ENVISAT', 'ERS-1', 'ERS-2' or 'ERS' (both ERS satellites), one name, a comma-separated string or a list.
-            Envisat is the ASA_IMS_1P collection, ERS-1 and ERS-2 the SAR_IMS_1P collection. Default 'ENVISAT'.
+            'ENVISAT', 'ERS-1', 'ERS-2' or 'ERS' (both ERS satellites), one name, a comma-separated string or a list: the
+            index folders ENVISAT, ERS1 and ERS2. Default 'ENVISAT'.
         polarization : str or list, optional
             'HH', 'HV', 'VH' or 'VV', one name, a comma-separated string or a list; None for all. Default None.
         swath : str or list, optional
@@ -2630,26 +2017,28 @@ class ESA(progressbar_joblib):
         -------
         geopandas.GeoDataFrame
             One row per scene, sorted by startTime, CRS EPSG:4326: sceneName (the productId, the ID the download takes), code,
-            platform, track, phase, frame, swath, polarization, flightDirection, orbitNumber, startTime (beginAcquisition), kind and
-            geometry (the catalogue footprint). kind tells how the scene is served: 'regular' for a regular scene that starts on the
-            orbit's frame grid, 'offgrid' for a regular scene shifted off the grid (Envisat, at a data-take edge) and 'extra' for an
-            ERS extra record (processed by ESA on request).
+            platform, track, phase, frame, swath, polarization, flightDirection ('ASCENDING' or 'DESCENDING'), orbitNumber (the
+            orbit that holds the scene's centre), startTime and stopTime (the acquisition begin and end, the row's begin and
+            end), kind and geometry (the index footprint, in the AOI's frame). kind tells how ESA serves the scene: 'regular' for a regular scene that starts on the orbit's frame
+            grid, 'offgrid' for a regular scene off the grid and 'extra' for an ERS extra record.
 
         Raises
         ------
         ValueError
-            For an unknown platform (also one that is neither a string nor a list), swath, polarization or flightDirection, or an
-            AOI that crosses 180 degrees of longitude.
+            Before any request: an unknown platform (also one that is neither a string nor a list), swath, polarization or
+            flightDirection, or an AOI that utils_grid.normalize_geometry refuses (a pole inside, wider than 180 degrees).
+        IOError
+            A band file of a granule that a tile lists is not served (an index that is not consistent); the last failure of
+            a read after its attempts.
 
         Examples
         --------
         >>> ESA.search(geometry=AOI, startTime='2005-01-01', stopTime='2008-12-31', flightDirection='A', platform='ENVISAT', swath='IS2')
         """
-        import warnings
         import geopandas as gpd
         import pandas as pd
         import shapely
-        from datetime import date, timedelta, datetime, timezone
+        from .utils_grid import normalize_geometry
 
         satellites = []
         for name in _names(platform, tuple(_PLATFORMS), 'platform') or []:
@@ -2664,11 +2053,12 @@ class ESA(progressbar_joblib):
             raise ValueError(f'Unknown flightDirection {flightDirection!r}: use A, ASCENDING, D, DESCENDING or None.')
         direction = directions[key]
 
+        # one geometry in the AOI's frame (-180..180, or 0..360 across 180), the rows of a GeoDataFrame first moved into one frame
         if isinstance(geometry, (gpd.GeoDataFrame, gpd.GeoSeries)):
-            geometry = geometry.geometry.union_all()
+            geometry = normalize_geometry(geometry).geometry.union_all()
         if geometry.geom_type == 'LineString' and geometry.coords[0] == geometry.coords[-1]:
             geometry = shapely.geometry.Polygon(geometry.coords)
-        _check_aoi(geometry)
+        geometry = normalize_geometry(geometry)
 
         def bound(value, end):
             if value is None:
@@ -2679,29 +2069,11 @@ class ESA(progressbar_joblib):
             return _epoch(text)
         t0, t1 = bound(startTime, False), bound(stopTime, True)
 
-        records = []
-        for collection in dict.fromkeys(_COLLECTION[s] for s in satellites):
-            span = _SOCAT_SPAN[collection]
-            first = datetime.fromtimestamp(t0, timezone.utc).date().isoformat() if t0 is not None else span[0]
-            last = (datetime.fromtimestamp(t1, timezone.utc).date() + timedelta(days=1)).isoformat() if t1 is not None else span[1]
-            records += _socat(collection, _query_bbox(geometry, collection), first, last)
-        records, left_out = _parseable(records)
-        for row in left_out:
-            print(f'WARNING: ESA record {row.get("productId")!r} has no known productId format or holds an impossible date or time: '
-                  f'it is not listed.')
-
-        def wanted(row):
-            b = _epoch(row['beginAcquisition'])
-            return (_platform(row) in satellites
-                    and (t0 is None or b >= t0) and (t1 is None or b <= t1)
-                    and (direction is None or row['orbitDirection'] == direction)
-                    and (swaths is None or row['swathIdentifier'] in swaths)
-                    and (polarizations is None or row['polarisationChannels'].strip().upper() in polarizations))
-        rows, notes = _listing(records, geometry, wanted)
-        for note in notes:
-            print(note)
+        with _NetrcFreeSession() as session:
+            rows = _choose(_index_rows(geometry, satellites, t0, t1, direction, swaths, polarizations,
+                                       lambda path: _index_read(session, path)), geometry)
         columns = ['sceneName', 'code', 'platform', 'track', 'phase', 'frame', 'swath', 'polarization', 'flightDirection',
-                   'orbitNumber', 'startTime', 'kind', 'geometry']
+                   'orbitNumber', 'startTime', 'stopTime', 'kind', 'geometry']
         if not rows:
             return gpd.GeoDataFrame(pd.DataFrame(columns=columns), geometry='geometry', crs='EPSG:4326')
         gdf = gpd.GeoDataFrame(pd.DataFrame(rows, columns=columns), geometry='geometry', crs='EPSG:4326')

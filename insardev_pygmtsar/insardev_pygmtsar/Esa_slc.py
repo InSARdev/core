@@ -88,7 +88,7 @@ class Esa_slc(Satellite):
         for _, path in files:
             exists(path)
 
-        # the mission of a record from its file (utils_esa: ESA._code)
+        # the mission of a record from its file (utils_esa: the scene index's code)
         missions = {'.N1': 'ENVISAT', '.E1': 'ERS-1', '.E2': 'ERS-2'}
         records = []
         for prefix, path in files:
