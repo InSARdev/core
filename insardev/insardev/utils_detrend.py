@@ -2220,24 +2220,24 @@ def trend2d_model_join(coef):
 def trend2d_table(coef, stats, k, var_names, degree, key, nd, iref, union):
     """Print trend2d(debug=True)'s table of one burst: each date's turn across
     every variable (the constant alone without a covariate), its coherence,
-    pixels and reach, and the dates that did not resolve."""
+    pixels and reach, and the dates that did not resolve. The table is ONE
+    print, so the tables of two bursts printed by their own tasks never mix."""
     _cf = np.asarray(coef)
     _det = _cf[:, k + 1] == 0
     _span = stats[k:2 * k]
     # degree 0 has no gradient columns to show, only the constant
     _tv = var_names if degree else []
     _kt = len(_tv)
-    print(f"trend2d('{key}'): {nd} dates, {k} "
-          f"variables {var_names}, degree {degree}, "
-          f"referenced to date {iref}"
-          + (" [one fit for every burst]" if union else ""),
-          flush=True)
+    lines = [f"trend2d('{key}'): {nd} dates, {k} "
+             f"variables {var_names}, degree {degree}, "
+             f"referenced to date {iref}"
+             + (" [one fit for every burst]" if union else "")]
     hdr = ("    date " + " ".join(f"{v:>12s}" for v in _tv)
            + ("" if degree else f"{'intercept':>12s} {'stderr':>9s}"))
-    print(hdr + f"{'coh':>9s} {'pixels':>12s}  "
-          + " ".join(f"{'resolution ' + v:>13s}" for v in _tv)
-          + ("   [rad across the variable's span]" if degree
-             else "   [rad]"), flush=True)
+    lines.append(hdr + f"{'coh':>9s} {'pixels':>12s}  "
+                 + " ".join(f"{'resolution ' + v:>13s}" for v in _tv)
+                 + ("   [rad across the variable's span]" if degree
+                    else "   [rad]"))
     _tag = {1: 'no pixels or a half with none', 2: 'walked out of `range`',
             3: 'degenerate covariate', 4: 'did not converge',
             5: 'beaten on the global lattice', 6: 'below the noise level'}
@@ -2247,18 +2247,26 @@ def trend2d_table(coef, stats, k, var_names, degree, key, nd, iref, union):
             f"{_cf[d, k + 5 + i] * _span[i]:13.4f}"
             for i in range(_kt))
         if not _det[d]:
-            print(f"    {d:4d} " + " ".join(f"{chr(45) * 2:>12s}"
-                  for _ in range(max(_kt, 1)))
-                  + ("" if degree else f" {chr(45) * 2:>9s}")
-                  + f" {_coh:8.5f} {int(_cf[d, k + 4]):12,d}  "
-                  f"{_reach}   {_tag[int(_cf[d, k + 1])]}",
-                  flush=True)
+            lines.append(f"    {d:4d} " + " ".join(f"{chr(45) * 2:>12s}"
+                         for _ in range(max(_kt, 1)))
+                         + ("" if degree else f" {chr(45) * 2:>9s}")
+                         + f" {_coh:8.5f} {int(_cf[d, k + 4]):12,d}  "
+                         f"{_reach}   {_tag[int(_cf[d, k + 1])]}")
             continue
         row = (" ".join(f"{_cf[d, i] * _span[i]:12.4f}"
                         for i in range(_kt)) if degree
                else f"{_cf[d, k]:12.4f} {_cf[d, 2 * k + 5]:9.4f}")
-        print(f"    {d:4d} {row} {_coh:8.5f} "
-              f"{int(_cf[d, k + 4]):12,d}  {_reach}", flush=True)
+        lines.append(f"    {d:4d} {row} {_coh:8.5f} "
+                     f"{int(_cf[d, k + 4]):12,d}  {_reach}")
+    print("\n".join(lines), flush=True)
+
+
+def _trend2d_table_for_dask(coef, *, stats, k, var_names, degree, key, nd, iref, union):
+    """The task of trend2d(debug=True): prints the table of the model's
+    coefficients (trend2d_table) when the model is computed, and hands them
+    on unchanged. One task per fit (a burst, or the union)."""
+    trend2d_table(coef, stats, k, list(var_names), degree, key, nd, iref, union)
+    return coef
 
 
 def trend2d_referenced(data, ref=None):

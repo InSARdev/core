@@ -254,7 +254,7 @@ class BatchComplex(BatchCore):
         return Batch(model_result)
 
     def predict(self, model, baseline: 'str | None' = 'BPR',
-                ref=None, vars=None) -> 'Batch':
+                ref=None, vars=None, strict: bool = True) -> 'Batch':
         """
         Predicted per-date phase from a fit1d_network() or fit1d() model.
 
@@ -303,6 +303,18 @@ class BatchComplex(BatchCore):
             Only for a trend2d() model: the covariates it names, at this
             stack's posting, when the stack does not carry them itself -- the
             same argument detrend() takes.
+        strict : bool
+            Only for a trend2d() model or a trend3d() field, whose numbers are
+            per date: what a date the model lacks, or cannot resolve (a NaN
+            coefficient), gives. True (default): the date is left out, so the
+            prediction holds the model's resolved dates. False: the stack's
+            dates, such a date predicted as zero phase (a model evaluated with
+            zero coefficients, NaN where a covariate is NaN). A NaN pixel is NaN
+            either way. A fit1d model has no dates: strict changes nothing.
+            Every date a trend2d() model resolves must be one of the stack's
+            (ValueError otherwise); one it does not resolve may be absent, as
+            from the stack a strict detrend() of that model returned. A model
+            that resolves no date is refused under strict=True (ValueError).
 
         Returns
         -------
@@ -338,7 +350,7 @@ class BatchComplex(BatchCore):
             if vars is not None:
                 raise TypeError("predict(): `vars` are the covariates of a trend2d() "
                                 "model; a trend3d() field names none.")
-            return self._trend3d_method('predict3d', 'predict')(self, model)
+            return self._trend3d_method('predict3d', 'predict')(self, model, strict=strict)
         # A trend2d() MODEL is a different animal from a fit model: no
         # velocity or height, but per-date coefficients over the stack's own
         # covariates. Recognised by what it carries, evaluated per chunk.
@@ -358,7 +370,7 @@ class BatchComplex(BatchCore):
                    for n in ['intercept'] + [f'slope_{v}' for v in model[k].attrs['trend2d_vars']]
                    if n in model[k].data_vars):
                 print("NOTE: BatchComplex.predict() computes the trend2d() model's numbers eagerly.")
-            out = self._trend2d_predict(model, vars=vars)
+            out = self._trend2d_predict(model, vars=vars, strict=strict)
             graph_check('predict', out, self)
             return out
         if vars is not None:
@@ -671,7 +683,9 @@ class BatchComplex(BatchCore):
         with the noise level are 0-2 at range 8 and 16 pi and 0-80 at range 4 pi
         (one covariate), 0-5 for three; without it 1585-1910 (one covariate) and
         311-1118 (three).
-        THIS ONLY FITS; detrend() applies.
+        THIS ONLY FITS; detrend() applies. detrend() and predict() treat an
+        unresolved date as one the model lacks: their `strict` leaves it out
+        (True, the default) or keeps it uncorrected (False).
 
         Parameters
         ----------
@@ -721,7 +735,9 @@ class BatchComplex(BatchCore):
         debug : bool
             Print each date's turn across every variable (the constant when
             there is no covariate), its coherence and its reach, and name the dates that
-            did not resolve.
+            did not resolve, when the model is computed: trend2d() itself computes
+            nothing, and every compute of the model prints the table once per fit
+            (a burst, or the union's one fit).
 
         Returns
         -------
@@ -1021,10 +1037,16 @@ class BatchComplex(BatchCore):
             # THE MODEL IS ONE CHUNK OVER ITS DATES (merged by design, as polynomial(); the user 2026-11-03)
             _coef = utils_detrend.trend2d_model_join(_coef)
             if debug:
-                # the table needs the numbers, so they are computed here, ONCE,
-                # and the model carries them: computing it runs nothing again.
-                # The coefficients are per date: one chunk holds them all.
-                _coef = da.from_array(np.asarray(_coef), chunks=-1)
+                # THE TABLE COMES WITH THE MODEL'S COMPUTE, never inside this call (the user, 2026-12-09: "debug=True
+                # internal computation is an error - user calls compute() theirself as soon as wants to see the
+                # output!"): one task on the joined coefficients (one chunk) prints it and hands them on unchanged,
+                # so every variable of the model carries it; the union's one fit prints one table
+                _p0 = grp[0]
+                _coef = da.map_blocks(
+                    utils_detrend._trend2d_table_for_dask, _coef,
+                    stats=np.asarray(_stats), k=k, var_names=tuple(_p0['var_names']), degree=degree,
+                    key=_p0['key'], nd=_p0['nd'], iref=_p0['iref'], union=union,
+                    dtype=_coef.dtype, meta=np.empty((0, 0), _coef.dtype))
 
             for p in grp:
                 p['coef'] = (_coef, _stats)
@@ -1036,11 +1058,6 @@ class BatchComplex(BatchCore):
             _coef, _stats = p['coef']
             data_dask = p['data_da'].data
             _dc = data_dask.chunks[0]
-
-            if debug:
-                utils_detrend.trend2d_table(_coef, _stats, k, p['var_names'], degree, p['key'], p['nd'], p['iref'], union)
-                if union:
-                    debug = False        # the table is the same for every burst
 
             ds = p['ds']
             # THE MODEL IS THE PRODUCT, like fit1d_network(): the fit's own numbers
@@ -1108,7 +1125,7 @@ class BatchComplex(BatchCore):
         graph_check('trend2d', out, self)
         return Batch(out)
 
-    def _trend2d_predict(self, model, vars=None, who='predict()') -> 'Batch':
+    def _trend2d_predict(self, model, vars=None, who='predict()', strict=True) -> 'Batch':
         """The trend2d() model evaluated on this stack's grid: a dask
         expression `intercept_d + sum_i slope_di * (v_i - zero_i)` over the
         covariate rasters, `(base - zero)**2` for a `<var>²`, evaluated
@@ -1121,10 +1138,12 @@ class BatchComplex(BatchCore):
         Batch of covariates at this posting when the stack does not hold
         them.
 
-        THE MODEL'S DATES ARE THE OUTPUT'S DATES. A model holding a subset of
-        the stack's acquisitions, or holding them in another order, selects
-        the stack; only a date the model names and the stack does not is an
-        error.
+        THE MODEL'S RESOLVED DATES ARE THE OUTPUT'S DATES (strict=True). A
+        model holding a subset of the stack's acquisitions, holding them in
+        another order, or holding a date with a NaN coefficient, selects the
+        stack; strict=False keeps the stack's dates and evaluates such a date
+        with zero coefficients. Only a date the model names and the stack does
+        not is an error.
 
         LAZY. The per-date numbers are constants in the graph, a few
         kilobytes; the covariates are read from the store as the data are.
@@ -1167,21 +1186,46 @@ class BatchComplex(BatchCore):
                     f"'{key}' to evaluate the trend on.")
             _md = np.asarray(mds.coords['date'].values)
             _sd = np.asarray(ds.coords['date'].values)
-            if _md.shape != _sd.shape or not np.array_equal(_md, _sd):
-                # A MODEL MAY HOLD FEWER DATES THAN THE STACK, and in another
-                # order: trend2d() leaves out a date it cannot fit, and a
-                # caller drops the ones it does not trust. Neither is an error.
-                # THE PREDICTION FOLLOWS THE MODEL -- the stack is selected
-                # down to the model's acquisitions, in the model's order, so a
-                # date carrying no trend is left out rather than predicted
-                # from some other date's coefficients.
-                _miss = _md[~np.isin(_md, _sd)]
-                if _miss.size:
-                    raise ValueError(
-                        f"predict(): the trend2d() model of '{key}' holds "
-                        f"{_miss.size} date(s) this stack does not: "
-                        f"{[str(d) for d in _miss[:5]]}.")
-                ds = ds.sel(date=_md)
+            # THE MODEL'S NUMBERS IN ONE COMPUTE: `intercept` and every `slope_<var>` are views of ONE lazy fit, and
+            # asked for one by one each `.values` ran the whole fit again (4 runs for 3 covariates, and the line of a
+            # date that did not resolve printed 4 times). They come before the dates: the dates are chosen from them
+            import dask
+            _need = ['intercept'] + [f'slope_{v}' for v in names]
+            _num = {n: np.asarray(v_, np.float64) for n, v_ in zip(_need, dask.compute(*[mds[n].data for n in _need]))}
+            # A DATE THE MODEL LACKS, OR CANNOT RESOLVE (trend2d() leaves a NaN in its coefficients; a caller may drop
+            # the dates it does not trust), carries no trend, and the user chooses what it gives (strict): True leaves
+            # it out -- the stack is selected down to the model's resolved acquisitions, in the model's order --, False
+            # keeps the stack's dates and evaluates it with zero coefficients, so its phase is zero wherever the
+            # covariates are valid and NaN where one is NaN, as on every other date. A date is never predicted from
+            # some other date's coefficients.
+            _known = np.all([np.isfinite(_num[n]) for n in _need], axis=0) if _md.size else np.zeros(0, bool)
+            # A DATE THE MODEL RESOLVES IS ONE OF THIS STACK'S (else the model is another stack's); an unresolved date
+            # is one the model lacks, so the stack a strict detrend() returned, which no longer holds it, is this
+            # model's stack (GoldenValley c43-c44: `stack = stack.detrend2d(trend)`, then `stack.predict(trend)`)
+            _miss = _md[_known & ~np.isin(_md, _sd)]
+            if _miss.size:
+                raise ValueError(
+                    f"predict(): the trend2d() model of '{key}' holds "
+                    f"{_miss.size} date(s) this stack does not: "
+                    f"{[str(d) for d in _miss[:5]]}.")
+            # A MODEL THAT RESOLVES NO DATE is refused under strict=True (the user, 2026-12-09): it would leave a stack with
+            # no date, which the next call cannot use; strict=False keeps the stack's dates
+            if strict and not _known.any():
+                raise ValueError(
+                    f"ERROR: {who}: the trend2d() model of '{key}' resolves none of its {_md.size} date(s); "
+                    f"strict=False keeps the stack's dates.")
+            if strict:
+                _keep = _md[_known]
+                _num = {n: v_[_known] for n, v_ in _num.items()}
+                if _keep.shape != _sd.shape or not np.array_equal(_keep, _sd):
+                    ds = ds.sel(date=_keep)
+            else:
+                _pos = {d: i for i, d in enumerate(_md)}
+                _at = np.array([_pos.get(d, -1) for d in _sd], dtype=int)
+                _ok = _at >= 0
+                _ok[_ok] = _known[_at[_ok]]
+                _num = {n: (np.where(_ok, v_[np.maximum(_at, 0)], 0.0) if v_.size else np.zeros(_sd.size))
+                        for n, v_ in _num.items()}
             ref = BatchCore._vars_of(ds)[grids[0]].transpose('date', 'y', 'x')
             data = ref.data
             # the model per date, as CONSTANTS in the graph; the phase is
@@ -1189,12 +1233,6 @@ class BatchComplex(BatchCore):
             # a covariate in the thousands cancel to a few radians -- and
             # handed on as float32, the precision the raster always had
             _dc = data.chunks[0]
-            # THE MODEL'S NUMBERS IN ONE COMPUTE: `intercept` and every `slope_<var>` are views of ONE lazy fit, and
-            # asked for one by one each `.values` ran the whole fit again (4 runs for 3 covariates, and the line of a
-            # date that did not resolve printed 4 times)
-            import dask
-            _need = ['intercept'] + [f'slope_{v}' for v in names]
-            _num = dict(zip(_need, dask.compute(*[mds[n].data for n in _need])))
             src = vars[key] if vars is not None else ds
             # a DataArray burst carries no covariate but its map coordinates (N81)
             src_vars = BatchCore._vars_of(src)
@@ -1289,7 +1327,7 @@ class BatchComplex(BatchCore):
             raise ImportError(f"{what}() of a trend3d() field requires insardev_polsar extension")
         return method
 
-    def detrend(self, trend: 'Batch', vars=None) -> 'BatchComplex':
+    def detrend(self, trend: 'Batch', vars=None, strict: bool = True) -> 'BatchComplex':
         """
         Remove a trend from EVERY polarisation: `self * exp(-1j * phase)`, with the
         phase of `trend`, one of three inputs:
@@ -1307,11 +1345,17 @@ class BatchComplex(BatchCore):
         Parameters
         ----------
         trend : Batch
-            One of the three inputs. A phase keeps the stack's dates and order; its NaN is applied as it is; a date it lacks stays uncorrected.
+            One of the three inputs. A phase keeps the stack's date order; its NaN is applied as it is.
             Its (y, x) chunks may differ from the stack's: it is rechunked to them, with one WARNING.
-            A trend2d() model returns its own dates.
+            A trend2d() model keeps its own date order.
         vars : Batch or None
             Covariates of a trend2d() model, when the stack does not carry them.
+        strict : bool
+            What a date the trend lacks, or cannot resolve (a NaN coefficient of a trend2d() model), gives. True
+            (default): the date is left out of the result. False: the date is kept and not corrected -- bitwise for a
+            date a phase or a field lacks; a model's date is rotated by its zero-coefficient phase, so its pixels
+            where a covariate is NaN are NaN, as on every other date. A NaN pixel of the data or of the trend gives
+            NaN either way: strict decides dates, never pixels.
 
         Raises
         ------
@@ -1319,7 +1363,8 @@ class BatchComplex(BatchCore):
             A phase that is not real float (complex, boolean, integer, datetime, timedelta, object, string), one with two gridded variables or none; `vars` with a phase.
         ValueError
             A phase on another (y, x) grid, or with a date the stack lacks; a phase with other date chunks than the
-            stack's; polarisations chunked differently.
+            stack's; polarisations chunked differently; a trend2d() model that resolves no date (strict=True), or one
+            that resolves a date the stack lacks.
         """
         import numpy as np
         import xarray as xr
@@ -1330,7 +1375,7 @@ class BatchComplex(BatchCore):
             if vars is not None:
                 raise TypeError("detrend(): `vars` are the covariates of a trend2d() "
                                 "model; a trend3d() field names none.")
-            return self._trend3d_method('detrend3d', 'detrend')(self, trend)
+            return self._trend3d_method('detrend3d', 'detrend')(self, trend, strict=strict)
 
         def phase_of(key, ds):
             """The phase of one burst of a phase Batch, as (date, y, x): one real gridded
@@ -1386,7 +1431,7 @@ class BatchComplex(BatchCore):
                    for n in ['intercept'] + [f'slope_{v}' for v in trend[k].attrs['trend2d_vars']]
                    if n in trend[k].data_vars):
                 print("NOTE: BatchComplex.detrend() computes the trend2d() model's numbers eagerly.")
-            pred = self._trend2d_predict(trend, vars=vars, who='detrend()')
+            pred = self._trend2d_predict(trend, vars=vars, who='detrend()', strict=strict)
             phase = {key: BatchCore._vars_of(pred[key])['phase'] for key in self.keys()}
         else:
             if vars is not None:
@@ -1427,14 +1472,21 @@ class BatchComplex(BatchCore):
                     moved.append('phase')
             if is_model:
                 if _pd.shape != _sd.shape or not np.array_equal(_pd, _sd):
-                    # A date the trend does not carry is DROPPED, never passed through
-                    # untouched -- a stack mixing detrended and raw dates is not a stack.
+                    # the model's phase holds the dates strict chose (_trend2d_predict): its resolved dates
+                    # (strict=True), so the stack is selected to them
                     ds = ds.sel(date=_pd)
             elif _pd.shape != _sd.shape or not np.array_equal(_pd, _sd):
-                # a phase keeps the stack's dates in the stack's order, matched by label;
-                # a date the phase lacks is not rotated (keep is False there)
-                keep = np.isin(_sd, _pd)
-                phi = phi.reindex(date=_sd, fill_value=0)
+                if strict:
+                    # a date the phase lacks is left out (strict=True); the others keep the stack's order
+                    _common = _sd[np.isin(_sd, _pd)]
+                    ds = ds.sel(date=_common)
+                    if _pd.shape != _common.shape or not np.array_equal(_pd, _common):
+                        phi = phi.sel(date=_common)
+                else:
+                    # a phase keeps the stack's dates in the stack's order, matched by label;
+                    # a date the phase lacks is not rotated (keep is False there)
+                    keep = np.isin(_sd, _pd)
+                    phi = phi.reindex(date=_sd, fill_value=0)
             # THE SAME NUMBERS THE RASTER USED TO HOLD: float32 phase into a
             # complex64 exponential, rotated out of every complex (date, y, x) variable
             rot = utils_detrend.phase_rotation(phi.data)
@@ -1448,7 +1500,8 @@ class BatchComplex(BatchCore):
             upd = {}
             for v, a in BatchCore._vars_of(ds).items():
                 if a.dtype.kind == 'c' and 'y' in a.dims and 'x' in a.dims and 'date' in a.dims:
-                    if fused and a.chunks is not None and tuple(a.dims) == ('date', 'y', 'x'):
+                    if (fused and a.chunks is not None and tuple(a.dims) == ('date', 'y', 'x')
+                            and tuple(a.chunks) == tuple(phi.data.chunks)):
                         # the chunks match (checked above): no rechunk, no unify; the unused rot adds no layer
                         upd[v] = a.copy(data=da.map_blocks(rotate, a.data, phi.data,
                                                            dtype=np.result_type(a.dtype, np.complex64))).rename(None)
@@ -1473,16 +1526,16 @@ class BatchComplex(BatchCore):
         graph_check('detrend', out, [self, trend, vars])
         return out
 
-    def detrend2d(self, trend: 'Batch', vars=None) -> 'BatchComplex':
+    def detrend2d(self, trend: 'Batch', vars=None, strict: bool = True) -> 'BatchComplex':
         """Alias of detrend(), for code that names the dims: prints a WARNING and calls
-        detrend(trend, vars), which reads what the trend is: a phase, a trend2d() model or a trend3d() field
+        detrend(trend, vars, strict), which reads what the trend is: a phase, a trend2d() model or a trend3d() field
         (user, 2026-10-01)."""
         for key, ds in self.items():
             ny, nx = ds.sizes.get('y', 3), ds.sizes.get('x', 3)
             if min(ny, nx) < 3:
                 raise ValueError(f"detrend2d() needs a burst grid of at least 3 x 3 pixels, burst '{key}' is {ny} x {nx}.")
         print('WARNING: detrend2d() calls detrend(). Use detrend(trend).')
-        return self.detrend(trend, vars=vars)
+        return self.detrend(trend, vars=vars, strict=strict)
 
     def fit1d_network(self, threshold: float = 0.5, window: tuple = (400, 4000),
                 cell: 'float | tuple' = 24,

@@ -654,18 +654,19 @@ class Stack:
             *vars, transform=self.transform() if transform is None else transform, **kwargs))
     trend2d.__doc__ = BatchComplex.trend2d.__doc__
 
-    def predict(self, model, baseline: 'str | None' = 'BPR', ref=None, vars=None) -> 'Batch':
+    def predict(self, model, baseline: 'str | None' = 'BPR', ref=None, vars=None, strict: bool = True) -> 'Batch':
         BatchCore._require_model(model, 'predict')
         # an insardev_polsar trend3d() FIELD is evaluated by its predict3d() at the stack's pixels and elevation,
         # as stack.predict3d(field) does: `ele` is on the stack, BatchComplex(self) leaves it out
         if BatchComplex._trend3d_field(model, list(model.keys())):
-            return self._as_stack(BatchComplex.predict(self._batch_view(), model, baseline=baseline, ref=ref, vars=vars))
+            return self._as_stack(BatchComplex.predict(self._batch_view(), model, baseline=baseline, ref=ref, vars=vars,
+                                                       strict=strict))
         # the data is BatchComplex(self); a trend2d() model's covariates come from stack.transform()
         data = BatchComplex(self)
         if vars is None and all('trend2d_vars' in model[k].attrs for k in model):
             vars = self.transform()
         # NOTE: prints through BatchComplex.predict
-        return self._restack(data, data.predict(model, baseline=baseline, ref=ref, vars=vars))
+        return self._restack(data, data.predict(model, baseline=baseline, ref=ref, vars=vars, strict=strict))
     predict.__doc__ = BatchComplex.predict.__doc__
 
     def _trend2d_covariates(self, trend, vars):
@@ -675,21 +676,21 @@ class Stack:
             return self.transform()
         return vars
 
-    def detrend(self, trend, vars=None):
+    def detrend(self, trend, vars=None, strict=True):
         # a trend3d() FIELD is removed by the module's detrend3d(), which reads the stack's elevation: BatchComplex(self) leaves it out
         if BatchComplex._trend3d_field(trend, self.keys()):
-            return self._as_stack(BatchComplex.detrend(self._batch_view(), trend, vars=vars))
+            return self._as_stack(BatchComplex.detrend(self._batch_view(), trend, vars=vars, strict=strict))
         # the data is BatchComplex(self); a trend2d() model's covariates come from stack.transform()
         data = BatchComplex(self)
-        return self._restack(data, data.detrend(trend, vars=self._trend2d_covariates(trend, vars)))
+        return self._restack(data, data.detrend(trend, vars=self._trend2d_covariates(trend, vars), strict=strict))
     detrend.__doc__ = BatchComplex.detrend.__doc__
 
-    def detrend2d(self, trend, vars=None):
+    def detrend2d(self, trend, vars=None, strict=True):
         # as detrend(): a trend3d() field goes through the merged view, a trend2d() model reads the stack's transform
         if BatchComplex._trend3d_field(trend, self.keys()):
-            return self._as_stack(BatchComplex.detrend2d(self._batch_view(), trend, vars=vars))
+            return self._as_stack(BatchComplex.detrend2d(self._batch_view(), trend, vars=vars, strict=strict))
         data = BatchComplex(self)
-        return self._restack(data, data.detrend2d(trend, vars=self._trend2d_covariates(trend, vars)))
+        return self._restack(data, data.detrend2d(trend, vars=self._trend2d_covariates(trend, vars), strict=strict))
     detrend2d.__doc__ = BatchComplex.detrend2d.__doc__
 
     @staticmethod
