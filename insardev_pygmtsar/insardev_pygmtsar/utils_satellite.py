@@ -206,25 +206,6 @@ def _geoid_window(lat_min, lat_max, lon_min, lon_max, datum):
     return coef, r0, c0, step, support
 
 
-def _geoid_range(lat_min, lat_max, lon_min, lon_max, datum):
-    """The low and high of the geoid of datum over a box of degrees, or None for no geoid (datum None or 'ellipsoid').
-
-    Evaluated at the corners of the box and at the native grid nodes inside it (the spline is exact at the nodes; between
-    them it is smooth, so its extremes are within those samples up to the spacing of the nodes).
-    """
-    import math
-    from insardev_toolkit import utils_geoid
-    if datum is None or utils_geoid.datum_name(datum) == utils_geoid.ELLIPSOID:
-        return None
-    step = utils_geoid._geoid_grid(utils_geoid.datum_name(datum)).step
-    rows = np.arange(math.ceil((lat_min + 90.0) / step), math.floor((lat_max + 90.0) / step) + 1) * step - 90.0
-    cols = np.arange(math.ceil((lon_min + 180.0) / step), math.floor((lon_max + 180.0) / step) + 1) * step - 180.0
-    lat_s, lon_s = np.meshgrid(np.concatenate([[lat_min, lat_max], rows]),
-                               np.concatenate([[lon_min, lon_max], cols]), indexing='ij')
-    vals = _geoid_at_points(lat_s, lon_s, datum)
-    return float(np.nanmin(vals)), float(np.nanmax(vals))
-
-
 def _geoid_at_points(lat, lon, datum):
     """The geoid of datum at points (degrees, the shape of lat), float64, NaN where lat or lon is NaN; None for no geoid.
 
@@ -372,7 +353,7 @@ def _process_tile_worker(args):
     range_pixel_size = SOL / (2.0 * rng_samp_rate)
     e2_wgs = (ra**2 - 6356752.31424518**2) / ra**2
 
-    # === THE SLC FOOTPRINT of compute_conversion_chunked (_precise_footprint) ===
+    # === THE SLC FOOTPRINT of compute_conversion_chunked (_edge_footprint) ===
     # The pre-filter is the footprint widened by 2 cells (fp_wkb): its cells are solved, and so is the buffer of the image
     # (2 cells per axis, the cells outside the pre-filter too), which holds ele only.
     # The outline itself is not returned: azi and rng are kept on the image (the pre-filter cells inside [0, n - 1]) and nowhere else.
@@ -569,7 +550,7 @@ def _process_tile_worker(args):
         del xp, yp, zp
 
         # Filter out-of-bounds (valid pixel centers are [0, n-1]). Only azi and rng are emptied: ele stays on the buffer around
-        # the image (see the margin buffer in _precise_footprint). The buffer cells outside the pre-filter are solved for their
+        # the image (see the margin buffer in _edge_footprint). The buffer cells outside the pre-filter are solved for their
         # ele only, so their azi and rng are emptied too. azi/rng are the 0-based line and bin: the window is the first to the
         # last pixel centre, [0, n - 1]; a pixel without a radar position (NaN azi or rng) is emptied the same way.
         if native is None:
@@ -610,7 +591,7 @@ def _process_tile_worker(args):
         del batch_azi, batch_rng, batch_ele_out
 
     # The image: the pre-filter cells with azi and rng inside [0, n - 1] (their azi is finite; the others are NaN). ele is kept
-    # on the image widened by 2 cells (columns, then rows) and emptied elsewhere, as the margin buffer in _precise_footprint
+    # on the image widened by 2 cells (columns, then rows) and emptied elsewhere, as the margin buffer in _edge_footprint
     # says.
     w_ele[~_buffer_cells(np.isfinite(w_azi), 2)] = np.nan
 
@@ -874,29 +855,21 @@ def _process_boundary_worker(args):
 
 def _precise_outline(edge_azi, edge_rng, lon0, lat0, dem_path, orbit_time, orbit_pos, orbit_vel, clock_start, prf,
                      near_range, rng_samp_rate, earth_radius, epsg, lookdir, datum):
-    """The precise outline of one SLC edge, for the footprint of the transform (_precise_footprint): every edge pixel
-    solved by satellite_rat2llt to 0.01 m in slant range on the WGS84 heights the tile workers use (DEM + the geoid of
-    its vertical datum, datum), from its ellipsoid point (lon0, lat0). The DEM window is widened until every solution
+    """The precise outline of one SLC edge line, for the footprint of the transform (_edge_footprint): every pixel of the
+    line solved by satellite_rat2llt to 0.01 m in slant range on the WGS84 heights the tile workers use (DEM + the geoid
+    of its vertical datum, datum), from its ellipsoid point (lon0, lat0). The DEM window is widened until every solution
     lies inside it: terrain moves a pixel off its ellipsoid point by about h / tan(incidence).
-    A pixel without a solution on the DEM (its slant-range residual stays above 2 m: outside the DEM, or no
-    convergence) keeps its ellipsoid point and is also solved at the lowest and at the highest DEM height of the
-    window: its ground point lies between the two (_precise_footprint takes the outer one).
+    A pixel without a DEM height (outside the DEM) is NaN: it has no valid output cell, and the footprint leaves it out.
     The window is widened in the frame of lon0, the solutions (in the DEM's frame) moved into it by whole turns.
-    The longitudes projected to the output CRS are in one frame, the DEM window's (unwrap_lon about its centre; without
-    a DEM window the DEM file's, _dem_file_centre): the pixels without a solution keep lon0, which is in the frame of its
-    first point, and an output CRS EPSG:4326 takes the longitudes as they are.
+    The longitudes projected to the output CRS are in the frame of the DEM window the solutions come from (unwrap_lon
+    about its centre); an output CRS EPSG:4326 takes them as they are.
 
     Returns
     -------
     y, x : arrays (n,)
-        The pixels' positions in the output CRS (float64).
-    unsolved : array of int
-        The indices of the pixels without a solution on the DEM.
-    bounds : tuple (y_low, x_low, y_high, x_high) of arrays (len(unsolved),), or None
-        Their positions at the lowest and the highest DEM height of the window (None: no DEM height there).
+        The pixels' positions in the output CRS (float64), NaN for a pixel without a DEM height.
     """
     import numpy as np
-    import xarray as xr
     from shapely.geometry import box
     from insardev_toolkit.utils_grid import unwrap_lon
 
@@ -905,7 +878,7 @@ def _precise_outline(edge_azi, edge_rng, lon0, lat0, dem_path, orbit_time, orbit
     w = [float(np.nanmin(lon0)) - 0.05, float(np.nanmin(lat0)) - 0.05,
          float(np.nanmax(lon0)) + 0.05, float(np.nanmax(lat0)) + 0.05]
     lon, lat, h = lon0, lat0, np.full(lon0.shape, np.nan)
-    dem = None
+    window = None
     for _ in range(6):
         dem = get_dem_wgs84ellipsoid(dem_path, box(*w), buffer_degrees=0.0, geoid_correction=False)
         if dem is None or dem.size == 0:
@@ -913,6 +886,7 @@ def _precise_outline(edge_azi, edge_rng, lon0, lat0, dem_path, orbit_time, orbit
         lon, lat, h = satellite_rat2llt(edge_azi, edge_rng, orbit_time, orbit_pos, orbit_vel, clock_start, prf,
                                         near_range, rng_samp_rate, earth_radius, dem=dem, max_iter=50, tol=0.01,
                                         lookdir=lookdir, datum=datum)
+        window = dem
         dlon, dlat = dem.lon.values, dem.lat.values
         inside = ((lon > dlon.min() + 0.01) & (lon < dlon.max() - 0.01)
                   & (lat > dlat.min() + 0.01) & (lat < dlat.max() - 0.01))
@@ -928,55 +902,16 @@ def _precise_outline(edge_azi, edge_rng, lon0, lat0, dem_path, orbit_time, orbit
         w = wider
     lon = np.asarray(lon, dtype=np.float64)
     lat = np.asarray(lat, dtype=np.float64)
-    h = np.asarray(h, dtype=np.float64)
-    no_dem = ~np.isfinite(h) | ~np.isfinite(lon) | ~np.isfinite(lat)
-    lon = np.where(no_dem, lon0, lon)
-    lat = np.where(no_dem, lat0, lat)
-    h = np.where(no_dem, 0.0, h)
-    # one frame for the output CRS: the DEM window's (the solutions are in it; lon0 is in the frame of its first point),
-    # else the DEM file's (the frame of the edges that have a window); a longitude needing no turn keeps its bits
-    if dem is not None and dem.size:
-        lon_ref = 0.5 * (float(dem.lon.values.min()) + float(dem.lon.values.max()))
-    else:
-        lon_ref = _dem_file_centre(dem_path)
-    lon = unwrap_lon(lon, lon_ref)
-
-    # the slant-range residual of each solution, on the orbit of satellite_rat2llt
-    t = clock_start + np.asarray(edge_azi, dtype=np.float64) / prf
-    S = np.stack([_hermite_interp(orbit_time, orbit_pos[:, k], orbit_vel[:, k], t, nval=6) for k in range(3)], axis=1)
-    P = np.stack(_geodetic_to_ecef(lon, lat, h), axis=1)
-    rho = near_range + np.asarray(edge_rng, dtype=np.float64) * 299792458.0 / (2.0 * rng_samp_rate)
-    resid = np.sqrt(np.sum((P - S) ** 2, axis=1)) - rho
-    del S, P
-    unsolved = np.nonzero(no_dem | ~(np.abs(resid) <= 2.0))[0]
-
-    y, x = proj(lat, lon, from_epsg=4326, to_epsg=epsg)
-    y = np.asarray(y, dtype=np.float64).ravel()
-    x = np.asarray(x, dtype=np.float64).ravel()
-
-    bounds = None
-    heights = dem.values[np.isfinite(dem.values)] if dem is not None and dem.size else np.empty(0)
-    if unsolved.size and heights.size:
-        # a constant height surface over the DEM window and 1 degree around it; the heights above the ellipsoid are the
-        # orthometric extremes plus the geoid envelope of the window (_geoid_range: no DEM-size geoid array)
-        glat = np.linspace(float(dem.lat.values.min()) - 1.0, float(dem.lat.values.max()) + 1.0, 64)
-        glon = np.linspace(float(dem.lon.values.min()) - 1.0, float(dem.lon.values.max()) + 1.0, 64)
-        geoid = _geoid_range(float(dem.lat.values.min()), float(dem.lat.values.max()),
-                             float(dem.lon.values.min()), float(dem.lon.values.max()), datum)
-        low, high = float(heights.min()), float(heights.max())
-        if geoid is not None:
-            low, high = low + geoid[0], high + geoid[1]
-        bounds = ()
-        for height in (low, high):
-            surface = xr.DataArray(np.full((64, 64), height, dtype=np.float32), coords={'lat': glat, 'lon': glon},
-                                   dims=['lat', 'lon'])
-            lon_h, lat_h, _ = satellite_rat2llt(np.asarray(edge_azi)[unsolved], np.asarray(edge_rng)[unsolved],
-                                                orbit_time, orbit_pos, orbit_vel, clock_start, prf, near_range,
-                                                rng_samp_rate, earth_radius, dem=surface, max_iter=50, tol=0.01,
-                                                lookdir=lookdir)
-            y_h, x_h = proj(lat_h, lon_h, from_epsg=4326, to_epsg=epsg)
-            bounds += (np.asarray(y_h, dtype=np.float64).ravel(), np.asarray(x_h, dtype=np.float64).ravel())
-    return y, x, unsolved, bounds
+    solved = np.isfinite(np.asarray(h, dtype=np.float64)) & np.isfinite(lon) & np.isfinite(lat)
+    y = np.full(lon.shape, np.nan)
+    x = np.full(lon.shape, np.nan)
+    if solved.any():
+        # one frame for the output CRS: the DEM window's (the solutions are in it); a longitude needing no turn keeps its bits
+        lon_ref = 0.5 * (float(window.lon.values.min()) + float(window.lon.values.max()))
+        y_s, x_s = proj(lat[solved], unwrap_lon(lon[solved], lon_ref), from_epsg=4326, to_epsg=epsg)
+        y[solved] = np.asarray(y_s, dtype=np.float64).ravel()
+        x[solved] = np.asarray(x_s, dtype=np.float64).ravel()
+    return y, x
 
 
 def _buffer_cells(image, cells=2):
@@ -994,30 +929,15 @@ def _buffer_cells(image, cells=2):
     return out
 
 
-def _widen_by_cells(polygon, dy, dx, cells=2):
-    """The polygon widened by cells along each axis: a box of cells * dx on each side in x and cells * dy in y (the Minkowski
-    sum with the box, not a disc, so the diagonal cells count too). Exact for a polygon with holes or a concave outline: the
-    union of the polygon and, for every edge of its outlines, the convex hull of the edge swept by the box."""
-    import numpy as np
-    import shapely
-    corners = np.array([[sx * cells * dx, sy * cells * dy] for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)])
-    pieces = [polygon]
-    for part in getattr(polygon, 'geoms', [polygon]):
-        if part.geom_type != 'Polygon':
-            continue
-        for outline in (part.exterior, *part.interiors):
-            c = np.asarray(outline.coords)
-            for a, b in zip(c[:-1], c[1:]):
-                pieces.append(shapely.convex_hull(shapely.MultiPoint(np.vstack([a + corners, b + corners]))))
-    return shapely.union_all(pieces)
-
-
 def _grid_mask(polygon, out_x, out_y):
-    """The output grid cells (the pixel centres out_x x out_y) inside the polygon's exterior, as a bool (n_y, n_x) array: all of
-    them when the polygon covers the grid, else the polygon rasterized by cv2 (no rasterio/GDAL to avoid fork deadlocks)."""
+    """The output grid cells (the pixel centres out_x x out_y) inside the polygon's exterior, as a bool (n_y, n_x) array: none
+    for an empty polygon (no edge pixel on the DEM), all of them when the polygon covers the grid, else the polygon rasterized
+    by cv2 (no rasterio/GDAL to avoid fork deadlocks)."""
     import numpy as np
     import shapely
     n_y, n_x = len(out_y), len(out_x)
+    if polygon.is_empty:
+        return np.zeros((n_y, n_x), dtype=bool)
     grid_box = shapely.box(out_x[0], out_y[0], out_x[-1], out_y[-1])
     if polygon.contains(grid_box):
         return np.ones((n_y, n_x), dtype=bool)
@@ -1030,59 +950,25 @@ def _grid_mask(polygon, out_x, out_y):
     return mask.astype(bool)
 
 
-def _precise_footprint(outlines, dy, dx):
-    """The SLC footprint of the transform tile workers, from the precise outlines of the four SLC edges (_precise_outline;
-    first line, last line, first bin, last bin, as compute_conversion_chunked orders them): the outline of the SLC (first
-    line, last bin, last line and first bin reversed), not a convex hull, made valid (a layover fold becomes a part of its
-    own). Returns one WKB: the outline widened by 2 cells along each axis (the pre-filter of the tile workers: their solve set
-    is this mask and its buffer). An edge pixel without a solution on the DEM
-    takes its position at the lowest or the highest DEM height, whichever is farther from the centre of the solved
-    outline (its ground point lies between the two), with a warning."""
+def _edge_footprint(x, y, dy, dx, cells=2):
+    """The SLC footprint of the transform, one rule for every mission (compute_transform_inverse and
+    compute_conversion_chunked): the convex hull of the edge pixels solved on the DEM, two lines on each side of the image
+    (x, y in the output CRS; NaN, a pixel without a DEM height, is left out: no DEM, no valid output cell), widened by cells
+    along each axis: the Minkowski sum with the box of cells * dx by cells * dy (the diagonal cells count too), the convex
+    hull of the hull's vertices moved to the corners of the box. Empty when no edge pixel is solved.
+    The widening is intentional: ele is stored on the image widened by 2 cells while azi and rng are emptied outside the
+    image, because aspect() and the other gradients need the elevation of the neighbours of the first and the last azi and
+    rng pixels: one cell for the 3 x 3 kernel and one spare, because the radar to grid transform is not linear. Do not remove
+    or narrow it."""
     import numpy as np
     import shapely
-
-    solved = [np.setdiff1d(np.arange(o[0].size), o[2]) for o in outlines]
-    centre_y = np.concatenate([o[0][k] for o, k in zip(outlines, solved)])
-    centre_x = np.concatenate([o[1][k] for o, k in zip(outlines, solved)])
-    if not centre_y.size:
-        centre_y = np.concatenate([o[0] for o in outlines])
-        centre_x = np.concatenate([o[1] for o in outlines])
-    cy, cx = float(np.nanmean(centre_y)), float(np.nanmean(centre_x))
-    edges = []
-    n_unsolved = 0
-    for y, x, unsolved, bounds in outlines:
-        y, x = y.copy(), x.copy()
-        n_unsolved += unsolved.size
-        if bounds is not None:
-            y_low, x_low, y_high, x_high = bounds
-            with np.errstate(invalid='ignore'):
-                d_low = np.where(np.isfinite(y_low) & np.isfinite(x_low), np.hypot(x_low - cx, y_low - cy), -np.inf)
-                d_high = np.where(np.isfinite(y_high) & np.isfinite(x_high), np.hypot(x_high - cx, y_high - cy),
-                                  -np.inf)
-            high = d_high >= d_low
-            y_out, x_out = np.where(high, y_high, y_low), np.where(high, x_high, x_low)
-            ok = np.isfinite(y_out) & np.isfinite(x_out)
-            y[unsolved[ok]], x[unsolved[ok]] = y_out[ok], x_out[ok]
-        edges.append((y, x))
-    n_total = sum(e[0].size for e in edges)
-    if n_unsolved:
-        print(f'WARNING: {n_unsolved} of {n_total} SLC outline pixels have no DEM solution (outside the DEM or not '
-              f'converged): the transform footprint is bounded by the DEM height range there.')
-    (y0, x0), (y1, x1), (y2, x2), (y3, x3) = edges
-    outline_y = np.concatenate([y0, y3, y1[::-1], y2[::-1]])
-    outline_x = np.concatenate([x0, x3, x1[::-1], x2[::-1]])
-    ok = np.isfinite(outline_y) & np.isfinite(outline_x)
-    polygon = shapely.Polygon(np.column_stack([outline_x[ok], outline_y[ok]]))
-    if not polygon.is_valid:
-        polygon = shapely.make_valid(polygon)
-    # the outline itself: the polygon parts of the valid outline (a layover fold may come with lines, which hold no cell)
-    outline = shapely.union_all([p for p in getattr(polygon, 'geoms', [polygon]) if p.geom_type == 'Polygon'])
-    # Add margin buffer. The mask is the image footprint widened by 2 cells along each axis, and ele is stored on that buffer
-    # while azi and rng are emptied outside the image (below). It is intentional: aspect() and the other gradients need the
-    # elevation of the neighbours of the first and the last azi and rng pixels: one cell for the 3 x 3 kernel and one spare,
-    # because the radar to grid transform is not linear. Do not remove or narrow it.
-    widened = _widen_by_cells(outline, dy, dx)
-    return shapely.to_wkb(widened)
+    x = np.asarray(x, dtype=np.float64).ravel()
+    y = np.asarray(y, dtype=np.float64).ravel()
+    ok = np.isfinite(x) & np.isfinite(y)
+    hull = shapely.convex_hull(shapely.MultiPoint(np.column_stack([x[ok], y[ok]])))
+    corners = np.array([[sx * cells * dx, sy * cells * dy] for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)])
+    vertices = shapely.get_coordinates(hull)
+    return shapely.convex_hull(shapely.MultiPoint((vertices[:, None, :] + corners[None, :, :]).reshape(-1, 2)))
 
 
 # moved to insardev_toolkit.utils_grid (one implementation, shared with the downloaders' crop windows)
@@ -4246,10 +4132,9 @@ def compute_transform_inverse(prm, dem, dem_path,
     if debug:
         print(f'Output grid: {n_y} x {n_x} = {n_y * n_x:,} points')
 
-    # Step 3: Forward transform sparse boundary pixels for valid mask
-    # Use multiple rows/cols near edges for robust convex hull
-    # azi indices: 0, 3, n_azi-4, n_azi-1 (near top and bottom)
-    # rng indices: 0, 3, n_rng-4, n_rng-1 (near left and right)
+    # Step 3: the boundary pixels of the footprint (_edge_footprint): two lines on each side of the burst, the first and the
+    # fourth from the edge (azi 0, 3, n_azi-4, n_azi-1 at every rng; rng 0, 3, n_rng-4, n_rng-1 at every azi), a robust
+    # convex hull
     azi_edge_idx = np.unique(np.clip([0, 3, n_azi-4, n_azi-1], 0, n_azi-1))
     rng_edge_idx = np.unique(np.clip([0, 3, n_rng-4, n_rng-1], 0, n_rng-1))
 
@@ -4269,15 +4154,17 @@ def compute_transform_inverse(prm, dem, dem_path,
     # Forward transform boundary points in chunks (cv2.remap limit ~32k)
     y_bnd_all, x_bnd_all = [], []
     for bnd_azi, bnd_rng in zip(bnd_azi_list, bnd_rng_list):
-        lon_b, lat_b, _ = satellite_rat2llt(
+        lon_b, lat_b, h_b = satellite_rat2llt(
             bnd_azi, bnd_rng,
             orbit_time, orbit_pos, orbit_vel,
             clock_start, prf, near_range, rng_samp_rate, earth_radius,
             dem=dem, max_iter=10, tol=0.5, lookdir=lookdir, datum=datum
         )
         y_b, x_b = proj(lat_b, lon_b, from_epsg=4326, to_epsg=epsg)
-        y_bnd_all.append(y_b)
-        x_bnd_all.append(x_b)
+        # a pixel without a DEM height (outside the DEM) is NaN: it has no valid output cell, and the footprint leaves it out
+        no_dem = ~np.isfinite(h_b)
+        y_bnd_all.append(np.where(no_dem, np.nan, y_b))
+        x_bnd_all.append(np.where(no_dem, np.nan, x_b))
     del bnd_azi_list, bnd_rng_list
     y_bnd_all = np.concatenate(y_bnd_all)
     x_bnd_all = np.concatenate(x_bnd_all)
@@ -4286,28 +4173,12 @@ def compute_transform_inverse(prm, dem, dem_path,
         _timings['boundary_forward'] = time.perf_counter() - t0
         print(f'  Boundary forward: {_timings["boundary_forward"]:.2f}s ({len(y_bnd_all):,} pts)')
 
-    # Step 4: Build valid mask using boundary polygon
+    # Step 4: the valid mask, the footprint (_edge_footprint) on the output grid: ele is stored on its buffer while azi and rng
+    # are emptied outside the image (below). No cell when no boundary pixel has a DEM height: the burst has no valid output
+    # cell, and S1.transform skips it.
     t0 = time.perf_counter()
-
-    # Filter valid points
-    valid = np.isfinite(y_bnd_all) & np.isfinite(x_bnd_all)
-    if not valid.any():
-        raise ValueError('compute_transform_inverse: no valid boundary points (DEM coverage issue)')
-    bnd_y = y_bnd_all[valid]
-    bnd_x = x_bnd_all[valid]
+    valid_mask = _grid_mask(_edge_footprint(x_bnd_all, y_bnd_all, dy, dx), out_x, out_y)
     del y_bnd_all, x_bnd_all
-
-    # Build boundary polygon using shapely convex hull: the outline, the burst footprint before the widening
-    import shapely
-    points = shapely.MultiPoint(np.column_stack([bnd_x, bnd_y]))
-    outline = points.convex_hull
-
-    # Add margin buffer. The mask is the burst footprint widened by 2 cells along each axis, and ele is stored on that buffer
-    # while azi and rng are emptied outside the image (below). It is intentional: aspect() and the other gradients need the
-    # elevation of the neighbours of the first and the last azi and rng pixels: one cell for the 3 x 3 kernel and one spare,
-    # because the radar to grid transform is not linear. Do not remove or narrow it.
-    polygon = _widen_by_cells(outline, dy, dx)
-    valid_mask = _grid_mask(polygon, out_x, out_y)
 
     n_valid = valid_mask.sum()
 
@@ -4695,27 +4566,33 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     from insardev_toolkit import utils_geoid
     datum = utils_geoid.dem_datum(dem_path, datum)
 
-    # 4 boundary edges: first_row, last_row, first_col, last_col
-    if native is None:
-        edges = [(np.full(n_rng, azi_coords[0], dtype=np.float32), rng_coords.astype(np.float32)),
-                 (np.full(n_rng, azi_coords[-1], dtype=np.float32), rng_coords.astype(np.float32)),
-                 (azi_coords.astype(np.float32), np.full(n_azi, rng_coords[0], dtype=np.float32)),
-                 (azi_coords.astype(np.float32), np.full(n_azi, rng_coords[-1], dtype=np.float32))]
-    else:
-        # the image's edges: image lines 0 and num_lines - 1 at every bin, bins 0 and n_rng - 1 at every image line, at their
-        # zero-Doppler lines (the image line minus the native-Doppler shift of the bin)
+    # The image's edges, two lines on each side as compute_transform_inverse (the first and the fourth from the edge, a
+    # robust convex hull): the outer lines first (image lines 0 and n - 1 at every bin, bins 0 and n_rng - 1 at every image
+    # line: the grid bounds), then the inner ones (lines 3 and n - 4, bins 3 and n_rng - 4). An image focused at its Doppler
+    # centroid (native) takes them at their zero-Doppler lines (the image line minus the native-Doppler shift of the bin).
+    rows_n = n_azi if native is None else num_lines
+    if native is not None:
         shift = native_doppler_shift(rng_coords.astype(np.float64), native)
         image_lines = np.arange(num_lines, dtype=np.float64)
-        edges = [((0.0 - shift).astype(np.float32), rng_coords.astype(np.float32)),
-                 ((num_lines - 1.0 - shift).astype(np.float32), rng_coords.astype(np.float32)),
-                 ((image_lines - shift[0]).astype(np.float32), np.full(num_lines, rng_coords[0], dtype=np.float32)),
-                 ((image_lines - shift[-1]).astype(np.float32), np.full(num_lines, rng_coords[-1], dtype=np.float32))]
-        del shift, image_lines
-    # First row: azi=0, rng varies; last row: azi=n_azi-1, rng varies; first col: azi varies, rng=0; last col: azi
-    # varies, rng=n_rng-1
+
+    def row(i):
+        """Image line i at every bin."""
+        if native is None:
+            return np.full(n_rng, azi_coords[i], dtype=np.float32), rng_coords.astype(np.float32)
+        return (float(i) - shift).astype(np.float32), rng_coords.astype(np.float32)
+
+    def col(j):
+        """Bin j at every image line."""
+        if native is None:
+            return azi_coords.astype(np.float32), np.full(n_azi, rng_coords[j], dtype=np.float32)
+        return (image_lines - shift[j]).astype(np.float32), np.full(num_lines, rng_coords[j], dtype=np.float32)
+
+    inner_row, inner_col = (min(3, rows_n - 1), max(rows_n - 4, 0)), (min(3, n_rng - 1), max(n_rng - 4, 0))
+    edges = [row(0), row(rows_n - 1), col(0), col(n_rng - 1),
+             row(inner_row[0]), row(inner_row[1]), col(inner_col[0]), col(inner_col[1])]
     worker_args = [(edge_azi, edge_rng, dem_path, orbit_time, orbit_pos, orbit_vel, clock_start, prf,
                     near_range, rng_samp_rate, earth_radius, epsg, lookdir, datum) for edge_azi, edge_rng in edges]
-    n_bnd = sum(edge_azi.size for edge_azi, _ in edges)
+    n_bnd = sum(edge_azi.size for edge_azi, _ in edges[:4])
     del edges
 
     # Parallel execution - reuse workers (boundary tasks are small)
@@ -4729,10 +4606,10 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
         print(f'PROFILE: boundary ProcessPoolExecutor ({len(worker_args)} tasks, {n_jobs} workers) {time.perf_counter() - _t0_bnd:.3f}s')
     del worker_args
 
-    # Concatenate results
-    bnd_y = np.concatenate([r[0] for r in results])
-    bnd_x = np.concatenate([r[1] for r in results])
-    # the precise outlines of the four edges, for the footprint of the tile workers
+    # the grid bounds from the outer lines (the boundary worker's positions); the precise outlines of all the lines, for the
+    # footprint of the tile workers
+    bnd_y = np.concatenate([r[0] for r in results[:4]])
+    bnd_x = np.concatenate([r[1] for r in results[:4]])
     outlines = [r[2] for r in results]
     del results
 
@@ -4779,9 +4656,11 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     if debug:
         print(f'Output grid: {n_y} x {n_x}, bounds from {n_bnd} boundary points in {time.perf_counter() - t0:.1f}s')
 
-    # The SLC footprint for the tile workers, once for all tiles: the outline of the precise outlines, widened (the mask)
-    # (_precise_footprint)
-    fp_wkb = _precise_footprint(outlines, dy, dx)
+    # The SLC footprint for the tile workers, once for all tiles: the convex hull of the precise outlines, widened
+    # (_edge_footprint)
+    import shapely
+    fp_wkb = shapely.to_wkb(_edge_footprint(np.concatenate([o[1] for o in outlines]), np.concatenate([o[0] for o in outlines]),
+                                            dy, dx))
 
     # Free boundary arrays - workers will determine tile validity internally
     del bnd_y, bnd_x, valid_bnd, outlines
