@@ -77,7 +77,7 @@ def _process_chunk_nisar(iy, ix, chunk_y, chunk_x, n_y, n_x,
     # The pixels with radar coordinates; nothing to read for an empty chunk
     valid_mask = np.isfinite(azi_chunk) & np.isfinite(rng_chunk)
     if not valid_mask.any():
-        return  # Empty chunk
+        return False  # Empty chunk: no valid output cell
 
     # The azimuth spectrum of the RSLC is centred on its Doppler centroid f (about 0.63 cycles per line), not on 0,
     # and LANCZOS4 passes only a band around 0: the lines are demodulated with the date's f (doppler, one value for
@@ -259,6 +259,8 @@ def _process_chunk_nisar(iy, ix, chunk_y, chunk_x, n_y, n_x,
     from .utils_satellite import pack_complex_int16
     re_int16, im_int16 = pack_complex_int16(proj_re, proj_im, scale, fill_value)
     del proj_re, proj_im
+    # a valid output cell is a stored sample other than the fill value (NaN), as S1's has_valid
+    has_valid = bool((re_int16 != fill_value).any() or (im_int16 != fill_value).any())
 
     # Write to zarr (thread-safe for region writes)
     store = zarr.storage.LocalStore(zarr_path)
@@ -266,6 +268,7 @@ def _process_chunk_nisar(iy, ix, chunk_y, chunk_x, n_y, n_x,
     root['re'][iy:jy, ix:jx] = re_int16
     root['im'][iy:jy, ix:jx] = im_int16
     del re_int16, im_int16
+    return has_valid
 
 
 def _transform_slc_int16_nisar_chunked(outdir, conversion_dir, prm_rep, prm_ref,
@@ -290,6 +293,12 @@ def _transform_slc_int16_nisar_chunked(outdir, conversion_dir, prm_rep, prm_ref,
         lower n_jobs to use less RAM.
     reference_height : float, optional
         With remove_topo_phase=False: the height of the WGS84 ellipsoid whose flat-earth phase is removed.
+
+    Returns
+    -------
+    bool
+        Whether the date holds a valid output cell (a stored sample other than the fill value): the caller removes a
+        scene without one on any date.
     """
     import os
     import time
@@ -442,7 +451,7 @@ def _transform_slc_int16_nisar_chunked(outdir, conversion_dir, prm_rep, prm_ref,
     release_workers()
     with ProcessPoolExecutor(max_workers=n_jobs, mp_context=mp.get_context('spawn'),
                              max_tasks_per_child=1) as executor:
-        list(executor.map(_process_chunk_nisar_worker, chunk_args))
+        has_valid = any(list(executor.map(_process_chunk_nisar_worker, chunk_args)))
     if debug:
         print(f'PROFILE: SLC ProcessPoolExecutor ({n_chunks} chunks, {n_jobs} workers) {time.perf_counter() - _t0_chunks:.3f}s')
 
@@ -566,6 +575,7 @@ def _transform_slc_int16_nisar_chunked(outdir, conversion_dir, prm_rep, prm_ref,
 
     if debug:
         print(f'Total time: {time.perf_counter() - _t0_total:.1f}s')
+    return has_valid
 
 
 class Nisar_transform(Nisar_align):
@@ -648,6 +658,10 @@ class Nisar_transform(Nisar_align):
             Across 180 degrees any spelling gives the same result: continuous longitudes (179.6..180.4 or -180.4..-179.6)
             or the wrapped form (west > east, 179.6..-179.6); it is read once in its canonical frame
             (insardev_toolkit.utils_grid.normalize_bbox).
+            Only the scenes whose footprint overlaps it are processed (the others are skipped, with a note), as
+            Sentinel-1 bursts. A scene with no valid output cell (its output grid does not meet the bbox, or its radar
+            data is NaN there) is skipped with a NOTE. Raises ValueError if it overlaps no scene, or if no scene is left
+            with a valid output cell.
         overwrite : bool, optional
             Overwrite existing results. Default True (it was False before): a completed target is removed and
             processed again, with a NOTE; overwrite=False keeps the completed target.
@@ -688,7 +702,9 @@ class Nisar_transform(Nisar_align):
             raise ValueError("ERROR: epsg=0 (radar coordinates) is not supported, geocoding is always enabled. "
                              "Use epsg='auto' (default) or an explicit EPSG code.")
 
-        # the bbox in its canonical frame, once (-180..180, or 0..360 across 180; any spelling, wrapped west > east too)
+        # the bbox in its canonical frame, once (-180..180, or 0..360 across 180; any spelling, wrapped west > east too);
+        # the messages name it as given
+        bbox_given = bbox
         if bbox is not None:
             from insardev_toolkit.utils_grid import normalize_bbox
             bbox = normalize_bbox(bbox)
@@ -754,6 +770,24 @@ class Nisar_transform(Nisar_align):
 
             # Get reference and repeat scenes as groups
             refrep_dict = self.get_repref(ref=ref)
+            if bbox is not None and refrep_dict:
+                # only the scenes whose footprint meets the bbox, as S1 bursts, checked before the target is touched: the
+                # footprints of the reference records read in one window (footprint_window), each moved by whole turns
+                # next to the bbox's centre
+                from shapely import affinity
+                from shapely.geometry import box
+                from insardev_toolkit.utils_grid import footprint_window, unwrap_lon
+                centre = 0.5 * (bbox[0] + bbox[2])
+                footprints = footprint_window([self.get_record(v[0][0][-1]).geometry.iloc[0] for v in refrep_dict.values()])
+                middles = [0.5 * (f.bounds[0] + f.bounds[2]) for f in footprints]
+                skipped = [key for key, f, m in zip(refrep_dict, footprints, middles) if not affinity.translate(
+                    f, xoff=360.0 * round((unwrap_lon(m, centre) - m) / 360.0)).intersects(box(*bbox))]
+                if len(skipped) == len(refrep_dict):
+                    raise ValueError(f'ERROR: bbox {bbox_given} does not overlap any of the {len(refrep_dict)} scenes.')
+                if skipped:
+                    if debug:
+                        print(f'NOTE: bbox does not overlap {len(skipped)} of {len(refrep_dict)} scenes, skipped: {", ".join(skipped)}.')
+                    refrep_dict = {key: value for key, value in refrep_dict.items() if key not in skipped}
             refreps = [v for v in refrep_dict.values()]
 
             assert not os.path.exists(target) or os.path.isdir(target)
@@ -781,7 +815,8 @@ class Nisar_transform(Nisar_align):
             tmpdir_base = tmpdir if tmpdir is not None else tempfile.gettempdir()
 
             def process_scene_sequential(scenes, target, debug=False):
-                """Process a single scene group with dates processed sequentially."""
+                """Process a single scene group with dates processed sequentially. Returns whether the scene is kept
+                (False: skipped with a NOTE, nothing of it is kept), as S1.transform() for a burst."""
                 scene_refs = scenes[0]
                 scene_reps = scenes[1]
                 sceneId = self.sceneId(scene_refs[0][-1])
@@ -792,7 +827,7 @@ class Nisar_transform(Nisar_align):
                 if os.path.exists(outdir):
                     assert os.path.isdir(outdir)
                     if exists(metafile_scene, again='run the processing'):
-                        return
+                        return True
                     else:
                         print(f'NOTE: {sceneId} incomplete. Removing...')
                         shutil.rmtree(outdir)
@@ -809,13 +844,14 @@ class Nisar_transform(Nisar_align):
                 # Compute transform and topo tile-by-tile, writing directly to zarr
                 # Never builds full arrays in memory - suitable for 12GB Colab
                 # Workers read DEM chunks from file - no full DEM in memory
-                from .utils_satellite import compute_conversion_chunked, get_utm_epsg, precise_transform_dir
+                from .utils_satellite import compute_conversion_chunked, get_utm_epsg, precise_transform_dir, NoOutputGridError
                 record = self.get_record(ref_scene_name)
                 conversion_dir = os.path.join(outdir, 'conversion')
                 # epsg=None: the scene's own UTM zone, from the centroid of its reference record
                 _centroid = record.geometry.iloc[0].centroid
                 scene_epsg = epsg if epsg is not None else get_utm_epsg(_centroid.y, _centroid.x)
 
+                valid_dates = []
                 try:
                     compute_conversion_chunked(
                         prm_ref_main, self.DEM, record.geometry.iloc[0], outdir,
@@ -883,7 +919,7 @@ class Nisar_transform(Nisar_align):
                                 record_dict[col] = val
 
                         # Use chunked processing for memory efficiency with parallel chunks
-                        _transform_slc_int16_nisar_chunked(
+                        valid_dates.append(_transform_slc_int16_nisar_chunked(
                             outdir=outdir, conversion_dir=conversion_dir,
                             prm_rep=prm, prm_ref=prm_ref,
                             scene_name=scene_name, record_dict=record_dict,
@@ -894,7 +930,13 @@ class Nisar_transform(Nisar_align):
                             h5_path=h5_path, pol=pol, frequency=self.frequency,
                             n_jobs=n_jobs, debug=debug,
                             reference_height=reference_height
-                        )
+                        ))
+                except NoOutputGridError:
+                    # the bbox meets the footprint but not the output grid (compute_conversion_chunked): nothing is kept
+                    print(f'NOTE: {sceneId} skipped: the bbox meets its footprint but not its output grid (no valid output cell).')
+                    if os.path.isdir(outdir):
+                        shutil.rmtree(outdir)
+                    return False
                 finally:
                     # The radar-coordinate topo and the precise transform are temporary: only the dates above read them
                     # (a completed scene is skipped on a rerun or append, an incomplete one is removed and rebuilt with a
@@ -906,9 +948,15 @@ class Nisar_transform(Nisar_align):
                     if os.path.isdir(conversion_dir) and not os.listdir(conversion_dir):
                         os.rmdir(conversion_dir)
 
+                # no valid output cell in any date (the radar data is NaN in the bbox): the scene is skipped, nothing is kept
+                if not any(valid_dates):
+                    print(f'NOTE: {sceneId} skipped: no valid output cell in the bbox (its radar data is NaN there).')
+                    shutil.rmtree(outdir)
+                    return False
                 # Cleanup and consolidate
                 del prm_cache
                 self.consolidate_metadata(target, record_id=all_dates[-1][-1])
+                return True
 
             n_scenes = len(refreps)
             n_dates = len(refreps[0][0]) + len(refreps[0][1]) if refreps else 1
@@ -921,9 +969,15 @@ class Nisar_transform(Nisar_align):
             original_frequency = self.frequency
             self.frequency = use_frequency
             try:
+                valid_scenes = []
                 for scenes in tqdm(refreps, desc='Transforming SLC...'.ljust(25)):
-                    process_scene_sequential(scenes, target, debug=debug)
+                    valid_scenes.append(process_scene_sequential(scenes, target, debug=debug))
 
+                # the scenes with no valid output cell were skipped (each with a NOTE): when none is left, the call raises
+                skipped = [self.sceneId(scenes[0][0][-1]) for scenes, valid in zip(refreps, valid_scenes) if not valid]
+                if refreps and len(skipped) == len(refreps):
+                    where = f'bbox {bbox_given}' if bbox is not None else 'the output grid'
+                    raise ValueError(f'ERROR: {where} has no valid output cell in any scene: {", ".join(skipped)}.')
                 # Consolidate zarr metadata
                 self.consolidate_metadata(target)
             finally:
