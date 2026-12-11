@@ -78,6 +78,7 @@ class Esa_transform(Stripmap_transform, Esa_align):
             The output directory where the results are saved.
         ref : str
             The reference scene date (YYYY-MM-DD).
+            A scan of one date, or a scene with no repeat date, gives the reference date alone (no alignment runs).
         epsg : str|int|None, optional
             The EPSG code to use for the output data. Use 'auto' for automatic.
             With None, each scene uses the UTM zone of its own centroid.

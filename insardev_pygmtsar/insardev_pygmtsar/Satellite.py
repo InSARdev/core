@@ -436,13 +436,17 @@ class Satellite(progressbar_joblib, datagrid):
         -------
         dict
             A dictionary mapping ref_id -> (ref_list, rep_list) where each list
-            contains tuples of record indices.
+            contains tuples of record indices: every group with records at the
+            reference date, its rep_list empty when the group has no other date
+            (a scan of one date gives the reference alone).
 
         Raises
         ------
         ValueError
-            No group has both the reference date and another date (one date scanned).
+            No record has the reference date.
         """
+        if not (self.df.startTime.dt.date.astype(str) == ref).any():
+            raise ValueError(f'ERROR: no record at the reference date {ref}.')
         records = self.to_dataframe(ref=ref)
 
         recs_ref = records[records.startTime.dt.date.astype(str) == ref]
@@ -455,15 +459,9 @@ class Satellite(progressbar_joblib, datagrid):
         for rec in recs_rep.itertuples():
             reps_dict.setdefault(rec.Index[0], []).append(rec.Index)
 
-        # only the pairs with both reference and repeat records
-        pairs = {key: (refs_dict[key], reps_dict[key]) for key in refs_dict if key in reps_dict}
-        if not pairs:
-            raise ValueError(f'ERROR: no repeat date: the records with the reference date {ref} have no other date. '
-                             f'Scan at least one more date.')
+        # every group with reference records, its repeat records possibly none (the reference alone)
+        pairs = {key: (refs_dict[key], reps_dict.get(key, [])) for key in refs_dict}
 
-        for key in refs_dict:
-            if key not in reps_dict:
-                print(f'NOTE: {key} has no repeat records, ignore.')
         for key in reps_dict:
             if key not in refs_dict:
                 print(f'NOTE: {key} has no reference records, ignore.')

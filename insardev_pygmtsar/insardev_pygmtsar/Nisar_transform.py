@@ -613,6 +613,7 @@ class Nisar_transform(Nisar_align):
             The output directory where the results are saved.
         ref : str
             The reference scene date (YYYY-MM-DD).
+            A scan of one date, or a scene with no repeat date, gives the reference date alone (no alignment runs).
         frequency : str | None, optional
             Frequency band to process: 'A' or 'B'.
             - None: Auto-detect if files have single frequency, error if both present
@@ -727,6 +728,8 @@ class Nisar_transform(Nisar_align):
             if self.DEM is None:
                 raise ValueError('ERROR: DEM is not set. Please create a new instance with a DEM.')
 
+            # Get reference and repeat scenes as groups: first, so a reference date without records raises its own error
+            refrep_dict = self.get_repref(ref=ref)
             records = self.to_dataframe(ref=ref)
 
             # Validate and determine frequency to use
@@ -768,8 +771,7 @@ class Nisar_transform(Nisar_align):
                 epsg = epsgs[0]
                 print(f'NOTE: EPSG code computed automatically: {epsg}.')
 
-            # Get reference and repeat scenes as groups
-            refrep_dict = self.get_repref(ref=ref)
+            # the scenes the bbox meets (refrep_dict, read first above)
             if bbox is not None and refrep_dict:
                 # only the scenes whose footprint meets the bbox, as S1 bursts, checked before the target is touched: the
                 # footprints of the reference records read in one window (footprint_window), each moved by whole turns

@@ -521,6 +521,7 @@ class S1_transform(S1_align):
             The output directory where the results are saved.
         ref : str
             The reference burst data. For multi-path processing only the path with this data is processed.
+            A scan of one date, or a burst with no repeat date, gives the reference date alone (no alignment runs).
         epsg : str|int|None, optional
             The EPSG code to use for the output data. By default ('auto'), the EPSG code is computed automatically.
             With None, each burst uses the UTM zone of its own centroid (the projections can differ between bursts).
@@ -619,6 +620,9 @@ class S1_transform(S1_align):
                 if self.DEM is None:
                     raise ValueError('ERROR: DEM is not set. Please create a new instance of S1 with a DEM.')
 
+                # Get reference and repeat bursts as groups: first, so a reference date without records raises its own
+                # error
+                refrep_dict = self.get_repref(ref=ref)
                 records = self.to_dataframe(ref=ref)
 
                 if epsg is None:
@@ -633,8 +637,6 @@ class S1_transform(S1_align):
                     epsg = epsgs[0]
                     print(f'NOTE: EPSG code is computed automatically for all bursts: {epsg}.')
 
-                # Get reference and repeat bursts as groups
-                refrep_dict = self.get_repref(ref=ref)
                 if bbox is not None and refrep_dict:
                     # only the bursts whose footprint meets the bbox: the scan geometry of the reference record, the record
                     # of the burst transform. Checked before the target is touched, so a wrong bbox removes no results.
@@ -764,9 +766,10 @@ class S1_transform(S1_align):
                             'SC_height_end': sc_height_result.get('SC_height_end')
                         }
 
-                    # Cache topo_llt per reference burst (same DEM geometry for all dates)
+                    # Cache topo_llt per reference burst (same DEM geometry for all dates): the alignment grid of the
+                    # repeat dates, not built without one
                     topo_llt_cache = {}
-                    for burst_ref in burst_refs:
+                    for burst_ref in burst_refs if burst_reps else []:
                         topo_llt_cache[burst_ref[-1]] = self._get_topo_llt(burst_ref[-1], degrees=alignment_spacing)
 
                     # Phase 2: Process dates sequentially (efficient - reuses cached data)
@@ -882,15 +885,16 @@ class S1_transform(S1_align):
                             'SC_height_end': sc_height_result.get('SC_height_end')
                         }
 
+                    # the alignment grid of the repeat dates, not built without one (None: the reference date alone)
                     topo_llt_cache = {}
-                    for burst_ref in burst_refs:
+                    for burst_ref in burst_refs if burst_reps else []:
                         topo_llt_cache[burst_ref[-1]] = self._get_topo_llt(burst_ref[-1], degrees=alignment_spacing)
 
                     # Phase 2: Build worker args and process dates in parallel
                     all_dates = burst_reps + burst_refs
                     prm_ref_df = prm_cache[ref_burst_name].df
                     prm_ref_orbit_df = prm_cache[ref_burst_name].orbit_df
-                    topo_llt = topo_llt_cache[ref_burst_name]
+                    topo_llt = topo_llt_cache.get(ref_burst_name)
                     # each of the concurrent date workers takes its share of n_jobs for its satellite_llt2rat workers
                     n_jobs_date = max(1, n_jobs_inner // min(n_jobs_inner, len(all_dates)))
 

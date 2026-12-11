@@ -811,6 +811,7 @@ class Stripmap_transform(Stripmap_align):
             The output directory where the results are saved.
         ref : str
             The reference scene date (YYYY-MM-DD).
+            A scan of one date, or a scene with no repeat date, gives the reference date alone (no alignment runs).
         resolution : tuple[int, int]
             The resolution to use in meters per pixel (y, x). The mission subclass's transform gives its default.
         epsg : str|int|None, optional
