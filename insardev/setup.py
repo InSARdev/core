@@ -42,7 +42,7 @@ setup(
     license_files=['LICENSE'],
     packages=['insardev'],
     include_package_data=True,
-    install_requires=['insardev_toolkit>=2026.12.3',
+    install_requires=['insardev_toolkit>=2026.12.12',
                       'xarray',
                       'bottleneck',
                       'numpy',
