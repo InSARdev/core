@@ -37,12 +37,19 @@ def _nisar_epoch(ds):
         return None
 
 
-def nisar_start_time(f) -> tuple:
+def nisar_start_time(f, h5_path) -> tuple:
     """
     Zero-Doppler time of the first SLC line of an open NISAR RSLC file.
 
     It is swaths/zeroDopplerTime[0] on the epoch of its units. identification/zeroDopplerStartTime is not used:
     it is the uncropped frame's start in bbox crops downloaded by insardev_toolkit before it set the crop's own.
+
+    Parameters
+    ----------
+    f : h5py.File
+        The open RSLC file.
+    h5_path : str
+        Its path, named in the messages (a file opened through utils_files.h5open has no path of its own).
 
     Returns
     -------
@@ -52,7 +59,7 @@ def nisar_start_time(f) -> tuple:
     zdt = f['science/LSAR/RSLC/swaths/zeroDopplerTime']
     epoch = _nisar_epoch(zdt)
     if epoch is None:
-        raise ValueError(f"{f.filename}: swaths/zeroDopplerTime has no 'seconds since <UTC epoch>' units, so the "
+        raise ValueError(f"{h5_path}: swaths/zeroDopplerTime has no 'seconds since <UTC epoch>' units, so the "
                          f"time of the first line is unknown")
     day = epoch.replace(hour=0, minute=0, second=0, microsecond=0)
     sec = (epoch - day).total_seconds() + float(zdt[0])
@@ -99,11 +106,11 @@ def nisar_orbit(h5_path: str, t1: float = None, t2: float = None) -> pd.DataFram
         - nd: number of records
         - idsec: time step (seconds)
     """
-    import h5py
+    from insardev_toolkit.utils_files import h5open
 
-    with h5py.File(h5_path, 'r') as f:
+    with h5open(h5_path) as f:
         # Reference date: the day of the first SLC line
-        ref_date, _ = nisar_start_time(f)
+        ref_date, _ = nisar_start_time(f, h5_path)
 
         # Orbit data
         orbit_grp = f['science/LSAR/RSLC/metadata/orbit']
@@ -229,9 +236,9 @@ def nisar_prm(h5_path: str, pol: str = 'HH', frequency: str = 'B') -> dict:
     - near_range = slantRange[0]
     - granule_duration = span of metadata/geolocationGrid/zeroDopplerTime (s); the closest-approach search window is half of it
     """
-    import h5py
+    from insardev_toolkit.utils_files import h5open
 
-    with h5py.File(h5_path, 'r') as f:
+    with h5open(h5_path) as f:
         # Identification
         ident = f['science/LSAR/identification']
         track = int(ident['trackNumber'][()])
@@ -266,7 +273,7 @@ def nisar_prm(h5_path: str, pol: str = 'HH', frequency: str = 'B') -> dict:
 
         # The first line's time as clock_start (0-based day of the year + day fraction): the source of the fraction
         # of a second
-        day, sec = nisar_start_time(f)
+        day, sec = nisar_start_time(f, h5_path)
         year = day.year
         jd = day.timetuple().tm_yday - 1  # 0-based
         clock_start = jd + sec / 86400.0
@@ -398,9 +405,9 @@ def nisar_slc(h5_path: str, pol: str = 'HH', frequency: str = 'B',
     NISAR uses stripmap mode - NO deramp needed.
     Data is returned as-is from the HDF5 file.
     """
-    import h5py
+    from insardev_toolkit.utils_files import h5open
 
-    with h5py.File(h5_path, 'r') as f:
+    with h5open(h5_path) as f:
         slc_path = f'science/LSAR/RSLC/swaths/frequency{frequency}/{pol}'
         slc_ds = f[slc_path]
 
@@ -441,10 +448,10 @@ def nisar_doppler_centroid(h5_path: str, frequency: str, azi, rng):
         f_dc times zeroDopplerTimeSpacing at (azi, rng): the LUT interpolated bilinearly, held at its edges. A float
         for scalar positions, else an array of their broadcast shape.
     """
-    import h5py
+    from insardev_toolkit.utils_files import h5open
 
     root = 'science/LSAR/RSLC/'
-    with h5py.File(h5_path, 'r') as f:
+    with h5open(h5_path) as f:
         grp = f[f'{root}metadata/processingInformation/parameters/frequency{frequency}']
         values = grp['dopplerCentroid'][:].astype(np.float64)
         # the band's own axes, else the shared ones of processingInformation/parameters
@@ -503,11 +510,11 @@ def nisar_frame_fraction(h5_path: str, frequency: str) -> tuple:
     ValueError
         When a geolocation grid axis is missing or not a valid span: a full frame cannot be told from a crop without it.
     """
-    import h5py
+    from insardev_toolkit.utils_files import h5open
 
     root = 'science/LSAR/RSLC/'
     grid = f'{root}metadata/geolocationGrid/'
-    with h5py.File(h5_path, 'r') as f:
+    with h5open(h5_path) as f:
         zdt = f[f'{root}swaths/zeroDopplerTime']
         t0, t1 = float(zdt[0]), float(zdt[-1])
         sr = f[f'{root}swaths/frequency{frequency}/slantRange']
@@ -585,9 +592,9 @@ def nisar_geolocation_grid(h5_path: str) -> dict:
         - slantRange: slant range coordinates
         - zeroDopplerTime: azimuth time coordinates
     """
-    import h5py
+    from insardev_toolkit.utils_files import h5open
 
-    with h5py.File(h5_path, 'r') as f:
+    with h5open(h5_path) as f:
         geoloc = f['science/LSAR/RSLC/metadata/geolocationGrid']
 
         result = {}
@@ -614,10 +621,10 @@ def nisar_get_frequencies(h5_path: str) -> list:
     list
         Available frequencies ('A', 'B', or both)
     """
-    import h5py
+    from insardev_toolkit.utils_files import h5open
 
     frequencies = []
-    with h5py.File(h5_path, 'r') as f:
+    with h5open(h5_path) as f:
         swaths = f['science/LSAR/RSLC/swaths']
         if 'frequencyA' in swaths:
             frequencies.append('A')
@@ -643,10 +650,10 @@ def nisar_get_polarizations(h5_path: str, frequency: str = 'B') -> list:
     list
         Available polarizations (e.g., ['HH', 'HV'])
     """
-    import h5py
+    from insardev_toolkit.utils_files import h5open
 
     pols = []
-    with h5py.File(h5_path, 'r') as f:
+    with h5open(h5_path) as f:
         freq_path = f'science/LSAR/RSLC/swaths/frequency{frequency}'
         if freq_path in f:
             swath = f[freq_path]

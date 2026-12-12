@@ -473,11 +473,11 @@ def _write_tile(path, source, lon0, lat0, served, structure, epoch):
     """
     import io
     utils_tiles.hdf5_plugins()
-    import h5py
+    from .utils_files import h5open
     lons, lats = tile_nodes(source, lon0, lat0)
     stacks = {var: np.stack([served[var][lev] for lev in labels]) for var, _, labels in structure}
     buf = io.BytesIO()
-    with h5py.File(buf, 'w') as f:
+    with h5open(buf, 'w') as f:
         dl = f.create_dataset('lat', data=lats, track_times=False)
         dl.make_scale('lat')
         dl.attrs.update(units='degrees_north', standard_name='latitude', long_name='latitude', axis='Y')
@@ -499,7 +499,7 @@ def _write_tile(path, source, lon0, lat0, served, structure, epoch):
         f.attrs['epoch'] = epoch.isoformat()
         f.attrs['variables'] = json.dumps(structure)
     data = buf.getvalue()
-    with h5py.File(io.BytesIO(data), 'r') as f:
+    with h5open(io.BytesIO(data)) as f:
         for var, _, labels in structure:
             # the VRT declares NaN as nodata for float bands: NaN is read back as stored, in the same cells
             if not np.array_equal(f[var][()], stacks[var], equal_nan=np.issubdtype(stacks[var].dtype, np.floating)):
@@ -521,9 +521,9 @@ def _read_tile(path):
     ([['sp', 'float32', ['surface']]], False)
     """
     utils_tiles.hdf5_plugins()
-    import h5py
+    from .utils_files import h5open
     try:
-        with h5py.File(path, 'r') as f:
+        with h5open(path) as f:
             structure = json.loads(f.attrs['variables'])
             lat = np.asarray(f['lat'][()])
     except (OSError, KeyError, ValueError) as e:
@@ -1330,12 +1330,12 @@ def _read_blocks(index, plan):
     >>> _read_blocks(Index('dem_tiles/ERA5.vrt'), {'dem_tiles/ERA5/10_40_20160511T080000.nc': ['t']})
     """
     utils_tiles.hdf5_plugins()
-    import h5py
+    from .utils_files import h5open
     blocks = {}
     filled = 0
     for path, names in plan.items():
         try:
-            with h5py.File(path, 'r') as f:
+            with h5open(path) as f:
                 for sv in sorted(names):
                     if sv not in f:
                         raise ValueError(f'ERROR: {path} has no variable {sv}: call store() again with the same items '

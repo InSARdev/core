@@ -135,8 +135,8 @@ def declared_crs(path):
         import xml.etree.ElementTree as ET
         srs = ET.parse(path).getroot().findtext('SRS')
         return srs.strip() if srs and srs.strip() else None
-    import h5py
-    with h5py.File(path, 'r') as f:
+    from .utils_files import h5open
+    with h5open(path) as f:
         for name in ('crs', 'spatial_ref'):
             if name in f:
                 for key in ('crs_wkt', 'spatial_ref'):
@@ -206,18 +206,18 @@ def write_tile(path, values, lat, lon, units=None, source=None, crs=None):
         CRS of the tile, e.g. 'EPSG:4326+3855' for heights on the EGM2008 geoid. EPSG:4326 when None.
     """
     import io
-    import h5py
+    from .utils_files import h5open
     lat, lon = np.asarray(lat, np.float64), np.asarray(lon, np.float64)
     if values.shape != (lat.size, lon.size):
         raise ValueError(f'ERROR: tile values {values.shape} do not match coordinates ({lat.size}, {lon.size})')
     if lat.size > 1 and not lat[1] > lat[0] or lon.size > 1 and not lon[1] > lon[0]:
         raise ValueError('ERROR: tile coordinates must ascend')
     buf = io.BytesIO()
-    with h5py.File(buf, 'w') as f:
+    with h5open(buf, 'w') as f:
         dz = _define_grid(f, lat, lon, values.dtype, values.shape, units=units, source=source, crs=crs)
         dz[...] = values
     data = buf.getvalue()
-    with h5py.File(io.BytesIO(data), 'r') as f:
+    with h5open(io.BytesIO(data)) as f:
         if not np.array_equal(f['z'][:], values, equal_nan=True):
             raise ValueError(f'ERROR: tile verification failed for {path}')
     write_file(path, data)
@@ -225,8 +225,8 @@ def write_tile(path, values, lat, lon, units=None, source=None, crs=None):
 
 def tile_grid(path):
     """Lattice of one tile: first pixel centre and step on each axis, sizes and dtype."""
-    import h5py
-    with h5py.File(path, 'r') as f:
+    from .utils_files import h5open
+    with h5open(path) as f:
         lat, lon = f['lat'][:], f['lon'][:]
         dtype = f['z'].dtype
     if lat.size < 2 or lon.size < 2 or not (lat[1] > lat[0] and lon[1] > lon[0]):
@@ -334,9 +334,9 @@ class _NetCDFGrid:
     """A NetCDF4 grid file: lat and lon ascending, a file stored the other way round is flipped on read."""
 
     def __init__(self, path):
-        import h5py
+        from .utils_files import h5open
         self.path = path
-        with h5py.File(path, 'r') as f:
+        with h5open(path) as f:
             lat = f['lat'] if 'lat' in f else f['y'] if 'y' in f else None
             lon = f['lon'] if 'lon' in f else f['x'] if 'x' in f else None
             if lat is None or lon is None:
@@ -367,11 +367,11 @@ class _NetCDFGrid:
         return slice(n - 1 - last, n - i0, s), True
 
     def read(self, r0, r1, c0, c1, sr=1, sc=1):
-        import h5py
+        from .utils_files import h5open
         hdf5_plugins()
         rows, flip_r = self._file_slice(self.lat.size, r0, r1, sr, self.flip_lat)
         cols, flip_c = self._file_slice(self.lon.size, c0, c1, sc, self.flip_lon)
-        with h5py.File(self.path, 'r') as f:
+        with h5open(self.path) as f:
             block = f[self.var][rows, cols]
         if flip_r:
             block = block[::-1]
@@ -423,7 +423,7 @@ class _VRTGrid:
             raise ValueError(f'ERROR: {path}: the VRT lists no tiles')
 
     def read(self, r0, r1, c0, c1, sr=1, sc=1):
-        import h5py
+        from .utils_files import h5open
         hdf5_plugins()
         rows = np.arange(r0, r1, sr)
         cols = np.arange(c0, c1, sc)
@@ -437,7 +437,7 @@ class _VRTGrid:
             if ri.size == 0 or ci.size == 0:
                 continue
             t_r0, t_c0 = rows[ri[0]] - g0, cols[ci[0]] - h0
-            with h5py.File(fname, 'r') as f:
+            with h5open(fname) as f:
                 block = f['z'][t_r0:t_r0 + (ri.size - 1) * sr + 1:sr, t_c0:t_c0 + (ci.size - 1) * sc + 1:sc]
             out[ri[0]:ri[-1] + 1, ci[0]:ci[-1] + 1] = block
         return out

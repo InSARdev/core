@@ -43,7 +43,7 @@ class Nisar_slc(Satellite):
         import pandas as pd
         import geopandas as gpd
         from datetime import datetime, timedelta
-        import h5py
+        from insardev_toolkit.utils_files import h5open
         from .utils_nisar import nisar_get_frequencies, nisar_get_polarizations, nisar_start_time
 
         self.datadir = datadir
@@ -89,7 +89,7 @@ class Nisar_slc(Satellite):
         for h5_file in h5_files:
             h5_path = os.path.join(self.datadir, h5_file)
 
-            with h5py.File(h5_path, 'r') as f:
+            with h5open(h5_path) as f:
                     ident = f['science/LSAR/identification']
 
                     # Extract identification metadata
@@ -101,7 +101,7 @@ class Nisar_slc(Satellite):
                         ident['lookDirection'][()], bytes) else str(ident['lookDirection'][()])
 
                     # Start time: the first SLC line's, to the whole second
-                    day, sec = nisar_start_time(f)
+                    day, sec = nisar_start_time(f, h5_path)
                     start_time = day + timedelta(seconds=int(sec))
                     # a bbox crop downloaded before the toolkit set the crop's own start keeps the frame's there
                     zdt_str = ident['zeroDopplerStartTime'][()].decode() if isinstance(

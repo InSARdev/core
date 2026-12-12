@@ -142,7 +142,7 @@ def _xcorr_batch(h5_path1, h5_path2, slc_path, patches, patch_size, min_response
         skipped because their re-centring stopped early ({'gate': n, 'shift': n}).
     """
     import numpy as np
-    import h5py
+    from insardev_toolkit.utils_files import h5open
 
     half = patch_size // 2
     hann = np.outer(np.hanning(patch_size), np.hanning(patch_size)).astype(np.float32)
@@ -152,7 +152,7 @@ def _xcorr_batch(h5_path1, h5_path2, slc_path, patches, patch_size, min_response
 
     results = []
     stops = {'gate': 0, 'shift': 0}
-    with h5py.File(h5_path1, 'r', **open_kw[0]) as f1, h5py.File(h5_path2, 'r', **open_kw[1]) as f2:
+    with h5open(h5_path1, **open_kw[0]) as f1, h5open(h5_path2, **open_kw[1]) as f2:
         ds1 = f1[slc_path]
         ds2 = f2[slc_path]
 
@@ -523,11 +523,11 @@ class Nisar_align(Nisar_slc):
         slc_path = self._get_slc_path(scene_ref)
 
         # Get scene dimensions and chunking
-        import h5py
-        with h5py.File(h5_path1, 'r') as f:
+        from insardev_toolkit.utils_files import h5open
+        with h5open(h5_path1) as f:
             ny1, nx1 = f[slc_path].shape
             chunks1, itemsize1 = f[slc_path].chunks, f[slc_path].dtype.itemsize
-        with h5py.File(h5_path2, 'r') as f:
+        with h5open(h5_path2) as f:
             ny2, nx2 = f[slc_path].shape
             chunks2, itemsize2 = f[slc_path].chunks, f[slc_path].dtype.itemsize
 

@@ -207,10 +207,11 @@ def _netcdf_datum(path, var=None, seen=None):
     reads. seen holds the files followed, so sources that name each other end.
     """
     import h5py
+    from .utils_files import h5open
     from . import utils_tiles
     seen = set() if seen is None else seen
     seen.add(os.path.realpath(path))
-    with h5py.File(path, 'r') as f:
+    with h5open(path) as f:
         def attrs(obj):
             return {k: obj.attrs[k] for k in obj.attrs}
         if isinstance(var, str) and var in f and getattr(f[var], 'ndim', 0) == 2:

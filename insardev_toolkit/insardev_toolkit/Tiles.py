@@ -169,8 +169,8 @@ class Tiles(datagrid, progressbar_joblib):
     @staticmethod
     def _tile_source(path):
         """The URL a stored tile was fetched from, its `source` attribute."""
-        import h5py
-        with h5py.File(path, 'r') as f:
+        from .utils_files import h5open
+        with h5open(path) as f:
             source = f.attrs.get('source')
         return source.decode() if isinstance(source, bytes) else source
 
@@ -178,10 +178,10 @@ class Tiles(datagrid, progressbar_joblib):
     def _decode_netcdf(data):
         """NetCDF4 bytes of a lat/lon grid -> (values, lat, lon) ascending, decoded by the CF attributes."""
         import io
-        import h5py
+        from .utils_files import h5open
         import numpy as np
         from . import utils_tiles
-        with h5py.File(io.BytesIO(data), 'r') as f:
+        with h5open(io.BytesIO(data)) as f:
             lat = f['lat'][:] if 'lat' in f else f['y'][:]
             lon = f['lon'][:] if 'lon' in f else f['x'][:]
             name = next(n for n in ['z'] + sorted(f) if n in f and getattr(f[n], 'ndim', 0) == 2)

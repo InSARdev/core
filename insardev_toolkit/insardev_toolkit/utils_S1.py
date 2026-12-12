@@ -147,11 +147,11 @@ def pairs_tiff(iq):
 def _slc_buffer(iq):
     """The NetCDF4 file content of int16 pairs as a BytesIO, written and verified band by band."""
     import io
-    import h5py
+    from .utils_files import h5open
     lines, samples = (int(n) for n in iq.shape[:2])
     chunks = tuple(min(c, n) for c, n in zip(SLC_CHUNKS, (lines, samples, 2)))
     buf = io.BytesIO()
-    with h5py.File(buf, 'w') as f:
+    with h5open(buf, 'w') as f:
         dims = {}
         for name, n in (('azimuth', lines), ('range', samples), ('component', 2)):
             dims[name] = f.create_dataset(name, data=np.arange(n, dtype=np.int32), track_times=False)
@@ -168,7 +168,7 @@ def _slc_buffer(iq):
         for r in range(0, lines, BAND):
             ds[r:r + BAND] = zigzag_encode(iq[r:r + BAND])
     # a burst that is written is a burst that reads back: re-opened and compared band by band
-    with h5py.File(buf, 'r') as f:
+    with h5open(buf) as f:
         ds = f['slc']
         if ds.shape != (lines, samples, 2) or ds.dtype != np.uint16 or ds.attrs.get('encoding') != SLC_ENCODING:
             raise ValueError(f'ERROR: burst NetCDF verification failed: {ds.shape} {ds.dtype}')
@@ -239,8 +239,8 @@ def is_nc(path):
 def slc_shape(path):
     """(lines, samples) of a burst measurement file."""
     if is_nc(path):
-        import h5py
-        with h5py.File(path, 'r') as f:
+        from .utils_files import h5open
+        with h5open(path) as f:
             return tuple(int(n) for n in f['slc'].shape[:2])
     from tifffile import TiffFile
     with TiffFile(path) as tif:
@@ -251,8 +251,8 @@ def tiff_data_offset(path):
     """The annotation byteOffset of a stored burst: the tiff_data_offset of its `.nc`, PAIRS_TIFF_OFFSET (a file written
     before keeps the data offset of the TIFF it was converted from), or the data offset of a legacy `.tiff`."""
     if is_nc(path):
-        import h5py
-        with h5py.File(path, 'r') as f:
+        from .utils_files import h5open
+        with h5open(path) as f:
             return int(f['slc'].attrs['tiff_data_offset'])
     from tifffile import TiffFile
     with TiffFile(path) as tif:
@@ -269,9 +269,9 @@ def read_slc(path):
         `<burst>.nc` or the legacy `<burst>.tiff`.
     """
     if is_nc(path):
-        import h5py
+        from .utils_files import h5open
         import hdf5plugin  # noqa: F401  registers the Blosc2 filter
-        with h5py.File(path, 'r') as f:
+        with h5open(path) as f:
             ds = f['slc']
             if ds.attrs.get('encoding') != SLC_ENCODING:
                 raise ValueError(f'ERROR: {path} is not a burst SLC file (encoding {ds.attrs.get("encoding")!r})')
@@ -289,12 +289,13 @@ class SlcReader:
     """
 
     def __init__(self, path):
-        import h5py
+        import contextlib
         import hdf5plugin  # noqa: F401  registers the Blosc2 filter
-        self._file = h5py.File(path, 'r')
-        self._ds = self._file['slc']
+        from .utils_files import h5open
+        self._files = contextlib.ExitStack()
+        self._ds = self._files.enter_context(h5open(path))['slc']
         if self._ds.attrs.get('encoding') != SLC_ENCODING:
-            self._file.close()
+            self._files.close()
             raise ValueError(f'ERROR: {path} is not a burst SLC file')
         self.height, self.width = (int(n) for n in self._ds.shape[:2])
         self.count = 1
@@ -312,7 +313,7 @@ class SlcReader:
         return patch if isinstance(indexes, (int, np.integer)) else patch[np.newaxis]
 
     def close(self):
-        self._file.close()
+        self._files.close()
 
     def __enter__(self):
         return self

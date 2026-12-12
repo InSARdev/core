@@ -15,6 +15,7 @@ progress: a disk failure (a power loss, a full disk) or an older version left it
 (*.tmp) are never read: a stale one, from an interrupted write or from a file manager or backup tool, is ignored
 and overwritten.
 """
+import contextlib
 import os
 import stat
 
@@ -43,6 +44,37 @@ def write_atomic(path, write):
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
+
+
+@contextlib.contextmanager
+def h5open(target, mode='r', **kwargs):
+    """
+    An HDF5 file (h5py.File) on a file handle Python opened, never on a path that HDF5 opens itself.
+
+    HDF5 opens a path with a descriptor that every process started while it is open inherits (a joblib worker, a
+    subprocess), and such a process holds the file after it is closed here: on Windows the file then cannot be renamed
+    or removed ([WinError 32]), on macOS and Linux the inherited descriptor holds HDF5's lock on it. A handle Python
+    opened is not inherited (PEP 446).
+
+    Parameters
+    ----------
+    target : str or file object
+        A path, opened here; or a binary file object (io.BytesIO, a remote reader), used as it is.
+    mode : str, optional
+        'r' (default) or 'w' (create, or truncate an existing file).
+    **kwargs
+        Passed to h5py.File, such as the chunk cache (rdcc_nbytes, rdcc_nslots, rdcc_w0).
+
+    Examples
+    --------
+    >>> with h5open('scene.h5') as f:
+    ...     shape = f['slc'].shape
+    """
+    import h5py
+    with contextlib.ExitStack() as stack:
+        if not hasattr(target, 'read'):
+            target = stack.enter_context(open(target, {'r': 'rb', 'w': 'w+b'}[mode]))
+        yield stack.enter_context(h5py.File(target, mode, **kwargs))
 
 
 def write_file(path, content):

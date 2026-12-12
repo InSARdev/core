@@ -637,7 +637,7 @@ _NISAR_NAME = re.compile(
 
 
 class _NisarRemoteFile(io.RawIOBase):
-    """A read-only, seekable file over one remote NISAR granule, for h5py: `h5py.File(remote, 'r')` reads the granule's
+    """A read-only, seekable file over one remote NISAR granule, for h5py: `h5open(remote)` (utils_files) reads the granule's
     metadata wherever the granule stores it, without downloading the granule.
 
     Design: on creation the first _NISAR_HEAD_BYTES (64 MiB, at most the file) are read in one request; they hold the
@@ -1130,7 +1130,7 @@ class ASF(progressbar_joblib):
             True when every file of the granule exists; False with polarizations=None and no file of the granule.
             An empty file raises.
         """
-        import h5py
+        from .utils_files import h5open
 
         def present(pols):
             # every file is checked, so that an empty one raises
@@ -1143,7 +1143,7 @@ class ASF(progressbar_joblib):
                 return False
             path = ASF._nisar_path(basedir, granule_id, first)
             # a file holds the frequencies it was downloaded with, each with the product's list
-            with h5py.File(path, 'r') as h5:
+            with h5open(path) as h5:
                 keys = [f'science/LSAR/RSLC/swaths/{freq}/listOfPolarizations' for freq in ('frequencyA', 'frequencyB')]
                 lists = [h5[key][()] for key in keys if key in h5]
             if not lists:
@@ -3011,7 +3011,7 @@ class ASF(progressbar_joblib):
         if n_jobs is None:
             n_jobs = 4
 
-        import h5py
+        from .utils_files import h5open
         import fsspec
         import aiohttp
         import requests
@@ -3181,7 +3181,7 @@ class ASF(progressbar_joblib):
                       f"{remote.bytes_read/(1024**2):.0f} MiB")
 
             # Get available polarizations from the granule's metadata
-            with metadata_bar(), h5py.File(remote, 'r') as h5_meta:
+            with metadata_bar(), h5open(remote) as h5_meta:
                 swaths_path = 'science/LSAR/RSLC/swaths'
                 if swaths_path not in h5_meta:
                     raise ValueError(
@@ -3235,7 +3235,7 @@ class ASF(progressbar_joblib):
                 print(f"NISAR {track}_{frame}: downloading {pols_to_download} (frequency{freq_str})")
 
             # the chunk indexes and the geolocation grid through the same file object
-            with metadata_bar(), h5py.File(remote, 'r') as h5_meta:
+            with metadata_bar(), h5open(remote) as h5_meta:
                 # Get chunk info for pols we're actually downloading
                 all_chunk_info = {}
                 for pol in pols_to_download:
@@ -3443,7 +3443,7 @@ class ASF(progressbar_joblib):
         if n_jobs is None:
             n_jobs = 4
 
-        import h5py
+        from .utils_files import h5open
         import requests
         import numpy as np
         import pandas as pd
@@ -3811,7 +3811,7 @@ class ASF(progressbar_joblib):
             if debug:
                 print(f"  Metadata head: {remote.bytes_read/(1024**2):.1f}MB")
 
-            with h5py.File(remote, 'r') as h5:
+            with h5open(remote) as h5:
                 swaths = h5['science/LSAR/RSLC/swaths']
                 avail_pols = [k for k in swaths['frequencyA'].keys() if k in ['HH','HV','VH','VV']]
                 pols = ASF._nisar_pols(polarizations, avail_pols, gid)
@@ -4920,6 +4920,7 @@ class ASF(progressbar_joblib):
         >>> metadata = asf._read_nisar_metadata_direct('HH', remote)
         """
         import h5py
+        from .utils_files import h5open
 
         # ALL main SLC datasets to skip (stored later in file)
         all_slc = {f'science/LSAR/RSLC/swaths/frequency{f}/{p}'
@@ -4978,7 +4979,7 @@ class ASF(progressbar_joblib):
 
         metadata = {}
 
-        with h5py.File(remote, 'r') as h5:
+        with h5open(remote) as h5:
             # Use safe iteration that checks paths before accessing
             datasets, groups = iterate_safe(h5)
 
@@ -5034,14 +5035,15 @@ class ASF(progressbar_joblib):
         """
         import contextlib
         import os
-        import h5py
+        from .utils_files import h5open
 
         def stream():
             has_freq_a = chunk_info_a is not None
             has_freq_b = chunk_info_b is not None
             tmp_path = out_path + '.tmp'
             try:
-                with h5py.File(tmp_path, 'w') as h5_out:
+                # through Python's handle (h5open): the block downloads start processes while the file is open for writing
+                with h5open(tmp_path, 'w') as h5_out:
                     # Calculate chunk-aligned crop extents if cropping
                     crop_az_start, crop_az_end = 0, None
                     crop_rg_start_a, crop_rg_end_a = 0, None
@@ -5261,11 +5263,8 @@ class ASF(progressbar_joblib):
                         for key, value in metadata['_root_attrs'].items():
                             h5_out.attrs[key] = value
 
-                # Validate the finished file before it gets its final name. Opened without HDF5 file locking: the temporary file is
-                # this writer's own, and a process forked while it was open for writing (a joblib worker, a subprocess of the
-                # caller) holds its lock through the inherited descriptor until it closes it, which refuses a locked open here
-                # with errno 35 "unable to lock file".
-                with h5py.File(tmp_path, 'r', locking=False) as h5_check:
+                # Validate the finished file before it gets its final name
+                with h5open(tmp_path) as h5_check:
                     swaths = h5_check['science/LSAR/RSLC/swaths']
                     for freq_key in ['frequencyA', 'frequencyB']:
                         if freq_key in swaths and pol in swaths[freq_key]:
