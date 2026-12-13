@@ -861,7 +861,8 @@ def _we(a, b):
 
 @nb.njit(nogil=True, cache=True)
 def _lap(x, wx, wy, i, j, H, W):
-    """(A x)[i, j] of the weighted Neumann Laplacian A = -div(w grad), at any pixel."""
+    """(A x)[i, j] of the weighted Neumann Laplacian A = -div(w grad), at any pixel. i, j, H and W are int64 (a jitted caller
+    passes typed int64 values, never an int literal)."""
     xc = x[i, j]
     v = 0.0
     if j > 0:
@@ -1023,7 +1024,8 @@ def _p_ap(p, wxi, wyi, r0, r1):
     s = 0.0
     for i in range(r0, r1):
         if 0 < i < H - 1 and W > 2:
-            s += np.float64(p[i, 0]) * _lap(p, wxi, wyi, i, 0, H, W)
+            # int64, never an int literal: _lap takes one integer type (one signature)
+            s += np.float64(p[i, 0]) * _lap(p, wxi, wyi, i, np.int64(0), H, W)
             a0 = a1 = a2 = a3 = 0.0
             j = 1
             while j + 3 < W - 1:
@@ -1274,7 +1276,8 @@ def _res_rows(x, b, wx, wy, out, r0, r1):
     H, W = x.shape
     for i in range(r0, r1):
         if 0 < i < H - 1 and W > 2:
-            out[i, 0] = b[i, 0] - _lap(x, wx, wy, i, 0, H, W)
+            # int64, never an int literal: _lap takes one integer type (one signature)
+            out[i, 0] = b[i, 0] - _lap(x, wx, wy, i, np.int64(0), H, W)
             for j in range(1, W - 1):
                 out[i, j] = b[i, j] - _lap_in(x, wx, wy, i, j)
             out[i, W - 1] = b[i, W - 1] - _lap(x, wx, wy, i, W - 1, H, W)

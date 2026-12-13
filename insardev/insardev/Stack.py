@@ -1243,7 +1243,7 @@ class Stack:
         import numpy as np
         import xarray as xr
         from .BatchUnit import BatchUnit
-        from .utils_psfunction import psfunction_dyx
+        from .utils_psfunction import psfunction_block
 
         print('NOTE: psfunction() takes each processing chunk as its spatial context: tune the chunk size with load().chunk2d(...).',
               flush=True)
@@ -1267,9 +1267,9 @@ class Stack:
                 print(f'DEBUG: psfunction for {key}: shape={slc_data.shape}, chunks={slc_data.chunks}')
 
             # ONE TASK PER OUTPUT CHUNK (the per-output-chunk rule; the user 2026-11-04): the date chunks of a block reach one
-            # task as they are; the dates move last inside it
+            # task as they are, (date, y, x)
             slc_dyx = slc_data.transpose('date', 'y', 'x')
-            psf = dask.array.blockwise(psfunction_dyx, 'yx', slc_dyx.data, 'dyx', concatenate=False,
+            psf = dask.array.blockwise(psfunction_block, 'yx', slc_dyx.data, 'dyx', concatenate=False,
                                        dtype=np.float32, meta=np.empty((0, 0), dtype=np.float32))
             psf_da = xr.DataArray(psf, dims=('y', 'x'), coords=slc_dyx.isel(date=0, drop=True).coords, name=var_name)
 

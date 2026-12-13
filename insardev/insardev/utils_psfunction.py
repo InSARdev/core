@@ -14,12 +14,13 @@ import numpy as np
 
 @_numba.njit(nogil=True, cache=True)
 def _date_sums(chunk, sums, counts):
-    """sums[t] += |z|^2 over the finite pixels of date t of a (height, width, n) chunk, counts[t] += their number."""
-    H, W, n = chunk.shape
+    """sums[t] += |z|^2 over the finite pixels of date t of a C-contiguous (n, height, width) chunk, counts[t] += their
+    number; per pixel the dates innermost."""
+    n, H, W = chunk.shape
     for y in range(H):
         for x in range(W):
             for t in range(n):
-                z = chunk[y, x, t]
+                z = chunk[t, y, x]
                 v = np.float64(z.real) * z.real + np.float64(z.imag) * z.imag
                 if np.isfinite(v):
                     sums[t] += v
@@ -28,9 +29,9 @@ def _date_sums(chunk, sums, counts):
 
 @_numba.njit(nogil=True, cache=True)
 def _welford(chunk, factors, count, mean, m2):
-    """Fold the dates of a (height, width, n) chunk whose factor is finite into the per-pixel running count, mean and M2
-    of factor * |z|^2."""
-    H, W, n = chunk.shape
+    """Fold the dates of a C-contiguous (n, height, width) chunk whose factor is finite into the per-pixel running count,
+    mean and M2 of factor * |z|^2; per pixel the dates innermost, in their order."""
+    n, H, W = chunk.shape
     for y in range(H):
         for x in range(W):
             c = count[y, x]
@@ -40,7 +41,7 @@ def _welford(chunk, factors, count, mean, m2):
                 f = factors[t]
                 if not np.isfinite(f):
                     continue
-                z = chunk[y, x, t]
+                z = chunk[t, y, x]
                 v = (np.float64(z.real) * z.real + np.float64(z.imag) * z.imag) * f
                 if np.isfinite(v):
                     c += 1.0
@@ -75,13 +76,14 @@ def psfunction_block(chunks):
 
     Two passes, each chunk read once per pass: the mean intensity |z|^2 of every date over the block's finite pixels,
     which scales every date to the mean of all dates (a date with no finite pixel is skipped), then per pixel the
-    running mean and variance (Welford, n - 1) of the scaled intensity. Float64 inside, GIL-free kernels, no copy of a
-    date. NaN where the pixel has no value or the ratio is not finite.
+    running mean and variance (Welford, n - 1) of the scaled intensity. Float64 inside, GIL-free kernels. The kernels take
+    C-contiguous (date, height, width) chunks: a C chunk is used as it is, a strided chunk is copied once and the copy
+    serves both passes. NaN where the pixel has no value or the ratio is not finite.
 
     Parameters
     ----------
     chunks : list of np.ndarray
-        Complex SLC chunks of the block, each (height, width, n) with the dates on the last axis.
+        Complex SLC chunks of the block, each (date, height, width), the date chunks of the block in their order.
 
     Returns
     -------
@@ -92,10 +94,11 @@ def psfunction_block(chunks):
     --------
     >>> psf = psfunction_block([slc])
     """
-    H, W = chunks[0].shape[:2]
+    chunks = [np.ascontiguousarray(c) for c in chunks]
+    H, W = chunks[0].shape[1:]
     sums, counts = [], []
     for c in chunks:
-        s, q = np.zeros(c.shape[-1]), np.zeros(c.shape[-1])
+        s, q = np.zeros(c.shape[0]), np.zeros(c.shape[0])
         _date_sums(c, s, q)
         sums.append(s)
         counts.append(q)
@@ -106,31 +109,10 @@ def psfunction_block(chunks):
     count, mean, m2 = np.zeros((H, W)), np.zeros((H, W)), np.zeros((H, W))
     i = 0
     for c in chunks:
-        k = c.shape[-1]
+        k = c.shape[0]
         _welford(c, np.ascontiguousarray(factors[i:i + k]), count, mean, m2)
         i += k
     out = np.empty((H, W), np.float32)
     _finish(count, mean, m2, out)
     return out
 
-
-def psfunction_dyx(chunks):
-    """
-    psfunction_block() of the (date, height, width) chunks of a spatial block: each chunk is viewed with the dates on the
-    last axis (no copy), so the kernels get the arrays they always got.
-
-    Parameters
-    ----------
-    chunks : list of np.ndarray
-        Complex SLC chunks of the block, each (date, height, width).
-
-    Returns
-    -------
-    np.ndarray
-        (height, width) float32.
-
-    Examples
-    --------
-    >>> psf = psfunction_dyx([slc])
-    """
-    return psfunction_block([c.transpose(1, 2, 0) for c in chunks])

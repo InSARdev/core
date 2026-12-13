@@ -244,7 +244,8 @@ def _trend2d_spread3(A, ur, ui, cells, w, beta, M, st, gr, gi):
 @nb.njit(cache=True, nogil=True)
 def _trend2d_anyvalid(blk, flags):
     """blk (dates, pixels) complex -> flags[p] = 1 where any date holds a
-    finite non-zero sample. Stops reading once every pixel is flagged."""
+    finite non-zero sample. Stops reading once every pixel is flagged.
+    blk is complex64 (the data's dtype), read in float64."""
     nq, npix = blk.shape
     left = npix
     for t in range(nq):
@@ -268,7 +269,8 @@ def _trend2d_gather(blk, idx, ur, ui, cnt):
     ur, ui (kept pixels, dates), zero where a date has no sample; cnt per date.
 
     In runs of pixels short enough that a run's (pixels, dates) rows stay in
-    cache while every date writes its column of them."""
+    cache while every date writes its column of them. blk is complex64 (the
+    data's dtype), read in float64."""
     nq = blk.shape[0]
     n = idx.size
     step = 4096
@@ -1466,7 +1468,8 @@ def trend2d_accumulate(data_blk, transform_blk, stats, cells, dims=None,
 
     # the positions this block can contribute: geometry, and a date with phase
     V = [np.asarray(b, np.float32) for b in transform_blk]
-    blk = np.ascontiguousarray(data_blk).reshape(nb, ny * nx)
+    # the kernels take the data's dtype, complex64: a complex128 block is converted here
+    blk = np.ascontiguousarray(data_blk, np.complex64).reshape(nb, ny * nx)
     flags = np.zeros(ny * nx, np.uint8)
     _trend2d_anyvalid(blk, flags)
     keep = flags.view(np.bool_)

@@ -31,7 +31,8 @@ _N_CHECK = 3
 @_numba.njit(nogil=True, cache=True)
 def _fit1d_band_solve(B, b, x, n, bw):
     """The banded Cholesky of the first n rows of B in place (B[i, m] holds L[i, i - m], band bw) and the solve of
-    L L' x = b. False when a pivot is not positive."""
+    L L' x = b. False when a pivot is not positive. n and bw are int64 (a jitted caller passes typed int64 values, never an
+    int literal)."""
     for i in range(n):
         for m in range(min(i, bw), -1, -1):
             c_ = i - m
@@ -64,6 +65,7 @@ def _fit1d_band_solve(B, b, x, n, bw):
 
 @_numba.njit(nogil=True, cache=True)
 def _fit1d_median(buf, n):
+    """The median of the first n values of buf (n int64; a jitted caller passes a typed int64, never an int literal)."""
     v = np.sort(buf[:n])
     return 0.5 * (v[(n - 1) // 2] + v[n // 2])
 
@@ -339,7 +341,8 @@ def _fit1d_unlocated(n_d, n_p, ref, rep, w0, aptr, apair, isbr, cls, weak, base,
 @_numba.njit(nogil=True, cache=True)
 def _fit1d_frame_solve(yh, wv, cref, crep, n_p, m, bw, lrhs, lw, B, b, x):
     """The series x of the m used dates in time order from the pairs (date indices cref, crep, weights wv, 0 = out) and the
-    links x[i + 1] - x[i] = lrhs[i] (weights lw), the first date fixed at 0. False when a pivot is not positive."""
+    links x[i + 1] - x[i] = lrhs[i] (weights lw), the first date fixed at 0. False when a pivot is not positive. n_p, m and
+    bw are int64 (a jitted caller passes typed int64 values, never an int literal)."""
     for d in range(m):
         b[d] = 0.0
         for q in range(bw + 1):
@@ -527,7 +530,8 @@ def _fit1d_kernel(y, g, has_w, ref, rep, bw, Gs, A, gscale, hc, use_prior, lam_s
         for p in range(n_p):
             if w0[p] > 0.0 and chk[p]:
                 nchk += 1
-        m = 0
+        # int64, never an int literal: m, bwc and nq go to _fit1d_frame_solve and _fit1d_median (one signature each)
+        m = np.int64(0)
         for d in range(n_d):
             if used[d]:
                 cidx[d] = m
@@ -556,7 +560,7 @@ def _fit1d_kernel(y, g, has_w, ref, rep, bw, Gs, A, gscale, hc, use_prior, lam_s
                 for q in range(k):
                     thh[q] = th2[q]
             # the time frame: the used dates in time order, the pairs without the reference's other columns
-            bwc = 2
+            bwc = np.int64(2)
             for p in range(n_p):
                 if w0[p] > 0.0:
                     cref[p] = cidx[ref[p]]
@@ -568,7 +572,7 @@ def _fit1d_kernel(y, g, has_w, ref, rep, bw, Gs, A, gscale, hc, use_prior, lam_s
                     for q in range(1, k):
                         hh += (Gs[rep[p], q] - Gs[ref[p], q]) * thh[q]
                     yh[p] = yv[p] - hh
-            nq = 0
+            nq = np.int64(0)
             for p in range(n_p):
                 if w0[p] > 0.0 and not chk[p]:
                     buf[nq] = abs(yv[p] - (xl[rep[p]] - xl[ref[p]])) * np.sqrt(w0[p])
@@ -587,7 +591,7 @@ def _fit1d_kernel(y, g, has_w, ref, rep, bw, Gs, A, gscale, hc, use_prior, lam_s
                 zd[i] = xl[d] - mod
                 cnt[root[d]] += 1.0
                 xsum[root[d]] += zd[i]
-            nq = 0
+            nq = np.int64(0)
             for i in range(m):
                 r_ = root[cdate[i]]
                 if cnt[r_] >= 2.0:
@@ -5858,7 +5862,7 @@ def fit1d_network_coherence(y, use, D):
     Parameters
     ----------
     y : np.ndarray
-        (n_pairs, N) unwrapped phase, finite on the pairs used.
+        (n_pairs, N) float32 unwrapped phase, finite on the pairs used.
     use : np.ndarray or None
         (n_pairs, N) bool, the pairs each pixel uses, or None for all.
     D : np.ndarray
@@ -5871,7 +5875,7 @@ def fit1d_network_coherence(y, use, D):
 
     Examples
     --------
-    >>> coh = fit1d_network_coherence(np.zeros((3, 2)), None, np.array([[-1., 1., 0.], [0., -1., 1.], [-1., 0., 1.]]))
+    >>> coh = fit1d_network_coherence(np.zeros((3, 2), np.float32), None, np.array([[-1., 1., 0.], [0., -1., 1.], [-1., 0., 1.]]))
     """
     n_p, N = y.shape
     coh = np.full(N, np.nan)
@@ -5910,7 +5914,8 @@ def fit1d_network_coherence(y, use, D):
 def fit1d_pairs_planes(b, A, G, wb, has_h, fit_seasonal, max_dh, max_seasonal, meter2rad, threshold, dates):
     """One block of unwrapped pairs fitted per pixel: float32 planes stacked as complex64.
 
-    b: (pair, y, x) phase; A: the pair design; G: the per-date design (fit1d_date_design()); wb: per-pair weight or None;
+    b: (pair, y, x) float32 unwrapped phase (converted on entry), the phase of the fit and of the coherence;
+    A: the pair design; G: the per-date design (fit1d_date_design()); wb: per-pair weight or None;
     dates: the pairs' date indices, fit1d_pair_dates(). Returns (5, y, x) complex64: velocity, height, seasonal, coherence,
     rmse; the estimator is fit1d_pairs().
 
@@ -5925,6 +5930,7 @@ def fit1d_pairs_planes(b, A, G, wb, has_h, fit_seasonal, max_dh, max_seasonal, m
     parameters is NaN in all five planes. A pixel the cycle check of fit1d_pairs() leaves with no more kept pairs than
     parameters keeps its coherence; its velocity, height, seasonal and rmse are NaN.
     """
+    b = np.asarray(b, dtype=np.float32)
     _mh = float(max_dh)
     _ms = float(max_seasonal)
     _dh_prior = meter2rad * _mh / 3.0 if has_h else None

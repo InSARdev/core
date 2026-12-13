@@ -499,9 +499,9 @@ def _grid_tropo(ele, ycoord, xcoord, jy, wy, jx, wx, LAT, LON, lat0, dla, lon0, 
     """The troposphere phase of a block in one serial pass, every date inside the pass: the date minus the reference, per pixel (see
     grid_block). Per row, the date-independent part of each pixel (its lat/lon cell and weights, the height rows, the incidence and
     the reference's four node delays) is computed once into row buffers of nx values; then each date reads only its own tables.
-    The tables of the dates carry a leading date axis: hyd_d, wet_d (nd, na, nb, nh), map_d (nd, na, nb, 2, 4); the reference's do
-    not; out is (nd, ny, nx). flags counts: [0] pixels whose height is outside the held rows, [1] NaN table values (pixel-dates), [2]
-    pixels outside the model's lattice or its box.
+    ele is the C-contiguous float32 (ny, nx) block, read in float64. The tables of the dates carry a leading date axis: hyd_d,
+    wet_d (nd, na, nb, nh), map_d (nd, na, nb, 2, 4); the reference's do not; out is (nd, ny, nx). flags counts: [0] pixels whose
+    height is outside the held rows, [1] NaN table values (pixel-dates), [2] pixels outside the model's lattice or its box.
     """
     nd = hyd_d.shape[0]
     ny = ele.shape[0]
@@ -528,7 +528,7 @@ def _grid_tropo(ele, ycoord, xcoord, jy, wy, jx, wx, LAT, LON, lat0, dla, lon0, 
         w1 = wy[r]
         for c in range(nx):
             ok[c] = False
-            e = ele[r, c]
+            e = ele[r, c] * 1.0         # the float32 height in float64 (exact): every height expression below is float64
             if e != e:
                 continue
             b = jx[c]
@@ -599,8 +599,9 @@ def _grid_iono(ele, ycoord, xcoord, hs, hstep, cell, step, kx0, ky0, pl_t, pn_t,
     """The ionosphere phase of a block in one serial pass, every date inside the pass: the TEC of the date minus the reference at the
     pierce point, times the mapping of its effective incidence (see grid_block). Per row, the date-independent part of each pixel
     (the pierce point, its lattice cell, the mapping and the reference's TEC) is computed once into row buffers of nx values; then
-    each date reads only its own table. tec_d is (nd, nlat, nlon), tec_r (nlat, nlon), out (nd, ny, nx). flags counts: [0] pixels
-    whose height is outside the held rows, [1] NaN table values (pixel-dates), [2] pixels whose pierce point is outside the lattice."""
+    each date reads only its own table. ele is the C-contiguous float32 (ny, nx) block, read in float64; tec_d is (nd, nlat,
+    nlon), tec_r (nlat, nlon), out (nd, ny, nx). flags counts: [0] pixels whose height is outside the held rows, [1] NaN table
+    values (pixel-dates), [2] pixels whose pierce point is outside the lattice."""
     nd = tec_d.shape[0]
     ny = ele.shape[0]
     nx = ele.shape[1]
@@ -617,7 +618,7 @@ def _grid_iono(ele, ycoord, xcoord, hs, hstep, cell, step, kx0, ky0, pl_t, pn_t,
     for r in range(ny):
         for c in range(nx):
             ok[c] = False
-            e = ele[r, c]
+            e = ele[r, c] * 1.0         # the float32 height in float64 (exact): every height expression below is float64
             if e != e:
                 continue
             kh, wq = _height_row(e, hs[0], nhs, hstep)
@@ -707,7 +708,9 @@ def grid_block(ele, cut, troposphere=None, ionosphere=None):
     >>> grid_block(np.full((4, 4), 900.0), cut, ionosphere=(tec, np.zeros((8, 8)))).shape
     (2, 4, 4)
     """
-    ele = np.asarray(ele, np.float64)
+    # the kernels take the stored elevation's dtype, float32, C-contiguous (one layout), and compute in float64: a float32
+    # C block is passed as it is; another dtype or a strided block is converted here (one (ny, nx) float32 block)
+    ele = np.ascontiguousarray(ele, np.float32)
     ny, nx = cut.ycoord.size, cut.xcoord.size
     if ele.shape != (ny, nx):
         raise ValueError('ERROR: the ele block and the cut differ in shape')
@@ -796,7 +799,7 @@ def phase_block(kind, ele, axes, span, static, tables, plan, *refs):
     ...             [((), True)] * 2, 2 * tec, tec, 3 * tec, tec).shape
     (2, 4, 4)
     """
-    ele = np.asarray(ele, np.float64)
+    ele = np.asarray(ele)
     ny, nx = ele.shape
     y_first, y_step, x_first, x_step = axes
     i0, i1, j0, j1 = span

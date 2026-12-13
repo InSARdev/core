@@ -558,7 +558,7 @@ def _zenith_mix(work, m, s):
     """
     The temperature, humidity and cloud at sub-step s of the layer that ends at node m, linear between its two nodes.
 
-    Parameters: work (from _zenith_column); m, s (int). Returns: tuple (temperature, humidity, cloud).
+    Parameters: work (from _zenith_column); m, s (int64). Returns: tuple (temperature, humidity, cloud).
 
     Examples
     --------
@@ -600,7 +600,8 @@ def _zenith_above(work, g0, c1, hs, und, h0, step, ks, hyd, wet, counts):
         fac = 1e-6 * dphi / dx if dx > 0.0 else 0.0
         ratio = math.exp(-sub)
         p = math.exp(work[1, m - 1]) / 100.0
-        t, q, c = _zenith_mix(work, m, 0)
+        # int64, never an int literal: s + 1 and s + 2 below are int64 (one signature, not one per literal)
+        t, q, c = _zenith_mix(work, m, np.int64(0))
         nd0, nw0 = _zenith_refractivity(p, t, q, c)
         for s in range(0, _SUB, 2):
             h1, ig1 = _zenith_climb(h, ig, dpg, g0, c1, counts)

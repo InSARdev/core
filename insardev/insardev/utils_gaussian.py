@@ -101,8 +101,8 @@ def _ypass(rows, k, r, out):
 @_numba.njit(nogil=True, cache=True, fastmath={'contract'})
 def _conv_real(data, weight, has_w, kx, ky, lim, out):
     """out = sum(k w v) / (sum(k w) + 1e-17) of a real grid, w the weight (1 without one) where v is not NaN and 0
-    where it is; NaN where the weight sum is at most lim (with a weight: under lim). Bands of rows, each row filtered
-    along x once, then along y."""
+    where it is; NaN where the weight sum is at most lim (with a weight: under lim). data, weight and out are
+    C-contiguous float32 grids. Bands of rows, each row filtered along x once, then along y."""
     H, W = data.shape
     ry = ky.size // 2
     band = max(64, 4 * ry)
@@ -260,15 +260,24 @@ def nanconvolve2d_gaussian(data_np, weight_np=None, sigma=None, truncate=4.0, th
     kernel_x = _kernel1d(sigma[1], truncate)
     lim = np.float32(1e-10 if has_w else threshold)
 
+    # the kernels take C-contiguous grids (one layout); a contiguous block is not copied
+    w = np.ascontiguousarray(w)
     if not is_complex:
         result = np.empty(data_np.shape, np.float32)
-        _conv_real(data_np, w, has_w, kernel_x, kernel_y, lim, result)
+        _conv_real(np.ascontiguousarray(data_np), w, has_w, kernel_x, kernel_y, lim, result)
         return result
+    data_np = np.ascontiguousarray(data_np)
     result = np.empty(data_np.shape, np.complex64)
     if not _conv_complex(data_np, w, has_w, kernel_x, kernel_y, lim, result):
-        # a value with one NaN part: each part with its own mask
-        _conv_real(data_np.real, w, has_w, kernel_x, kernel_y, lim, result.real)
-        _conv_real(data_np.imag, w, has_w, kernel_x, kernel_y, lim, result.imag)
+        # a value with one NaN part: each part with its own mask, through one contiguous float32 plane in and one out (the
+        # strided .real and .imag views are copied: two float32 planes of the block, reused for both parts)
+        part = np.ascontiguousarray(data_np.real)
+        res = np.empty(data_np.shape, np.float32)
+        _conv_real(part, w, has_w, kernel_x, kernel_y, lim, res)
+        result.real = res
+        np.copyto(part, data_np.imag)
+        _conv_real(part, w, has_w, kernel_x, kernel_y, lim, res)
+        result.imag = res
     return result
 
 

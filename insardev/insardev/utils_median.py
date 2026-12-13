@@ -65,6 +65,9 @@ def _median_plane(a, wy, wx, out):
     The samples are gathered into one reusable buffer and the median is taken
     by quickselect, so nothing is allocated per pixel and nothing is sorted
     that does not have to be.
+
+    a and out are C-contiguous float32 grids (the dtype of the data: float32
+    grids and the parts of complex64 data); wy and wx are int64.
     """
     ny, nx = a.shape
     hy, hx = wy // 2, wx // 2
@@ -113,17 +116,18 @@ def median2d(block, window_y, window_x):
     squeeze = block.ndim == 2
     B = block[np.newaxis, ...] if squeeze else block
     out = np.empty_like(B)
+    # the kernel takes the data's dtype, float32 (the parts of complex64): a float64 or complex128 block is converted here
     for i in range(B.shape[0]):
-        plane = np.ascontiguousarray(B[i])
+        plane = B[i]
         if np.iscomplexobj(B):
-            re = np.empty(plane.shape, dtype=plane.real.dtype)
-            im = np.empty(plane.shape, dtype=plane.real.dtype)
-            _median_plane(np.ascontiguousarray(plane.real), window_y, window_x, re)
-            _median_plane(np.ascontiguousarray(plane.imag), window_y, window_x, im)
+            re = np.empty(plane.shape, dtype=np.float32)
+            im = np.empty(plane.shape, dtype=np.float32)
+            _median_plane(np.ascontiguousarray(plane.real, np.float32), window_y, window_x, re)
+            _median_plane(np.ascontiguousarray(plane.imag, np.float32), window_y, window_x, im)
             out[i] = re + 1j * im
         else:
-            res = np.empty(plane.shape, dtype=plane.dtype)
-            _median_plane(plane, window_y, window_x, res)
+            res = np.empty(plane.shape, dtype=np.float32)
+            _median_plane(np.ascontiguousarray(plane, np.float32), window_y, window_x, res)
             out[i] = res
     return out[0] if squeeze else out
 
@@ -133,11 +137,8 @@ def _warmup_numba_cache():
     _a = np.array([[0.0, np.nan, 1.0],
                    [2.0, 3.0, np.nan],
                    [4.0, 5.0, 6.0]], dtype=np.float32)
-    # one call per dtype the dask task can hand it, and _median_select compiles
-    # with them because it is inlined: float32 from a float32 raster or the
-    # components of complex64, float64 from float64 or complex128
+    # the one signature median2d hands it (float32 planes; _median_select is inlined)
     _median_plane(_a, 3, 3, np.empty((3, 3), np.float32))
-    _median_plane(_a.astype(np.float64), 3, 1, np.empty((3, 3), np.float64))
 
 
 _warmup_numba_cache()
