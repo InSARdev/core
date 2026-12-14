@@ -701,127 +701,133 @@ class S1_transform(S1_align):
 
             n_jobs_inner is this burst worker's share of n_jobs, for its satellite_llt2rat workers.
             """
-                    # Suppress zarr v3 consolidated metadata warnings in worker (a loky worker does not inherit the parent's filters; same as _process_date_worker)
-                    warnings.filterwarnings('ignore', message='.*Consolidated metadata.*', category=UserWarning)
+                    with warnings.catch_warnings():
+                        # zarr's 'Consolidated metadata is currently not part in the Zarr format 3 specification' (a
+                        # ZarrUserWarning, zarr/api/asynchronous.py consolidate_metadata), issued by each consolidation of
+                        # the burst's stores: expected; this worker's own filter, as a loky worker does not inherit the
+                        # parent's (same as _process_date_worker)
+                        warnings.filterwarnings('ignore',
+                                                message='Consolidated metadata is currently not part in the Zarr format 3 specification',
+                                                category=UserWarning)
 
-                    burst_refs = bursts[0]
-                    burst_reps = bursts[1]
-                    fullBurstId = self.fullBurstId(burst_refs[0][-1])
-                    outdir = os.path.join(target, fullBurstId)
-                    metafile = os.path.join(outdir, 'zarr.json')
+                        burst_refs = bursts[0]
+                        burst_reps = bursts[1]
+                        fullBurstId = self.fullBurstId(burst_refs[0][-1])
+                        outdir = os.path.join(target, fullBurstId)
+                        metafile = os.path.join(outdir, 'zarr.json')
 
-                    # Check if already completed
-                    if os.path.exists(outdir):
-                        assert os.path.isdir(outdir), f'ERROR: {fullBurstId} exists but is not a directory'
-                        if exists(metafile, again='run the processing'):
-                            return True  # Already done
-                        else:
-                            print(f'NOTE: {fullBurstId} directory exists but metadata file is missing. Removing...')
-                            shutil.rmtree(outdir)
+                        # Check if already completed
+                        if os.path.exists(outdir):
+                            assert os.path.isdir(outdir), f'ERROR: {fullBurstId} exists but is not a directory'
+                            if exists(metafile, again='run the processing'):
+                                return True  # Already done
+                            else:
+                                print(f'NOTE: {fullBurstId} directory exists but metadata file is missing. Removing...')
+                                shutil.rmtree(outdir)
 
-                    # Phase 1: Compute transform - cache PRMs (computed once, reused)
-                    prm_cache = {}
-                    for burst_ref in burst_refs:
-                        prm, _, _ = self.align_ref(burst_ref[-1], debug=debug, return_slc=False)
-                        prm_cache[burst_ref[-1]] = prm
+                        # Phase 1: Compute transform - cache PRMs (computed once, reused)
+                        prm_cache = {}
+                        for burst_ref in burst_refs:
+                            prm, _, _ = self.align_ref(burst_ref[-1], debug=debug, return_slc=False)
+                            prm_cache[burst_ref[-1]] = prm
 
-                    ref_burst_name = burst_refs[0][-1]
-                    prm_ref_main = prm_cache[ref_burst_name]
+                        ref_burst_name = burst_refs[0][-1]
+                        prm_ref_main = prm_cache[ref_burst_name]
 
-                    # Load DEM and compute transform
-                    from .utils_satellite import compute_transform_inverse, get_dem_wgs84ellipsoid, save_transform, get_utm_epsg, NoOutputGridError
-                    record = self.get_record(ref_burst_name)
-                    # epsg=None: this burst's own UTM zone, from the centroid of its reference record
-                    _centroid = record.geometry.iloc[0].centroid
-                    burst_epsg = epsg if epsg is not None else get_utm_epsg(_centroid.y, _centroid.x)
-                    dem = get_dem_wgs84ellipsoid(self.DEM, record.geometry.iloc[0], geoid_correction=False)
-                    try:
-                        topo, transform = compute_transform_inverse(prm_ref_main, dem, self.DEM, scale_factor=1/dem_vertical_accuracy, epsg=burst_epsg, resolution=resolution, bbox=bbox, compute_topo=remove_topo_phase, n_jobs=n_jobs_inner, debug=debug, datum=self.dem_datum())
-                    except NoOutputGridError:
-                        # the bbox meets the footprint but not the output grid: nothing is written for this burst
-                        print(f'NOTE: {fullBurstId} skipped: the bbox meets its footprint but not its output grid (no valid output cell).')
-                        return False
-                    del dem
+                        # Load DEM and compute transform
+                        from .utils_satellite import compute_transform_inverse, get_dem_wgs84ellipsoid, save_transform, get_utm_epsg, NoOutputGridError
+                        record = self.get_record(ref_burst_name)
+                        # epsg=None: this burst's own UTM zone, from the centroid of its reference record
+                        _centroid = record.geometry.iloc[0].centroid
+                        burst_epsg = epsg if epsg is not None else get_utm_epsg(_centroid.y, _centroid.x)
+                        dem = get_dem_wgs84ellipsoid(self.DEM, record.geometry.iloc[0], geoid_correction=False)
+                        try:
+                            topo, transform = compute_transform_inverse(prm_ref_main, dem, self.DEM, scale_factor=1/dem_vertical_accuracy, epsg=burst_epsg, resolution=resolution, bbox=bbox, compute_topo=remove_topo_phase, n_jobs=n_jobs_inner, debug=debug, datum=self.dem_datum())
+                        except NoOutputGridError:
+                            # the bbox meets the footprint but not the output grid: nothing is written for this burst
+                            print(f'NOTE: {fullBurstId} skipped: the bbox meets its footprint but not its output grid (no valid output cell).')
+                            return False
+                        del dem
 
-                    # Save transform to zarr
-                    save_transform(transform, outdir, scale_factor=1/dem_vertical_accuracy)
+                        # Save transform to zarr
+                        save_transform(transform, outdir, scale_factor=1/dem_vertical_accuracy)
 
-                    if not remove_topo_phase:
-                        # flat-earth reference: the WGS84 ellipsoid at reference_height per radar pixel, referenced to the
-                        # PRM scalar earth_radius like the DEM topo (a constant height on a per-line sphere drifted across range)
-                        from .utils_satellite import reference_surface_topo
-                        topo = reference_surface_topo(prm_ref_main, topo, reference_height)
-                    # Drop ele - not needed for geocoding
-                    transform = transform.drop_vars('ele')
+                        if not remove_topo_phase:
+                            # flat-earth reference: the WGS84 ellipsoid at reference_height per radar pixel, referenced to the
+                            # PRM scalar earth_radius like the DEM topo (a constant height on a per-line sphere drifted across range)
+                            from .utils_satellite import reference_surface_topo
+                            topo = reference_surface_topo(prm_ref_main, topo, reference_height)
+                        # Drop ele - not needed for geocoding
+                        transform = transform.drop_vars('ele')
 
-                    # Pre-compute SC_height (cached)
-                    sc_height_cache = {}
-                    for burst_ref in burst_refs:
-                        burst_ref_name = burst_ref[-1]
-                        prm_ref = prm_cache[burst_ref_name]
-                        sc_height_result = prm_ref.SAT_baseline(prm_ref, search_half_window=_burst_half_window(prm_ref))
-                        sc_height_cache[burst_ref_name] = {
-                            'SC_height': sc_height_result.get('SC_height'),
-                            'SC_height_start': sc_height_result.get('SC_height_start'),
-                            'SC_height_end': sc_height_result.get('SC_height_end')
-                        }
-
-                    # Cache topo_llt per reference burst (same DEM geometry for all dates): the alignment grid of the
-                    # repeat dates, not built without one
-                    topo_llt_cache = {}
-                    for burst_ref in burst_refs if burst_reps else []:
-                        topo_llt_cache[burst_ref[-1]] = self._get_topo_llt(burst_ref[-1], degrees=alignment_spacing)
-
-                    # Phase 2: Process dates sequentially (efficient - reuses cached data)
-                    all_dates = burst_reps + burst_refs
-                    valid_dates = []
-                    for burst_item in all_dates:
-                        is_reference = burst_item in burst_refs
-                        burst_ref = [b for b in burst_refs if b[:2] == burst_item[:2]][0]
-                        burst_ref_name = burst_ref[-1]
-                        burst_name = burst_item[-1]
-                        prm_ref = prm_cache[burst_ref_name]
-
-                        if is_reference:
-                            # Deramped SLC for symmetric geocoding (same as rep path)
-                            _, slc, reramp_params = self.align_ref(burst_name, debug=debug)
-                            prm = prm_ref  # use cached PRM (ensures is_reference identity check works)
-                            baseline_params = None
-                        else:
-                            prm, slc, reramp_params = self.align_rep(burst_name, burst_ref_name, prm_ref,
-                                                                      degrees=alignment_spacing, debug=debug,
-                                                                      topo_llt=topo_llt_cache.get(burst_ref_name),
-                                                                      n_jobs=n_jobs_inner)
-                            baseline_result = prm_ref.SAT_baseline(prm, search_half_window=_burst_half_window(prm))
-                            baseline_params = {
-                                'baseline_start': baseline_result.get('baseline_start'),
-                                'baseline_center': baseline_result.get('baseline_center'),
-                                'baseline_end': baseline_result.get('baseline_end'),
-                                'alpha_start': baseline_result.get('alpha_start'),
-                                'alpha_center': baseline_result.get('alpha_center'),
-                                'alpha_end': baseline_result.get('alpha_end'),
-                                'B_offset_start': baseline_result.get('B_offset_start'),
-                                'B_offset_center': baseline_result.get('B_offset_center'),
-                                'B_offset_end': baseline_result.get('B_offset_end')
+                        # Pre-compute SC_height (cached)
+                        sc_height_cache = {}
+                        for burst_ref in burst_refs:
+                            burst_ref_name = burst_ref[-1]
+                            prm_ref = prm_cache[burst_ref_name]
+                            sc_height_result = prm_ref.SAT_baseline(prm_ref, search_half_window=_burst_half_window(prm_ref))
+                            sc_height_cache[burst_ref_name] = {
+                                'SC_height': sc_height_result.get('SC_height'),
+                                'SC_height_start': sc_height_result.get('SC_height_start'),
+                                'SC_height_end': sc_height_result.get('SC_height_end')
                             }
 
-                        valid_dates.append(self.transform_slc_int16(outdir, transform, topo, prm, prm_ref, slc, epsg=burst_epsg,
-                                                baseline_params=baseline_params,
-                                                sc_height_params=sc_height_cache[burst_ref_name],
-                                                reramp_params=reramp_params,
-                                                remove_tidal_phase=remove_tidal_phase,
-                                                reference_height=ref_height))
-                        del slc
+                        # Cache topo_llt per reference burst (same DEM geometry for all dates): the alignment grid of the
+                        # repeat dates, not built without one
+                        topo_llt_cache = {}
+                        for burst_ref in burst_refs if burst_reps else []:
+                            topo_llt_cache[burst_ref[-1]] = self._get_topo_llt(burst_ref[-1], degrees=alignment_spacing)
 
-                    # no valid output cell in any date (the radar data is NaN in the bbox): the burst is skipped, nothing is kept
-                    if not any(valid_dates):
-                        print(f'NOTE: {fullBurstId} skipped: no valid output cell in the bbox (its radar data is NaN there).')
-                        shutil.rmtree(outdir)
-                        return False
-                    # Cleanup and consolidate
-                    del topo, transform, prm_cache
-                    self.consolidate_metadata(target, record_id=all_dates[-1][-1])
-                    return True
+                        # Phase 2: Process dates sequentially (efficient - reuses cached data)
+                        all_dates = burst_reps + burst_refs
+                        valid_dates = []
+                        for burst_item in all_dates:
+                            is_reference = burst_item in burst_refs
+                            burst_ref = [b for b in burst_refs if b[:2] == burst_item[:2]][0]
+                            burst_ref_name = burst_ref[-1]
+                            burst_name = burst_item[-1]
+                            prm_ref = prm_cache[burst_ref_name]
+
+                            if is_reference:
+                                # Deramped SLC for symmetric geocoding (same as rep path)
+                                _, slc, reramp_params = self.align_ref(burst_name, debug=debug)
+                                prm = prm_ref  # use cached PRM (ensures is_reference identity check works)
+                                baseline_params = None
+                            else:
+                                prm, slc, reramp_params = self.align_rep(burst_name, burst_ref_name, prm_ref,
+                                                                          degrees=alignment_spacing, debug=debug,
+                                                                          topo_llt=topo_llt_cache.get(burst_ref_name),
+                                                                          n_jobs=n_jobs_inner)
+                                baseline_result = prm_ref.SAT_baseline(prm, search_half_window=_burst_half_window(prm))
+                                baseline_params = {
+                                    'baseline_start': baseline_result.get('baseline_start'),
+                                    'baseline_center': baseline_result.get('baseline_center'),
+                                    'baseline_end': baseline_result.get('baseline_end'),
+                                    'alpha_start': baseline_result.get('alpha_start'),
+                                    'alpha_center': baseline_result.get('alpha_center'),
+                                    'alpha_end': baseline_result.get('alpha_end'),
+                                    'B_offset_start': baseline_result.get('B_offset_start'),
+                                    'B_offset_center': baseline_result.get('B_offset_center'),
+                                    'B_offset_end': baseline_result.get('B_offset_end')
+                                }
+
+                            valid_dates.append(self.transform_slc_int16(outdir, transform, topo, prm, prm_ref, slc, epsg=burst_epsg,
+                                                    baseline_params=baseline_params,
+                                                    sc_height_params=sc_height_cache[burst_ref_name],
+                                                    reramp_params=reramp_params,
+                                                    remove_tidal_phase=remove_tidal_phase,
+                                                    reference_height=ref_height))
+                            del slc
+
+                        # no valid output cell in any date (the radar data is NaN in the bbox): the burst is skipped, nothing is kept
+                        if not any(valid_dates):
+                            print(f'NOTE: {fullBurstId} skipped: no valid output cell in the bbox (its radar data is NaN there).')
+                            shutil.rmtree(outdir)
+                            return False
+                        # Cleanup and consolidate
+                        del topo, transform, prm_cache
+                        self.consolidate_metadata(target, record_id=all_dates[-1][-1])
+                        return True
 
                 def process_burst_dates_parallel(bursts, target, n_jobs_inner, scheduler_inner=None, debug=False):
                     """Process a single burst with dates parallelized across n_jobs_inner workers."""

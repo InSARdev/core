@@ -1703,8 +1703,10 @@ class ASF(progressbar_joblib):
             a product whose files all exist is skipped without network access and without an account.
         retries : int, optional
             Number of attempts of each request, the first one included; 0 makes one attempt, as 1 does
-            (HTTP.attempts). A failure that a retry cannot change (HTTP.final, such as HTTP 404) is not retried.
-            Default 30.
+            (HTTP.attempts). For the byte ranges of NISAR, ALOS-2 and ALOS-1 (direct and cache proxy) the attempts
+            without a byte: a read that brought bytes before it failed is not counted, and its next attempt asks only for
+            the rest of the range (HTTP.resumed); the Sentinel-1 bursts (no Range on their upstream) count every
+            attempt. A failure that a retry cannot change (HTTP.final, such as HTTP 404) is not retried. Default 30.
         timeout_second : int, optional
             Seconds between retries. Default 3.
         min_rate : str or float, optional
@@ -1985,9 +1987,6 @@ class ASF(progressbar_joblib):
         import os
         from datetime import datetime
         import time
-        import warnings
-        # supress asf_search 'UserWarning: File already exists, skipping download'
-        warnings.filterwarnings("ignore", category=UserWarning)
 
         # Expand bursts by polarization if specified
         if polarizations is not None:
@@ -2340,20 +2339,27 @@ class ASF(progressbar_joblib):
 
     @staticmethod
     def _byte_range(url, start, end, auth_tuple, min_rate, min_rate_window, pbar=None, http_session=None,
-                    signed_url=None):
-        """Download byte range using single HTTP Range request.
+                    signed_url=None, retries=1, timeout_second=0, what=None, check=None):
+        """Download a byte range by HTTP Range requests, resumed (HTTP.resumed): a retry asks only for the bytes the
+        range does not have yet.
 
         The request is shared by the NISAR and ALOS-2 direct downloads.
         If signed_url is provided, uses it directly (skipping OAuth).
         If pbar is provided, updates it instead of creating a new one.
         If http_session is provided, reuses the connection.
 
+        Every request is 'Range: bytes=<start + done>-<end - 1>' for the bytes from done on (0 at the first attempt),
+        answered 206 with a Content-Range from start + done (a 200 only for a range from byte 0: HTTP.range_served), each
+        answer read into one buffer of the range; a failed attempt keeps the bytes it brought, and retries counts only
+        the attempts that brought no byte. Every failed attempt is printed as HTTP.resumed prints it, the query of a URL
+        removed from the printed and the raised text (_redact).
+
         A signed URL expires about an hour after the redirect that gave it, and the server refuses it with HTTP 403
-        from then on: a request to signed_url answered 403 is made once more for the same range without it, through
-        http_session (its redirect gives a new signed URL, returned) or else with auth_tuple. A 403 of that repeated
-        request, or of a request made without signed_url, raises; every other error raises as it is. A response
-        longer than the range (a server that ignores Range answers 200 with the whole file) raises IOError, and is
-        never read beyond the range (HTTP.read_body limit). The request asks for an uncoded answer
+        from then on: a request to the signed URL answered 403 is made once more for the same bytes without it, through
+        http_session (its redirect gives a new signed URL, used by the next requests and returned) or else with
+        auth_tuple. A 403 of that repeated request, or of a request made without a signed URL, raises at once (HTTP.final);
+        every other error is an attempt. A response longer than the bytes it serves (a server that ignores Range answers
+        200 with the whole file) raises IOError, and is never read beyond them. The request asks for an uncoded answer
         (Accept-Encoding: identity), so the response comes with its Content-Length and a longer one is refused before
         a byte of it is read.
 
@@ -2368,17 +2374,27 @@ class ASF(progressbar_joblib):
         auth_tuple : tuple
             (user, password) for the basic-auth request, used when neither signed_url nor http_session is given.
         min_rate : str or float
-            Minimum transfer rate (HTTP.read_body), a size string such as '100KB' or a number; a slower transfer is
-            cut and retried.
+            Minimum transfer rate (HTTP.iter_body), a size string such as '100KB' or a number; a slower transfer is
+            cut, its bytes kept, and the rest asked again.
         min_rate_window : float
             Seconds over which min_rate is averaged from the first byte.
         pbar : tqdm or None
-            Progress bar updated with the bytes received; None shows no progress.
+            Progress bar updated with every byte as it arrives (nothing taken back after a failure); None shows no
+            progress.
         http_session : requests.Session or None
             Session that reuses its connection.
         signed_url : str or None
             Signed URL the request goes to directly, without the OAuth redirect. None: the request goes to url, and
             with http_session the CloudFront URL it is redirected to is returned.
+        retries : int
+            Attempts without a byte, the first one included; 0 makes one, as 1 does (HTTP.attempts). Default 1.
+        timeout_second : float
+            Seconds between a failed attempt and the next one. Default 0.
+        what : str or None
+            The name of the read in the messages; None: '<url> bytes <start>..<end>'.
+        check : callable or None
+            HTTP.resumed check: check(data) of the complete range, an exception from it drops the bytes and is a failed
+            attempt (such as a head of the file that is not HDF5). Default None.
 
         Returns
         -------
@@ -2388,108 +2404,77 @@ class ASF(progressbar_joblib):
             request went with auth_tuple)
         """
         import requests
-        from .HTTP import send, read_body, answer
+        from .HTTP import send, answer, range_served, resumed
 
-        size = end - start
-        # HTTP Range is inclusive; an uncoded answer carries its Content-Length (HTTP.read_body refuses a longer one)
-        headers = {'Range': f'bytes={start}-{end-1}', 'Accept-Encoding': 'identity'}
+        signed = [signed_url]
+        last = end - 1
 
-        returned_signed_url = signed_url
-
-        # a failed request raises with its response closed (HTTP.http_error), the response of any other is
-        # closed by the with block
-        if signed_url:
-            # Use signed URL directly (much faster - no OAuth redirects); an error names the file URL
+        def request(done):
+            first = start + done
+            # HTTP Range is inclusive; an uncoded answer carries its Content-Length (a longer one is refused)
+            headers = {'Range': f'bytes={first}-{last}', 'Accept-Encoding': 'identity'}
+            # a failed request raises with its response closed (HTTP.http_error)
+            r = None
+            if signed[0]:
+                # Use signed URL directly (much faster - no OAuth redirects); an error names the file URL
+                try:
+                    r = send(requests.get, signed[0], what=url, headers=headers, stream=True, timeout=(10, 300))
+                except (requests.HTTPError, requests.exceptions.ProxyError) as e:
+                    # the status as HTTP.final reads it: 403 is an expired or refused signed URL
+                    line = answer(e)
+                    if line is None or int(line.split()[0]) != 403:
+                        raise
+                    # the same bytes once more without the signed URL (outside the except block: a failure of the
+                    # repeated request raises on its own)
+                    signed[0] = None
+                if r is None:
+                    return request(done)
+            elif http_session:
+                r = send(http_session.get, url, headers=headers, stream=True, timeout=(10, 300))
+                # Capture signed URL from redirect chain
+                if 'cloudfront.net' in r.url:
+                    signed[0] = r.url
+            else:
+                r = send(requests.get, url, headers=headers, auth=auth_tuple, stream=True, timeout=(10, 300))
             try:
-                r = send(requests.get, signed_url, what=url, headers=headers, stream=True, timeout=(10, 300))
-            except (requests.HTTPError, requests.exceptions.ProxyError) as e:
-                # the status as HTTP.final reads it: 403 is an expired or refused signed URL
-                line = answer(e)
-                if line is None or int(line.split()[0]) != 403:
-                    raise
-                r = None
-            if r is None:
-                # the same range once more without the signed URL (outside the except block: a failure of the
-                # repeated request raises on its own)
-                return ASF._byte_range(url, start, end, auth_tuple, min_rate, min_rate_window, pbar=pbar,
-                                       http_session=http_session)
-        elif http_session:
-            r = send(http_session.get, url, headers=headers, stream=True, timeout=(10, 300))
-        else:
-            r = send(requests.get, url, headers=headers, auth=auth_tuple, stream=True, timeout=(10, 300))
+                return r, range_served(r, first, last, url)
+            except BaseException:
+                r.close()
+                raise
 
-        with r:
-            # Capture signed URL from redirect chain
-            if http_session and not signed_url and 'cloudfront.net' in r.url:
-                returned_signed_url = r.url
-            content_length = int(r.headers.get('Content-Length', 0))
-            if content_length > 0 and content_length < size:
-                raise Exception(f'Truncated range response: expected {size} bytes, server reports {content_length}')
-            # a transfer slower than min_rate is cut (HTTP.read_body) and retried
-            # never more than the range is read: a server that ignores Range (200, the whole file) raises
-            result = read_body(r, min_rate, min_rate_window, progress=pbar.update if pbar else None, limit=size)
-
-        if len(result) < size:
-            raise Exception(f'Truncated download: got {len(result)} bytes of {size} expected')
-        return result, returned_signed_url
+        data = resumed(what or f'{url} bytes {start}..{end}', end - start, request, retries, timeout_second, min_rate,
+                       min_rate_window, progress=pbar.update if pbar else None, redact=_redact, check=check)
+        return data, signed[0]
 
     @staticmethod
-    def _cache_range(proxy, granule_id, offset, length, min_rate, min_rate_window, session=None):
-        """Fetch a byte range of a granule from a cache proxy: GET <proxy>/<granule_id>/<offset>/<length>.bin.
-
-        The request is shared by the NISAR, ALOS-2 and ALOS-1 downloads through the cache proxies (no account; the
-        ALOS-1 proxy is _ALOS1_CACHE_PROXY, alos1-cache-asf.insar.dev). An error raises as it is (HTTP.send); the
-        caller retries. The request asks for an uncoded answer (Accept-Encoding: identity), so the response comes with
-        its Content-Length and a longer one is refused before a byte of it is read. The proxies,
-        alos1-cache-asf.insar.dev, alos2-cache-asf.insar.dev and nisar-cache-asf.insar.dev (from its next deploy), name
-        their upstream answer in the headers X-Upstream-* (status, length, range, via, host, redirected, ms), which the
-        errors quote, and an upstream status other than 206 (the Range ignored, the body the whole file) is refused
-        before a byte of the body is read; a proxy answer without these headers keeps the texts without the note.
-
-        Parameters
-        ----------
-        proxy : str
-            Base URL of the cache proxy, such as _NISAR_CACHE_PROXY, _ALOS2_CACHE_PROXY or _ALOS1_CACHE_PROXY.
-        granule_id : str
-            The granule ID the proxy knows: a NISAR granule ID, or the fileID of an ALOS-2 granule or ALOS-1 product.
-        offset : int
-            First byte of the range in the granule's file.
-        length : int
-            Number of bytes of the range, at most 128 MB (the proxy's limit).
-        min_rate : str or float
-            Minimum transfer rate (HTTP.read_body), a size string such as '100KB' or a number; a slower transfer is
-            cut.
-        min_rate_window : float
-            Seconds over which min_rate is averaged from the first byte.
-        session : requests.Session or None
-            Session that reuses its connection; None makes a new one.
+    def _cache_answer(proxy, granule_id, offset, length, session, skip=0):
+        """The open answer of a cache proxy to the single-block request GET <proxy>/<granule_id>/<offset>/<length>.bin,
+        and the bytes it serves from offset (HTTP.served: the fewer bytes its Content-Length announces, else length), for
+        HTTP.resumed. An error status raises (HTTP.send), and an upstream answer other than 206 named by the proxy
+        (X-Upstream-Status) raises IOError before a byte of the body is read (ASF._cache_range). With skip (a location
+        of plain files of these requests, ASF.download(origin=...)) the same path is asked from its byte skip on,
+        'Range: bytes=<skip>-<length - 1>', answered 206 with a Content-Range from skip (HTTP.range_served), and n counts
+        the bytes from offset + skip.
 
         Returns
         -------
         tuple
-            (content, cache_hit): the bytes of the range, and whether the proxy or the CDN served them from its cache
-            (the header X-Cache or cf-cache-status is HIT).
-
-        Raises
-        ------
-        IOError
-            When the response does not hold exactly length bytes, a truncated transfer that the caller retries; a
-            response longer than length is never read beyond it (HTTP.read_body limit). Also when the proxy's
-            X-Upstream-Status is not 206, before the body is read.
+            (response, n, note): the response requested with stream=True, its body not read; n the bytes it serves; note
+            the text of its X-Upstream-* headers for the messages ('' without them).
 
         Examples
         --------
-        >>> content, cache_hit = ASF._cache_range(_ALOS2_CACHE_PROXY, 'ALOS2592361150-250512-WBDR1.1__A', 0, 16,
-        ...                                       '100KB', 60)
+        >>> response, n, note = ASF._cache_answer(_ALOS2_CACHE_PROXY, 'ALOS2592361150-250512-WBDR1.1__A', 0, 16, requests.Session())
         """
-        import requests
-        from .HTTP import send, read_body
+        from .HTTP import send, served, range_served
 
         url = f"{proxy}/{granule_id}/{offset}/{length}.bin"
-        sess = session or requests.Session()
-        # a transfer slower than min_rate is cut (HTTP.read_body) and retried; an uncoded answer carries its
-        # Content-Length (HTTP.read_body refuses a longer one)
-        with send(sess.get, url, headers={'Accept-Encoding': 'identity'}, stream=True, timeout=120) as resp:
+        # an uncoded answer carries its Content-Length (HTTP.resumed refuses a longer one)
+        headers = {'Accept-Encoding': 'identity'}
+        if skip:
+            headers['Range'] = f'bytes={skip}-{length - 1}'
+        resp = send(session.get, url, headers=headers, stream=True, timeout=120)
+        try:
             # both proxies (ALOS-2 and NISAR, the latter from its next deploy) name their upstream answer
             # (X-Upstream-*); an answer without these headers keeps the texts without the note
             h = resp.headers
@@ -2503,14 +2488,174 @@ class ASF(progressbar_joblib):
             if upstream is not None and upstream != '206':
                 raise IOError(f'Cache proxy: the upstream answered {upstream} for {length} bytes at {offset}, '
                               f'not the range{note}')
-            # never more than the range is read: a longer response raises
-            content = read_body(resp, min_rate, min_rate_window, limit=length)
+            n = range_served(resp, skip, length - 1, url) if skip else served(resp, length)
+            return resp, n, note
+        except BaseException:
+            resp.close()
+            raise
+
+    @staticmethod
+    def _cache_range(proxy, granule_id, offset, length, min_rate, min_rate_window, session=None, retries=1,
+                     timeout_second=0, what=None, progress=None, check=None, plain=False):
+        """Fetch a byte range of a granule from a cache proxy: GET <proxy>/<granule_id>/<offset>/<length>.bin, resumed
+        (HTTP.resumed): a retry asks only for the bytes the range does not have yet,
+        <proxy>/<granule_id>/<offset + done>/<length - done>.bin.
+
+        The request is shared by the NISAR, ALOS-2 and ALOS-1 downloads through the cache proxies (no account; the
+        ALOS-1 proxy is _ALOS1_CACHE_PROXY, alos1-cache-asf.insar.dev). Every answer is read into one buffer of the
+        range (ASF._cache_answer); a failed attempt keeps the bytes it brought, an answer that ends at the fewer bytes its
+        Content-Length announces is followed by the request for the rest, and retries counts only the attempts that
+        brought no byte. A failure a retry cannot change (HTTP.final, such as HTTP 404) raises at once. Every failed
+        attempt is printed as HTTP.resumed prints it, the query of a URL removed (_redact). The request asks for an
+        uncoded answer (Accept-Encoding: identity), so the response comes with its Content-Length and a longer one is
+        refused before a byte of it is read. The proxies, alos1-cache-asf.insar.dev, alos2-cache-asf.insar.dev and
+        nisar-cache-asf.insar.dev (from its next deploy), name their upstream answer in the headers X-Upstream-* (status,
+        length, range, via, host, redirected, ms), which the refusal quotes, and an upstream status other than 206 (the
+        Range ignored, the body the whole file) is refused before a byte of the body is read; a proxy answer without
+        these headers keeps the texts without the note. From a location of plain files of these requests (plain=True,
+        ASF.download(origin=...)) a retry asks the same path for the rest by 'Range: bytes=<done>-<length - 1>'
+        (the location holds no file of another offset or length).
+
+        Parameters
+        ----------
+        proxy : str
+            Base URL of the cache proxy, such as _NISAR_CACHE_PROXY, _ALOS2_CACHE_PROXY or _ALOS1_CACHE_PROXY.
+        granule_id : str
+            The granule ID the proxy knows: a NISAR granule ID, or the fileID of an ALOS-2 granule or ALOS-1 product.
+        offset : int
+            First byte of the range in the granule's file.
+        length : int
+            Number of bytes of the range, at most 128 MB (the proxy's limit).
+        min_rate : str or float
+            Minimum transfer rate (HTTP.iter_body), a size string such as '100KB' or a number; a slower transfer is
+            cut, its bytes kept.
+        min_rate_window : float
+            Seconds over which min_rate is averaged from the first byte.
+        session : requests.Session or None
+            Session that reuses its connection; None makes a new one.
+        retries : int
+            Attempts without a byte, the first one included; 0 makes one, as 1 does (HTTP.attempts). Default 1.
+        timeout_second : float
+            Seconds between a failed attempt and the next one. Default 0.
+        what : str or None
+            The name of the read in the messages; None: '<proxy>/<granule_id> bytes <offset>..<offset + length>'.
+        progress : callable or None
+            Called with the bytes of every network read as they arrive (a progress bar's update). Default None.
+        check : callable or None
+            HTTP.resumed check of the complete range (such as a head that must be HDF5). Default None.
+        plain : bool
+            proxy is a location of plain files of the proxy's requests (an origin): the rest of the range by an HTTP
+            Range of the same path. Default False.
+
+        Returns
+        -------
+        tuple
+            (content, cache_hit): the bytes of the range, and whether the proxy or the CDN served them from its cache
+            (the header X-Cache or cf-cache-status is HIT on every answer that served bytes of it).
+
+        Raises
+        ------
+        IOError
+            The last failure: an answer longer than the bytes it serves (never read beyond them), a truncated
+            transfer, an X-Upstream-Status other than 206 (before the body is read).
+
+        Examples
+        --------
+        >>> content, cache_hit = ASF._cache_range(_ALOS2_CACHE_PROXY, 'ALOS2592361150-250512-WBDR1.1__A', 0, 16,
+        ...                                       '100KB', 60)
+        """
+        import requests
+        from .HTTP import resumed
+
+        sess = session or requests.Session()
+        hits = []
+
+        def request(done):
+            if plain:
+                resp, n, _ = ASF._cache_answer(proxy, granule_id, offset, length, sess, skip=done)
+            else:
+                resp, n, _ = ASF._cache_answer(proxy, granule_id, offset + done, length - done, sess)
             # Check both X-Cache (proxy) and cf-cache-status (CDN) headers
-            cache_hit = (resp.headers.get('X-Cache', '').upper() == 'HIT' or
+            hits.append(resp.headers.get('X-Cache', '').upper() == 'HIT' or
                         resp.headers.get('cf-cache-status', '').upper() == 'HIT')
-        if len(content) != length:
-            raise IOError(f'Cache response size mismatch: got {len(content)}, expected {length}{note}')
-        return content, cache_hit
+            return resp, n
+
+        content = resumed(what or f'{proxy}/{granule_id} bytes {offset}..{offset + length}', length, request, retries,
+                          timeout_second, min_rate, min_rate_window, progress=progress, redact=_redact, check=check)
+        return content, all(hits)
+
+    @staticmethod
+    def _cache_pieces(proxy, granule_id, pieces, min_rate, min_rate_window, minimum, session=None, retries=1,
+                      timeout_second=0, what=None):
+        """The bytes of the pieces [(offset, length), ...] of a granule in order, by the multi-offset request of the
+        NISAR cache proxy GET <proxy>/<granule_id>/<off1>_<len1>,.../ranges.bin, resumed (HTTP.resumed): a retry asks
+        only for the bytes not read yet, the pieces from byte done of the answer (the cut piece from its next byte); a
+        remainder of at least minimum bytes (MIN_MULTI_BLOCK, the proxy's minimum of a multi-offset request) as one
+        multi-offset request, a smaller one as the single-block request of its first remaining piece
+        (ASF._cache_answer), the next request asking for the rest. The first request is the pieces as given (the caller
+        pads a small group up to the minimum). retries counts the attempts without a byte (HTTP.attempts); a failure a
+        retry cannot change (HTTP.final) raises at once; every failed attempt is printed as HTTP.resumed prints it.
+
+        Parameters
+        ----------
+        proxy : str
+            Base URL of the cache proxy (_NISAR_CACHE_PROXY).
+        granule_id : str
+            The granule ID the proxy knows.
+        pieces : list of tuple
+            (offset, length) of each piece, in the order of the answer.
+        min_rate, min_rate_window
+            As ASF._cache_range.
+        minimum : int
+            The smallest total of a multi-offset request the proxy accepts, in bytes.
+        session : requests.Session or None
+            Session that reuses its connection; None makes a new one.
+        retries, timeout_second
+            As ASF._cache_range. Default 1 and 0.
+        what : str or None
+            The name of the read in the messages; None: '<proxy>/<granule_id> pieces'.
+
+        Returns
+        -------
+        tuple
+            (content, cache_hit): the bytes of the pieces in order, and whether every answer was a HIT of the proxy or the
+            CDN (X-Cache or cf-cache-status).
+
+        Examples
+        --------
+        >>> content, cache_hit = ASF._cache_pieces(_NISAR_CACHE_PROXY, granule_id, [(0, 524288), (1048576, 524288)], '100KB', 60, 1024 * 1024)
+        """
+        import requests
+        from .HTTP import send, served, resumed
+
+        total = sum(n for _, n in pieces)
+        sess = session or requests.Session()
+        hits = []
+
+        def request(done):
+            # the pieces from byte done of the answer: the cut piece from its next byte
+            rest, pos = [], 0
+            for o, n in pieces:
+                if pos + n > done:
+                    skip = max(0, done - pos)
+                    rest.append((o + skip, n - skip))
+                pos += n
+            need = total - done
+            if done == 0 or need >= minimum:
+                url = f"{proxy}/{granule_id}/{','.join(f'{o}_{n}' for o, n in rest)}/ranges.bin"
+                # an uncoded answer carries its Content-Length (HTTP.resumed refuses a longer one)
+                resp = send(sess.get, url, headers={'Accept-Encoding': 'identity'}, stream=True, timeout=120)
+                count = served(resp, need)
+            else:
+                resp, count, _ = ASF._cache_answer(proxy, granule_id, rest[0][0], rest[0][1], sess)
+            # Check both X-Cache (proxy) and cf-cache-status (CDN) headers
+            hits.append(resp.headers.get('X-Cache', '').upper() == 'HIT' or
+                        resp.headers.get('cf-cache-status', '').upper() == 'HIT')
+            return resp, count
+
+        content = resumed(what or f'{proxy}/{granule_id} pieces', total, request, retries, timeout_second, min_rate,
+                          min_rate_window, redact=_redact)
+        return content, all(hits)
 
     @staticmethod
     def _nisar_get_chunk_info(h5, pol, frequency='A'):
@@ -2953,7 +3098,8 @@ class ASF(progressbar_joblib):
            (ASF._nisar_stream_writer) and its bytes released before the next block is read.
         Every network operation of a granule is a read retried on its own (the session does not raise:
         _ASFSession.auth_with_creds falls back to basic auth), so there is no granule-level retry, which would only
-        repeat a read that has used its attempts. A read that fails after its attempts raises through
+        repeat a read that has used its attempts. A byte range (the metadata regions, the data blocks) is resumed
+        (ASF._byte_range, HTTP.resumed): a retry asks only for the bytes the range does not have yet. A read that fails after its attempts raises through
         _nisar_stream_writer, which removes its .tmp file. Without an account the cache proxy is used
         (_download_nisar_via_cache).
 
@@ -2992,16 +3138,18 @@ class ASF(progressbar_joblib):
             True skips the polarization files that exist (ASF._nisar_exists), and a granule whose files all exist is
             not downloaded; False downloads them again.
         retries : int
-            Attempts of each read of a granule (the HEAD of its size, its metadata, each block of data), the first
-            one included; 0 makes one attempt, as 1 does (HTTP.attempts). A failure that a retry cannot change
-            (HTTP.final), a format error (ValueError) and an empty file (EmptyFileError) are not retried. Every failed
-            attempt is printed, and the bytes it counted in the progress bar are taken back.
+            Attempts without a byte of each read of a granule (the HEAD of its size, its metadata, each block of
+            data), the first one included; 0 makes one attempt, as 1 does (HTTP.attempts): an attempt of a byte range
+            that brought bytes before it failed is not counted, and the next one asks for the rest of the range. A
+            failure that a retry cannot change (HTTP.final), a format error (ValueError) and an empty file
+            (EmptyFileError) are not retried. Every failed attempt is printed; the progress bar counts every byte as
+            it arrives, once (the kept bytes are not read again).
         timeout_second : float
             Seconds waited between the attempts of one read, not after the last one.
         min_rate : str or float
             Bytes per second each byte-range request of a granule (the metadata read and the data ranges) must keep,
             a size string such as '100KB' or a number, averaged over min_rate_window seconds from its first byte, or
-            the request is retried (HTTP.read_body).
+            the request is cut, its bytes kept, and the rest asked again (HTTP.resumed).
         min_rate_window : float
             Seconds over which the rate is averaged.
         debug : bool
@@ -3023,7 +3171,7 @@ class ASF(progressbar_joblib):
         import time
         import threading
         from .utils_files import EmptyFileError
-        from .HTTP import final, attempts, send, read_body
+        from .HTTP import final, attempts, send
 
         # Use cache proxy when no credentials provided
         if self.username is None:
@@ -3058,23 +3206,20 @@ class ASF(progressbar_joblib):
         # Use shared helper for chunk info
         get_chunk_info = ASF._nisar_get_chunk_info
 
-        def read(what, request, pbar=None):
-            """The result of request() (a network operation of a granule) with the attempts of retries
-            (HTTP.attempts): a format error (ValueError) or an empty file (EmptyFileError) raises at once, a failure
-            that a retry cannot change (HTTP.final) at its first attempt; every failed attempt is printed, and the
-            bytes it counted in pbar are taken back. The printed and the raised text hold no URL query (_redacted)."""
+        def read(what, request):
+            """The result of request() (the size of a granule, a request without a body) with the attempts of
+            retries (HTTP.attempts): a format error (ValueError) or an empty file (EmptyFileError) raises at once, a
+            failure that a retry cannot change (HTTP.final) at its first attempt; every failed attempt is printed. The
+            printed and the raised text hold no URL query (_redacted). The byte ranges are resumed by ASF._byte_range
+            itself (HTTP.resumed)."""
             n = attempts(retries)
             for k in range(1, n + 1):
-                before = None if pbar is None else pbar.n
                 try:
                     return request()
                 except (ValueError, EmptyFileError):
                     # format errors and empty files are permanent - don't retry
                     raise
                 except Exception as e:
-                    if pbar is not None:
-                        # the bytes are counted while they are read: each byte is counted once
-                        pbar.update(before - pbar.n)
                     stop = final(e)
                     # the text of a failed request to the signed URL without its query (its signature): _redact
                     print(f"ERROR downloading {what} (attempt {k}/{n}){' (not retried)' if stop else ''}: "
@@ -3131,6 +3276,11 @@ class ASF(progressbar_joblib):
             # the metadata progress bar of the current stage: the bytes the metadata reads fetch (no fixed total)
             meta_bar = [None]
 
+            def hdf5_head(data):
+                # the head of the granule is HDF5, or the answer is broken: its bytes dropped, read again
+                if bytes(data[:4]) != b'\x89HDF':
+                    raise IOError(f'Server returned invalid response (not HDF5): {bytes(data[:100])!r}')
+
             def metadata_bar():
                 """A progress bar of the metadata bytes fetched, current while it is open: its total grows by each
                 region before it is read."""
@@ -3143,8 +3293,10 @@ class ASF(progressbar_joblib):
             def read_ranges(ranges):
                 """The bytes of each (offset, length) of ranges (_NisarRemoteFile): the ranges merged into regions of
                 at most _NISAR_BLOCK_BYTES (gaps up to 16 MB read through), each region read on its own (read, with its
-                attempts), then each range sliced out of its region."""
+                attempts: ASF._byte_range resumes it, a head that is not HDF5 read again), then each range sliced out of
+                its region."""
                 import bisect
+                nonlocal signed_url
                 regions = []
                 for start, length, _ in ASF._nisar_merge_chunks_to_regions(
                         [(int(o), int(n)) for o, n in ranges], 16 * 1024 * 1024, max_size=_NISAR_BLOCK_BYTES):
@@ -3153,23 +3305,22 @@ class ASF(progressbar_joblib):
                         meta_bar[0].total += length
                         meta_bar[0].refresh()
 
-                    def fetch(start=start, end=end):
-                        nonlocal signed_url
-                        data, signed_url = ASF._byte_range(
-                            url, start, end, auth_tuple, min_rate, min_rate_window,
-                            pbar=meta_bar[0], http_session=http_session, signed_url=signed_url
-                        )
-                        # the head of the granule is HDF5, or the answer is broken (retried)
-                        if start == 0 and not data.startswith(b'\x89HDF'):
-                            raise IOError(f'Server returned invalid response (not HDF5): {bytes(data[:100])!r}')
-                        return data
-
-                    regions.append((start, read(f'{granule_id} metadata bytes {start}..{end}', fetch, meta_bar[0])))
+                    # the region resumed (ASF._byte_range, its own attempts); the signed URL of a read is the one the
+                    # next read uses
+                    data, signed_url = ASF._byte_range(
+                        url, start, end, auth_tuple, min_rate, min_rate_window,
+                        pbar=meta_bar[0], http_session=http_session, signed_url=signed_url, retries=retries,
+                        timeout_second=timeout_second, what=f'downloading {granule_id} metadata bytes {start}..{end}',
+                        check=hdf5_head if start == 0 else None
+                    )
+                    regions.append((start, data))
                 starts = [r[0] for r in regions]
                 out = []
                 for offset, length in ranges:
                     start, data = regions[bisect.bisect_right(starts, offset) - 1]
-                    out.append(data[offset - start:offset - start + length])
+                    # a range that is its whole region is the region's buffer itself (a slice would copy it)
+                    whole = offset == start and length == len(data)
+                    out.append(data if whole else data[offset - start:offset - start + length])
                 return out
 
             # the metadata through a file object over the granule: its 64 MiB head, then pages on demand
@@ -3354,16 +3505,13 @@ class ASF(progressbar_joblib):
                             for start, length, chunks in blocks(chunk_info, freq):
                                 end = start + length
 
-                                def fetch(start=start, end=end):
-                                    # the signed URL of a read is the one the next read uses
-                                    nonlocal signed_url
-                                    data, signed_url = ASF._byte_range(
-                                        url, start, end, auth_tuple, min_rate, min_rate_window,
-                                        pbar=pbar, http_session=http_session, signed_url=signed_url
-                                    )
-                                    return data
-
-                                data = read(f'{granule_id} bytes {start}..{end}', fetch, pbar)
+                                # the block resumed (ASF._byte_range, its own attempts); the signed URL of a read
+                                # is the one the next read uses
+                                data, signed_url = ASF._byte_range(
+                                    url, start, end, auth_tuple, min_rate, min_rate_window,
+                                    pbar=pbar, http_session=http_session, signed_url=signed_url, retries=retries,
+                                    timeout_second=timeout_second, what=f'downloading {granule_id} bytes {start}..{end}'
+                                )
                                 write((c['offset'], data[c['offset'] - start:c['offset'] - start + c['size']])
                                       for c in chunks)
                                 # the block's bytes are released before the next block is read
@@ -3426,14 +3574,16 @@ class ASF(progressbar_joblib):
         skip_exist : bool
             Skip the polarizations whose files already exist in basedir.
         retries : int
-            Attempts of each cache request, the first one included: 0 makes one attempt. A failure that
-            a retry cannot change (such as HTTP 404) is raised at once.
+            Attempts without a byte of each cache request (a metadata range, a block, a single chunk), the first one
+            included: 0 makes one attempt. An attempt that brought bytes before it failed is not counted, and the next
+            one asks only for the bytes not read yet (HTTP.resumed). A failure that a retry cannot change (such as
+            HTTP 404) is raised at once.
         timeout_second : float
             Seconds to wait before the next attempt of a failed request: a pause between
             retries, not a request timeout.
         min_rate : str or float
             Minimum transfer rate in bytes per second, a size string such as '100KB' or a
-            number. A transfer slower than it is cut and retried.
+            number. A transfer slower than it is cut, its bytes kept, and the rest asked again.
         min_rate_window : float
             Seconds over which min_rate is measured.
         debug : bool
@@ -3444,14 +3594,12 @@ class ASF(progressbar_joblib):
             n_jobs = 4
 
         from .utils_files import h5open
-        import requests
         import numpy as np
         import pandas as pd
         from tqdm.auto import tqdm
         import os
-        import time
         from joblib import Parallel, delayed
-        from .HTTP import final, attempts, send, read_body, MAGIC_HDF5
+        from .HTTP import MAGIC_HDF5
 
         # Minimum total of a multi-range request (.../ranges.bin), the proxy's own message: "Total size 426567 below min 1048576".
         # A block below it is fetched chunk by chunk with the single-range form (.../OFFSET/LENGTH.bin): measured on 2026-10-12,
@@ -3656,21 +3804,11 @@ class ASF(progressbar_joblib):
 
             return aligned_blocks
 
-        def retried(what, request):
-            """request() with the retries of the cache proxy: retries=0 makes one attempt (HTTP.attempts), and a
-            failure that a retry cannot change (HTTP.final, such as HTTP 404) raises at its first attempt, logged as
-            not retried; every failed attempt is logged."""
-            n = attempts(retries)
-            for retry in range(n):
-                try:
-                    return request()
-                except Exception as e:
-                    stop = final(e)
-                    print(f'ERROR: {what} download attempt {retry+1}/{n} failed'
-                          f'{" (not retried)" if stop else ""}: {e}')
-                    if stop or retry + 1 == n:
-                        raise
-                    time.sleep(timeout_second)
+        def multi_range(gid, pieces, what):
+            """The bytes of the pieces of granule gid by the multi-offset request, resumed (ASF._cache_pieces, the
+            retries of the route)."""
+            return ASF._cache_pieces(_NISAR_CACHE_PROXY, gid, pieces, min_rate, min_rate_window, MIN_MULTI_BLOCK,
+                                     retries=retries, timeout_second=timeout_second, what=what)
 
         # The most bytes of one metadata request to the proxy (single-block or multi-offset): 64 MiB, below the proxy's
         # 128 MB top limit
@@ -3680,42 +3818,38 @@ class ASF(progressbar_joblib):
 
         def metadata_ranges(gid, file_size):
             """read_ranges of _NisarRemoteFile for granule gid: the bytes of each (offset, length) of ranges, each
-            request retried on its own ('metadata'). One range: single-block requests (ASF._cache_range) of at most
-            MAX_METADATA_REQUEST each; a head (offset 0) that is not HDF5 is retried, as a broken transfer. Several
+            request resumed on its own ('metadata download', HTTP.resumed). One range: single-block requests
+            (ASF._cache_range) of at most MAX_METADATA_REQUEST each; a head (offset 0) that is not HDF5 is read again,
+            as a broken transfer. Several
             ranges: merged where they touch, cut into pieces of at most MAX_METADATA_REQUEST and packed in order into
             as few multi-offset requests (/GID/off_len,.../ranges.bin) as the limits allow (a total of at most
             MAX_METADATA_REQUEST, a list of at most MAX_METADATA_RANGES_CHARS); a request below MIN_MULTI_BLOCK is
             padded with the bytes after its last piece, up to the end of the file (file_size(), the size from the
-            superblock), then before its first one, and the padding discarded."""
+            superblock), then before its first one, and the padding discarded (the padding of the first attempt: a
+            retry asks for the pieces not read yet, multi_range)."""
             import bisect
 
+            def hdf5_head(content):
+                # a head that is not HDF5 is a broken answer: its bytes dropped, read again
+                if not bytes(content[:8]).startswith(MAGIC_HDF5):
+                    raise IOError(f'Cache returned invalid metadata (not HDF5): {bytes(content[:100])!r}')
+
             def single(offset, length):
-                def request():
-                    content, _ = ASF._cache_range(_NISAR_CACHE_PROXY, gid, offset, length, min_rate, min_rate_window)
-                    if offset == 0 and not content.startswith(MAGIC_HDF5):
-                        raise IOError(f'Cache returned invalid metadata (not HDF5): {content[:100]!r}')
-                    return content
-                return retried('metadata', request)
+                content, _ = ASF._cache_range(_NISAR_CACHE_PROXY, gid, offset, length, min_rate, min_rate_window,
+                                              retries=retries, timeout_second=timeout_second, what='metadata download',
+                                              check=hdf5_head if offset == 0 else None)
+                return content
 
             def multi(pieces):
-                total = sum(n for _, n in pieces)
-                url = f"{_NISAR_CACHE_PROXY}/{gid}/{','.join(f'{o}_{n}' for o, n in pieces)}/ranges.bin"
-
-                def request():
-                    # an uncoded answer carries its Content-Length; never more than the ranges is read
-                    with send(requests.get, url, headers={'Accept-Encoding': 'identity'}, stream=True,
-                              timeout=120) as resp:
-                        content = read_body(resp, min_rate, min_rate_window, limit=total)
-                    if len(content) != total:
-                        raise IOError(f'Response size mismatch: got {len(content)}, expected {total}')
-                    return content
-                return retried('metadata', request)
+                return multi_range(gid, pieces, 'metadata download')[0]
 
             def read_ranges(ranges):
                 if len(ranges) == 1:
                     offset, length = ranges[0]
-                    return [b''.join(single(o, min(MAX_METADATA_REQUEST, offset + length - o))
-                                     for o in range(offset, offset + length, MAX_METADATA_REQUEST))]
+                    parts = [single(o, min(MAX_METADATA_REQUEST, offset + length - o))
+                             for o in range(offset, offset + length, MAX_METADATA_REQUEST)]
+                    # one request (such as the 64 MiB head): its buffer itself (a join would copy it)
+                    return [parts[0] if len(parts) == 1 else b''.join(parts)]
                 spans = []
                 for o, n in sorted(set(ranges)):
                     if spans and o <= spans[-1][1]:
@@ -3749,14 +3883,20 @@ class ASF(progressbar_joblib):
                     # the pieces in the answer: each sent piece in order, the requested bytes inside it
                     pos = 0
                     for (o, n), (sent_o, sent_n) in zip(group, sent):
-                        got[o] = content[pos + o - sent_o:pos + o - sent_o + n]
+                        a = pos + o - sent_o
+                        # a piece that is the whole answer is its buffer itself (a slice or a join would copy it)
+                        got[o] = content if (a, n) == (0, len(content)) else content[a:a + n]
                         pos += sent_n
-                data = {start: b''.join(got[o] for o in range(start, end, MAX_METADATA_REQUEST)) for start, end in spans}
+                data = {}
+                for start, end in spans:
+                    parts = [got[o] for o in range(start, end, MAX_METADATA_REQUEST)]
+                    data[start] = parts[0] if len(parts) == 1 else b''.join(parts)
                 starts = [s for s, _ in spans]
                 out = []
                 for offset, length in ranges:
                     start = starts[bisect.bisect_right(starts, offset) - 1]
-                    out.append(data[start][offset - start:offset - start + length])
+                    whole = offset == start and length == len(data[start])
+                    out.append(data[start] if whole else data[start][offset - start:offset - start + length])
                 return out
             return read_ranges
 
@@ -3773,32 +3913,18 @@ class ASF(progressbar_joblib):
         effective_n_jobs = 1 if backend == 'sequential' else download_jobs(n_jobs)
 
         def download_aligned_block(gid, offsets_str, total_size):
-            """Download aligned 25x25km block via multi-offset API."""
-            import requests
-            url = f"{_NISAR_CACHE_PROXY}/{gid}/{offsets_str}/ranges.bin"
-            def request():
-                # a transfer slower than min_rate is cut (HTTP.read_body) and retried; an uncoded answer carries
-                # its Content-Length (HTTP.read_body refuses a longer one)
-                with send(requests.get, url, headers={'Accept-Encoding': 'identity'}, stream=True,
-                          timeout=120) as resp:
-                    # never more than the ranges is read: a longer response raises
-                    content = read_body(resp, min_rate, min_rate_window, limit=total_size)
-                    # Check both X-Cache (proxy) and cf-cache-status (CDN) headers
-                    cache_hit = (resp.headers.get('X-Cache', '').upper() == 'HIT' or
-                                resp.headers.get('cf-cache-status', '').upper() == 'HIT')
-                if len(content) != total_size:
-                    raise ValueError(
-                        f"Response size mismatch: got {len(content)}, expected {total_size}")
-                return (offsets_str, content, cache_hit)
-            return retried('block', request)
+            """Download aligned 25x25km block via multi-offset API, resumed (multi_range): a transfer slower than
+            min_rate or cut keeps its bytes, and the next request asks for the pieces not read yet."""
+            pieces = [tuple(int(v) for v in item.split('_')) for item in offsets_str.split(',')]
+            content, cache_hit = multi_range(gid, pieces, 'block download')
+            return (offsets_str, content, cache_hit)
 
         def download_single_chunk(gid, offset, length):
-            """Download single chunk via single-block API (for small blocks); an answer that is not exactly the
-            chunk raises IOError (ASF._cache_range), retried."""
-            def request():
-                content, _ = ASF._cache_range(_NISAR_CACHE_PROXY, gid, offset, length, min_rate, min_rate_window)
-                return (offset, length, content)
-            return retried('single chunk', request)
+            """Download single chunk via single-block API (for small blocks), resumed (ASF._cache_range): a retry
+            asks only for the bytes of the chunk not read yet."""
+            content, _ = ASF._cache_range(_NISAR_CACHE_PROXY, gid, offset, length, min_rate, min_rate_window,
+                                          retries=retries, timeout_second=timeout_second, what='single chunk download')
+            return (offset, length, content)
 
         all_downloaded = []
 
@@ -4097,12 +4223,14 @@ class ASF(progressbar_joblib):
         Returns
         -------
         tuple
-            (read, infos, data_offset): read(start, end, pbar=None) the bytes start..end (end exclusive) of the ZIP with
-            the attempts of retries (HTTP.attempts): a format error (ValueError) or an empty file (EmptyFileError)
-            raises at once, a failure that a retry cannot change (HTTP.final) at its first attempt; every failed
-            attempt is printed, the bytes it counted in pbar taken back, and the query of a URL in its text removed
-            (_redacted: a signed URL's query is its signature), also in the error raised; infos the members
-            (zipfile.ZipFile.infolist); data_offset(member) the offset of a member's data, after its local header.
+            (read, infos, data_offset): read(start, end, pbar=None) the bytes start..end (end exclusive) of the ZIP,
+            resumed (ASF._cache_range or ASF._byte_range, HTTP.resumed): a failed attempt keeps the bytes it brought
+            and the next one asks only for the rest of the range; retries counts the attempts without a byte
+            (HTTP.attempts), a failure that a retry cannot change (HTTP.final) raises at its first attempt; every
+            failed attempt is printed ('ERROR: downloading <fileID> bytes <start>..<end> attempt failed (...)'), pbar
+            counts every byte once as it arrives, and the query of a URL in the text is removed (_redact: a signed
+            URL's query is its signature), also in the error raised; infos the members (zipfile.ZipFile.infolist);
+            data_offset(member) the offset of a member's data, after its local header.
 
         Examples
         --------
@@ -4115,20 +4243,17 @@ class ASF(progressbar_joblib):
         from .HTTP import final, attempts, send
         from .utils_files import EmptyFileError
 
-        def attempt(what, request, pbar=None):
-            """request() with the attempts of retries; every failed one printed as 'ERROR <what> ...'."""
+        def attempt(what, request):
+            """request() (the size of the ZIP) with the attempts of retries; every failed one printed as
+            'ERROR <what> ...'. The byte ranges are resumed by ASF._cache_range or ASF._byte_range itself."""
             n = attempts(retries)
             for k in range(1, n + 1):
-                before = None if pbar is None else pbar.n
                 try:
                     return request()
                 except (ValueError, EmptyFileError):
                     # format errors and empty files are permanent - don't retry
                     raise
                 except Exception as e:
-                    if pbar is not None:
-                        # the direct route counts the bytes while it reads: each byte is counted once
-                        pbar.update(before - pbar.n)
                     stop = final(e)
                     print(f"ERROR {what} (attempt {k}/{n}){' (not retried)' if stop else ''}: {_redact(str(e))}")
                     if stop or k == n:
@@ -4146,9 +4271,12 @@ class ASF(progressbar_joblib):
             session = requests.Session()
 
             def fetch(start, end, pbar=None):
-                data, _ = ASF._cache_range(proxy, fileID, start, end - start, min_rate, min_rate_window, session)
-                if pbar is not None:
-                    pbar.update(len(data))
+                # resumed: a retry asks only for the bytes of the range not read yet
+                data, _ = ASF._cache_range(proxy, fileID, start, end - start, min_rate, min_rate_window, session,
+                                           retries=retries, timeout_second=timeout_second,
+                                           what=f'downloading {fileID} bytes {start}..{end}',
+                                           progress=None if pbar is None else pbar.update,
+                                           plain=origin is not None)
                 return data
         else:
             if debug:
@@ -4156,13 +4284,16 @@ class ASF(progressbar_joblib):
             session = self._get_asf_session()
 
             def fetch(start, end, pbar=None):
-                # the first request follows the login redirect, the next ones go to its signed URL
+                # the first request follows the login redirect, the next ones go to its signed URL; resumed: a retry
+                # asks only for the bytes of the range not read yet
                 data, signed[0] = ASF._byte_range(url, start, end, None, min_rate, min_rate_window, pbar=pbar,
-                                                  http_session=session, signed_url=signed[0])
+                                                  http_session=session, signed_url=signed[0], retries=retries,
+                                                  timeout_second=timeout_second,
+                                                  what=f'downloading {fileID} bytes {start}..{end}')
                 return data
 
         def read(start, end, pbar=None):
-            return attempt(f'downloading {fileID} bytes {start}..{end}', lambda: fetch(start, end, pbar), pbar)
+            return fetch(start, end, pbar)
 
         def remote_size():
             if routed:
@@ -4252,10 +4383,11 @@ class ASF(progressbar_joblib):
         skip_exist : bool
             True skips the image files that exist; False downloads them again.
         retries : int
-            Attempts of the catalog search and of each byte-range read (the ZIP directory, the LED, the image heads,
-            each block of image records), the first one included; 0 makes one attempt (HTTP.attempts). A failure that
-            a retry cannot change (HTTP.final), a format error (ValueError) and an empty file (EmptyFileError) are not
-            retried. Every failed attempt is printed.
+            Attempts of the catalog search, and attempts without a byte of each byte-range read (the ZIP directory, the
+            LED, the image heads, each block of image records), the first one included; 0 makes one attempt
+            (HTTP.attempts). A read that brought bytes before it failed is not counted, and its next attempt asks only
+            for the rest of the range (HTTP.resumed). A failure that a retry cannot change (HTTP.final), a format error
+            (ValueError) and an empty file (EmptyFileError) are not retried. Every failed attempt is printed.
         timeout_second : float
             Seconds waited between the attempts.
         min_rate : str or float
@@ -4509,10 +4641,11 @@ class ASF(progressbar_joblib):
         skip_exist : bool
             True skips the image files that exist; False downloads them again.
         retries : int
-            Attempts of the catalog search and of each byte-range read (the ZIP directory, the LED, the image heads,
-            each block of image records), the first one included; 0 makes one attempt (HTTP.attempts). A failure that
-            a retry cannot change (HTTP.final), a format error (ValueError) and an empty file (EmptyFileError) are not
-            retried. Every failed attempt is printed.
+            Attempts of the catalog search, and attempts without a byte of each byte-range read (the ZIP directory, the
+            LED, the image heads, each block of image records), the first one included; 0 makes one attempt
+            (HTTP.attempts). A read that brought bytes before it failed is not counted, and its next attempt asks only
+            for the rest of the range (HTTP.resumed). A failure that a retry cannot change (HTTP.final), a format error
+            (ValueError) and an empty file (EmptyFileError) are not retried. Every failed attempt is printed.
         timeout_second : float
             Seconds waited between the attempts.
         min_rate : str or float

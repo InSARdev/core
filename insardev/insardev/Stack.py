@@ -2844,7 +2844,10 @@ class Stack:
         from tqdm.auto import tqdm
         import joblib
         import warnings
-        # suppress the "Sending large graph of size …"
+        # distributed's UserWarning "Sending large graph of size ..." (distributed/client.py): dask warns by the pickled
+        # size of a graph alone (over distributed.admin.large-graph-warning-threshold, 10 MB), also for a correct graph of
+        # many small tasks (Stack.trend2d: 58,866 tasks, 19 MB, 325 B per task, measured 2026-12-13). The warning comes at
+        # compute time, after load() has returned, so this filter is session-wide on purpose (user 2026-12-13)
         warnings.filterwarnings(
             'ignore',
             category=UserWarning,
@@ -2854,12 +2857,13 @@ class Stack:
         from distributed import get_client, WorkerPlugin
         class IgnoreDaskDivide(WorkerPlugin):
             def setup(self, worker):
-                # suppress the "RuntimeWarning: invalid value encountered in divide"
-                warnings.filterwarnings(
-                    "ignore",
-                    category=RuntimeWarning,
-                    module=r'dask\._task_spec'
-                )
+                # numpy's RuntimeWarning of a ufunc that dask runs as a task of its own (the warning's module is
+                # dask._task_spec) on a NaN pixel: 'invalid value encountered in wrap_phase' (NaN in, NaN out: no phase
+                # to wrap; the notebooks' goldstein().angle() and unwrap2d() chains, measured 2026-12-13: the only message
+                # this plugin hides). Registered on the user's cluster on purpose (user 2026-12-13): the filter stays on
+                # its workers after load()
+                warnings.filterwarnings('ignore', message='invalid value encountered in wrap_phase',
+                                        category=RuntimeWarning, module=r'dask\._task_spec')
         client = get_client()
         client.register_plugin(IgnoreDaskDivide(), name='ignore_divide')
 

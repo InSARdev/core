@@ -321,9 +321,6 @@ def _save(*args, store, storage_options: dict[str, str] | None = None,
     from dask.distributed import get_client, futures_of
     from tqdm.auto import tqdm
 
-    # Suppress zarr v3 consolidated metadata and .DS_Store warnings
-    warnings.filterwarnings('ignore', category=UserWarning, module='zarr')
-
     interleave = len(args) > 1
 
     # All args must be dicts (Batch/BatchComplex are dict subclasses)
@@ -563,31 +560,41 @@ def _save(*args, store, storage_options: dict[str, str] | None = None,
                     pbar.set_postfix_str('')
                     pbar.update(1)
 
-    # Write xarray metadata (coords, attrs) AFTER data is written
-    for grp, ds, grp_store in grp_info:
-        ds_clean = ds.copy()
-        for v in list(ds_clean.data_vars):
-            ds_clean = ds_clean.drop_vars(v)
-        # THE VARIABLE ORDER, which a Zarr group does not keep: it lists its arrays sorted or in the order they
-        # come back, which differs between two opens of one store. Stack.to_dataframe() takes its columns by
-        # position (the per-date variables after BPR), so open() restores this order.
-        ds_clean.attrs[_DATA_VARS_ATTR] = [str(v) for v in ds.data_vars]
-        # the time attributes of the group and of its coordinates are written as _json_attrs writes them (int64 ns, names under _TIME_ATTRS)
-        ds_clean.attrs = _json_attrs(ds_clean.attrs)
-        for coord in ds_clean.coords:
-            ds_clean[coord].encoding.pop('chunks', None)
-            ds_clean[coord].attrs = _json_attrs(ds_clean[coord].attrs)
-        if is_store_object:
-            ds_clean.to_zarr(store=store, group=grp, mode='a', consolidated=True, zarr_format=3)
-        else:
-            ds_clean.to_zarr(store=grp_store, mode='a', consolidated=True, zarr_format=3)
+    with warnings.catch_warnings():
+        # zarr's 'Consolidated metadata is currently not part in the Zarr format 3 specification' (a ZarrUserWarning, zarr/api/
+        # asynchronous.py consolidate_metadata), issued by the consolidated to_zarr of each group and by the consolidation of the
+        # store: expected, the store is written with consolidated metadata; and zarr's 'Object at .DS_Store is not recognized as a
+        # component of a Zarr hierarchy' (a ZarrUserWarning, zarr/core/group.py), issued by the consolidation for a .DS_Store
+        # file that macOS Finder or Spotlight writes into the store: expected, it is not part of the store
+        warnings.filterwarnings('ignore', message='Consolidated metadata is currently not part in the Zarr format 3 specification',
+                                category=UserWarning)
+        warnings.filterwarnings('ignore', message=r'Object at \.DS_Store is not recognized as a component of a Zarr hierarchy',
+                                category=UserWarning)
+        # Write xarray metadata (coords, attrs) AFTER data is written
+        for grp, ds, grp_store in grp_info:
+            ds_clean = ds.copy()
+            for v in list(ds_clean.data_vars):
+                ds_clean = ds_clean.drop_vars(v)
+            # THE VARIABLE ORDER, which a Zarr group does not keep: it lists its arrays sorted or in the order they
+            # come back, which differs between two opens of one store. Stack.to_dataframe() takes its columns by
+            # position (the per-date variables after BPR), so open() restores this order.
+            ds_clean.attrs[_DATA_VARS_ATTR] = [str(v) for v in ds.data_vars]
+            # the time attributes of the group and of its coordinates are written as _json_attrs writes them (int64 ns, names under _TIME_ATTRS)
+            ds_clean.attrs = _json_attrs(ds_clean.attrs)
+            for coord in ds_clean.coords:
+                ds_clean[coord].encoding.pop('chunks', None)
+                ds_clean[coord].attrs = _json_attrs(ds_clean[coord].attrs)
+            if is_store_object:
+                ds_clean.to_zarr(store=store, group=grp, mode='a', consolidated=True, zarr_format=3)
+            else:
+                ds_clean.to_zarr(store=grp_store, mode='a', consolidated=True, zarr_format=3)
 
-    # idx_3d / idx_2d exist only when there were dask arrays to write: a numpy-backed batch has none
-    del sources, targets, grp_info
-    pbar.close()
+        # idx_3d / idx_2d exist only when there were dask arrays to write: a numpy-backed batch has none
+        del sources, targets, grp_info
+        pbar.close()
 
-    # consolidate metadata for the groups in the store
-    zarr.consolidate_metadata(store, zarr_format=3)
+        # consolidate metadata for the groups in the store
+        zarr.consolidate_metadata(store, zarr_format=3)
     del datas, burst_groups
 
     gc.collect()
@@ -618,14 +625,11 @@ def open(store: str, storage_options: dict[str, str] | None = None,
     Batch or Batches
     """
     import os
-    import warnings
     import dask
     import zarr
     import xarray as xr
     import joblib
     from tqdm.auto import tqdm
-    # Suppress zarr v3 consolidated metadata and .DS_Store warnings
-    warnings.filterwarnings('ignore', category=UserWarning, module='zarr')
 
     # Check if store is a string path or a store object
     # a plain local path that does not exist is a missing file, not an incomplete store

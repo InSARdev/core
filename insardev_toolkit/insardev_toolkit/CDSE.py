@@ -679,11 +679,9 @@ class CDSE(progressbar_joblib):
         import joblib
         from tqdm.auto import tqdm
         import time
-        import warnings
         from .utils_files import EmptyFileError
         from .utils_S1 import polarizations
         from .HTTP import final, attempts
-        warnings.filterwarnings("ignore", category=UserWarning)
 
         # a negative retries and an empty polarization list raise before any file is checked or downloaded
         attempts(retries)

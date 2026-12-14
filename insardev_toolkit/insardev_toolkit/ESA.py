@@ -1002,12 +1002,13 @@ class _Block:
 
 def _ranged(task, start, stop, sink, state):
     """
-    Read the bytes [start, stop) of a product by HTTP Range requests (Connection: close), resumed from the last byte read when
-    a request fails, each one retried as the toolkit's downloaders do (HTTP.final, HTTP.attempts). Every failed request is an
-    attempt, one that read bytes before it failed included (the next request resumes after them), timeout_second apart: at
-    most retries failed requests per call, so a server that cuts every transfer ends the reads after the attempts, as
-    HTTP.HTTPRangeReader does. A 206 answer whose body brings no byte (its headers consistent)
-    is a failed attempt as well, so a server that keeps answering so ends the reads after the attempts. An HTTP 202 answer
+    Read the bytes [start, stop) of a product by HTTP Range requests (Connection: close), one request at a time (never
+    parallel requests: ESA processes the product per session), resumed from the last byte read when a request fails: a retry
+    asks only for the bytes not read yet, as the toolkit's downloaders do (HTTP.final, HTTP.attempts, HTTP.resumed). A failed
+    request is an attempt only when it read no byte: one that read bytes before it failed is not counted (the next request
+    resumes after them), so a slow but moving transfer completes, and a server that brings no byte ends the reads after
+    retries attempts without a byte; the requests are timeout_second apart. A 206 answer whose body brings no byte (its
+    headers consistent) is a failed attempt as well, so a server that keeps answering so ends the reads after the attempts. An HTTP 202 answer
     (ESA processes the product on the request) is waited for as its Retry-After asks, at least _RETRY_MIN (30 s), up to the
     scene's _PROCESSING_WAIT in all; those waits are not attempts.
 
@@ -1148,9 +1149,11 @@ def _ranged(task, start, stop, sink, state):
         except Exception as e:
             stop_now = final(e)
             if len(sink) > before and task['debug']:
-                # the request read bytes before it failed: a failed attempt, the next one resumes after them
+                # the request read bytes before it failed: not counted, the next one resumes after them
                 print(f'ESA transfer cut after {len(sink) - before} bytes for {url}: {returned(e) or e}')
-            attempt += 1
+            if len(sink) <= before:
+                # an attempt without a byte
+                attempt += 1
             if task['debug'] or stop_now or attempt == n:
                 print(f'ERROR: ESA download attempt {attempt}/{n} failed{" (not retried)" if stop_now else ""} '
                       f'for {url}: {returned(e) or e}')
@@ -1698,9 +1701,10 @@ class ESA(progressbar_joblib):
             productId, its code is read from the index first; given rows or codes, no request at all). False downloads every
             scene again. Default True.
         retries : int, optional
-            Attempts of each request, the first one included; 0 makes one attempt, as 1 does (HTTP.attempts). A failure a
-            retry cannot change (HTTP.final) is not retried. The 202 waits are not attempts; a product request that fails
-            after reading bytes is one (the next one resumes after them). Default 30.
+            Attempts of each request, the first one included; 0 makes one attempt, as 1 does (HTTP.attempts); for the product
+            reads the attempts without a byte. A failure a retry cannot change (HTTP.final) is not retried. The 202 waits are
+            not attempts, and neither is a product request that fails after reading bytes (the next one asks only for the
+            bytes not read yet, _ranged). Default 30.
         timeout_second : int, optional
             Seconds between attempts. Default 3.
         debug : bool, optional

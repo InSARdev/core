@@ -22,9 +22,10 @@ class HTTPRangeReader(io.RawIOBase):
     reusing a single Session + HTTPAdapter for keep-alive and retries,
     and feeding a tqdm bar as it reads.
 
-    Every range is read by iter_body() into the caller's buffer, one network read at a time, and cut when the
+    Every range is read by resumed() into the caller's buffer, one network read at a time, and cut when the
     transfer stays slower than min_rate; a range that fails so, or in any other way a retry can change (final()),
-    is requested again on a new connection, up to retries attempts.
+    keeps the bytes it brought and asks for the bytes it does not have yet on a new connection; retries counts only
+    the attempts that brought no byte (attempts without a byte).
     """
     def __init__(self, url: str, max_retries=3, backoff=0.5, retries: int = 30, timeout_second: float = 3,
                  timeout=(10, 300), min_rate='100KB', min_rate_window: float = 60):
@@ -60,37 +61,34 @@ class HTTPRangeReader(io.RawIOBase):
         self.session.mount("http://", adapter)
 
     def readinto(self, b: bytearray) -> int:
+        """
+        Read the range from the current position into b: len(b) bytes, or fewer at the read limit, by resumed() into
+        b itself. Every request is 'Range: bytes=<first>-<last>' for the bytes still missing, answered 206 with a
+        Content-Range from <first> (range_served()): a retry asks only for the bytes the range does not have yet, and
+        retries counts only the attempts that brought no byte. The bar counts every byte as it arrives.
+        """
         limit = min(self.limit, self.total_size)
         if self.pos >= limit:
             return 0
-        import time
-        length = len(b)
-        end = min(self.pos + length - 1, limit - 1)
-        headers = {"Range": f"bytes={self.pos}-{end}"}
-        view = memoryview(b)
-        n = attempts(self.retries)
-        for attempt in range(n):
+        pos = self.pos
+        length = min(len(b), limit - pos)
+
+        def request(done):
+            first, last = pos + done, pos + length - 1
+            response = send(self.session.get, self.url, headers={"Range": f"bytes={first}-{last}"}, stream=True,
+                            timeout=self.timeout)
             try:
-                count = 0
-                with send(self.session.get, self.url, headers=headers, stream=True, timeout=self.timeout) as r:
-                    # read into the buffer as the body arrives; a server that ignores the range sends more
-                    for chunk in iter_body(r, self.min_rate, self.min_rate_window):
-                        if count + len(chunk) > length:
-                            raise IOError(f'range response longer than the {length} bytes requested')
-                        view[count:count + len(chunk)] = chunk
-                        count += len(chunk)
-                break
-            except Exception as e:
-                stop = final(e)
-                if stop or attempt + 1 == n:
-                    print(f'ERROR: download attempt {attempt + 1}/{n} failed{" (not retried)" if stop else ""} '
-                          f'for {self.url}: {returned(e) or e}')
-                    raise
-                time.sleep(self.timeout_second)
-        self.pos += count
-        if self.bar is not None:
-            self.bar.update(count)
-        return count
+                return response, range_served(response, first, last, self.url)
+            except BaseException:
+                response.close()
+                raise
+
+        view = memoryview(b).cast('B')
+        resumed(f'download of {self.url} bytes {pos}..{pos + length}', length, request, self.retries,
+                self.timeout_second, self.min_rate, self.min_rate_window,
+                progress=None if self.bar is None else self.bar.update, into=view[:length], quiet=True)
+        self.pos += length
+        return length
 
     def seek(self, offset, whence=io.SEEK_SET):
         if whence == io.SEEK_SET:
@@ -132,8 +130,8 @@ def unzip(url: str, target_dir: str|None = None, pattern: str|None = None, buffe
     The bar counts the selected members (already-extracted ones at once) and is named by the archive's file name.
 
     A range slower than min_rate (bytes per second over min_rate_window seconds, a size string such as '100KB' or
-    a number), or failing in any other way a retry can change, is requested again, up to retries attempts with
-    timeout_second seconds between them (HTTPRangeReader).
+    a number), or failing in any other way a retry can change, keeps the bytes it brought and asks for the rest of
+    the range, timeout_second seconds later; retries counts the attempts without a byte (HTTPRangeReader, resumed()).
 
     pattern=None extracts every member. A pattern is a shell-style pattern matched against each member's name in the zip
     (fnmatch.fnmatchcase: case-sensitive, and '*' also crosses '/', so 'InSAR/Envisat/*' takes every member below that
@@ -603,9 +601,216 @@ def read_body(response, min_rate='100KB', min_rate_window: float = 60, progress=
     return bytes(body)
 
 
+def _announced(response):
+    """The Content-Length of an uncoded answer (no Content-Encoding, or identity) as a number; None for a compressed
+    answer (its Content-Length counts the compressed bytes) and for an answer without a valid one."""
+    encoding = response.headers.get('Content-Encoding', 'identity').lower()
+    value = (response.headers.get('Content-Length') or '').strip()
+    return int(value) if encoding == 'identity' and value.isdigit() else None
+
+
+def served(response, length):
+    """
+    The bytes that an answer to a request for `length` bytes serves, for resumed(): the fewer bytes its uncoded
+    Content-Length announces (a server may answer a part of what was asked), else length; a longer one is refused by
+    resumed() before a byte of its body is read.
+
+    Examples
+    --------
+    >>> served(requests.Response(), 16)
+    16
+    """
+    announced = _announced(response)
+    return announced if announced is not None and 0 < announced < length else length
+
+
+def range_served(response, first, last, what):
+    """
+    The bytes that the answer to the request 'Range: bytes=<first>-<last>' serves from byte first, for resumed(): a 206
+    whose Content-Range starts at first and ends at most at last serves the bytes it names; a 206 without a
+    Content-Range serves the range, or the fewer bytes its uncoded Content-Length announces (served()); a 200 (the
+    Range ignored: the body is the file from its first byte) serves the range only when the range starts at byte 0.
+    Every other answer raises IOError before a byte of its body is read, so that no byte of another part of the file
+    is kept: a Content-Range from another byte or past last, a 200 to a range from a later byte, any other status.
+
+    Parameters
+    ----------
+    response : requests.Response
+        The answer, requested with stream=True, its body not read yet; an HTTP error status is raised by the caller.
+    first, last : int
+        The first and the last byte of the range asked (HTTP Range: both included).
+    what : str
+        The name of the request in the error, such as its URL.
+
+    Returns
+    -------
+    int
+        The bytes the answer serves from first, 1 to last - first + 1.
+
+    Examples
+    --------
+    >>> range_served(response, 1024, 2047, url)
+    1024
+    """
+    import re
+    length = last - first + 1
+    if response.status_code == 206:
+        value = response.headers.get('Content-Range')
+        if value is None:
+            return served(response, length)
+        found = re.fullmatch(r'\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*', value)
+        if not found or int(found.group(1)) != first or not first <= int(found.group(2)) <= last:
+            raise IOError(f'{what}: Content-Range {value!r} for bytes {first}-{last}')
+        return int(found.group(2)) - first + 1
+    if response.status_code == 200 and first == 0:
+        return served(response, length)
+    raise IOError(f'{what}: HTTP {response.status_code} for bytes {first}-{last}, 206 expected')
+
+
+def resumed(what, total, request, retries: int = 30, timeout_second: float = 3, min_rate='100KB',
+            min_rate_window: float = 60, progress=None, into=None, quiet=False, redact=None, check=None, spent=0):
+    """
+    The `total` bytes of a resource read by requests that each ask only for the bytes not read yet: a failed transfer
+    keeps the bytes it brought, and the next attempt asks for the rest. The one retry loop of the toolkit's downloaders
+    of a known number of bytes (HTTPRangeReader, fetch() of a resumable answer, the ASF byte ranges and cache proxy
+    blocks).
+
+    request(done) sends the request for the bytes from done on (0 at the first attempt) and returns (response, n): an
+    open response requested with stream=True, its status and headers already checked by the caller's own rules (such
+    as range_served()), that serves exactly the bytes [done, done + n) of the resource, 0 < n <= total - done. Its body
+    is read by iter_body() into one buffer at done; an answer that announces (uncoded Content-Length) or sends more
+    than n bytes raises IOError ('range response longer than the <n> bytes requested', as read_body(limit=) does): it
+    is not the answer asked for, none of its bytes is kept, and the attempt counts as one without a byte. An answer
+    that ends at exactly n bytes is not a failure: request(done + n) is sent for the rest until done == total.
+    request(done) may also return (response, n, 0): the answer serves the bytes [0, n) instead (a server that ignored
+    the Range, fetch()): the bytes kept are dropped, read again from it, and the attempt counts as one without a byte.
+
+    A failure, any exception of the request or of the body (a cut, a transfer slower than min_rate, a body shorter than
+    its n bytes), keeps the bytes read before it, and the next attempt is request(done) after timeout_second seconds.
+    An attempt counts toward attempts(retries) only when it added no byte: a slow but moving transfer completes, and
+    one that brings nothing fails after retries attempts without a byte. A failure that a retry cannot change (final())
+    raises at once; NotFound raises at once and is not printed (the caller decides whether a missing resource is an
+    error). Every other failed attempt is printed as 'ERROR: <what> attempt failed (<done> of <total> bytes kept,
+    <k>/<n> attempts without a byte)<" (not retried)">: <error>' (quiet=True: only the last one and one not retried).
+
+    Parameters
+    ----------
+    what : str
+        The name of the read in the messages, such as 'download of <url>'.
+    total : int
+        The bytes to read, at least 1.
+    request : callable
+        request(done) -> (response, n) or (response, n, 0), as above.
+    retries : int, optional
+        Attempts without a byte, the first one included; 0 makes one, as 1 does (attempts()). Default 30.
+    timeout_second : float, optional
+        Seconds between a failed attempt and the next one. Default 3.
+    min_rate, min_rate_window : optional
+        As iter_body(): a transfer slower than min_rate over min_rate_window seconds is cut (a failure; its bytes kept).
+    progress : callable, optional
+        Called with the byte count of every network read as it arrives, such as the update of a progress bar; nothing
+        is taken back after a failure (the kept bytes stay). Default None.
+    into : writable buffer, optional
+        The caller's buffer of at least total bytes the bytes are written to (such as the buffer of readinto()); None
+        reads into a new bytearray, returned as it is (no copy of it is made). Default None.
+    quiet : bool, optional
+        Print only the last failed attempt and one not retried. Default False.
+    redact : callable, optional
+        A function applied to the printed text and to the text of the error raised (its chained errors dropped when it
+        changes it), such as ASF._redact for the queries of signed URLs. Default None.
+    check : callable, optional
+        check(data), called with the complete bytes: an exception from it fails the attempt (as a body a retry may
+        change, such as the head of a file that is not the expected format), every byte read is dropped, the attempt
+        counts as one without a byte and the next one reads from byte 0. Default None.
+    spent : int, optional
+        Attempts without a byte the caller made before this call (fetch()), counted toward retries. Default 0.
+
+    Returns
+    -------
+    bytearray or the into buffer
+        The total bytes: the new bytearray they were read into, or into; the buffer itself, so a block is held once.
+
+    Raises
+    ------
+    ValueError
+        For a negative retries, before any request.
+    Exception
+        A failure a retry cannot change, at once, or the failure of the last attempt without a byte.
+
+    Examples
+    --------
+    >>> data = resumed('download of ' + url, size, lambda done: (requests.get(url, headers={'Range': f'bytes={done}-{size - 1}'}, stream=True), size - done))
+    """
+    import time
+
+    n = attempts(retries)
+    if isinstance(min_rate, str):
+        from dask.utils import parse_bytes
+        min_rate = parse_bytes(min_rate)
+    buffer = bytearray(total) if into is None else into
+    view = memoryview(buffer).cast('B')
+    done, empty = 0, spent
+    while done < total:
+        before, dropped = done, False
+        try:
+            answer_ = request(done)
+            response, count = answer_[0], answer_[1]
+            with response:
+                if len(answer_) > 2 and answer_[2] == 0 and done:
+                    # the answer is the resource from its first byte: the bytes kept are dropped, read again from it
+                    done, dropped = 0, True
+                if not 0 < count <= total - done:
+                    raise IOError(f'{what}: an answer of {count} bytes for the {total - done} bytes from byte {done}')
+                announced = _announced(response)
+                if announced is not None and announced > count:
+                    raise IOError(f'range response longer than the {count} bytes requested')
+                end = done + count
+                for chunk in iter_body(response, min_rate, min_rate_window, progress):
+                    if done + len(chunk) > end:
+                        # not the answer asked for: none of its bytes is kept
+                        done, dropped = before if not dropped else 0, True
+                        raise IOError(f'range response longer than the {count} bytes requested')
+                    view[done:done + len(chunk)] = chunk
+                    done += len(chunk)
+                if done < end:
+                    raise IOError(f'truncated body: {count - (end - done)} of {count} bytes')
+            if done == total and check is not None:
+                try:
+                    check(view[:total])
+                except BaseException:
+                    # the bytes are not the expected ones: none is kept
+                    done, dropped = 0, True
+                    raise
+        except NotFound:
+            # an expected answer for some callers: the caller prints its own message, or raises
+            raise
+        except Exception as e:
+            stop = final(e)
+            if dropped or done <= before:
+                empty += 1
+            last = stop or empty >= n
+            text = (f'ERROR: {what} attempt failed ({done} of {total} bytes kept, {empty}/{n} attempts without a '
+                    f'byte){" (not retried)" if stop else ""}: {returned(e) or e}')
+            if redact is not None:
+                text = redact(text)
+            if not quiet or last:
+                print(text)
+            if last:
+                if redact is not None:
+                    clean = redact(str(e))
+                    if clean != str(e):
+                        e.args = (clean,)
+                        e.__cause__ = None
+                        e.__suppress_context__ = True
+                raise
+            time.sleep(timeout_second)
+    view.release()
+    return buffer
+
+
 def fetch(url: str, session=None, headers=None, magic=None, retries: int = 30, timeout_second: float = 3,
           timeout=(10, 300), min_rate='100KB', min_rate_window: float = 60,
-          debug: bool = False) -> bytes:
+          debug: bool = False) -> bytes | bytearray:
     """
     Download a whole response body into memory.
 
@@ -617,6 +822,13 @@ def fetch(url: str, session=None, headers=None, magic=None, retries: int = 30, t
     from the first byte of the body: a server that stays silent before it, as a proxy does while it fetches the
     data upstream, is bounded by the read timeout. A transfer that keeps the minimum rate is never cut, however
     long it takes.
+
+    A first answer that can be resumed (200 with 'Accept-Ranges: bytes', a Content-Length and no Content-Encoding) is
+    read by resumed(): a failed transfer keeps the bytes it brought, and the next attempt asks only for the rest
+    ('Range: bytes=<done>-<length - 1>', answered 206 with a Content-Range from <done>, range_served()); a server that
+    answers it 200 with the whole body restarts from byte 0 (the bytes kept dropped, the attempt counted as one without
+    a byte). Every other first answer is read whole at every attempt, as before, and each failed attempt counts. The
+    payload check (magic) is made on the first bytes of the complete body.
 
     A failure that a retry cannot change (final()) raises at its first attempt. An explicit "does not exist" raises
     NotFound, with nothing printed, as the caller decides whether a missing resource is an error: HTTP 404 or 410,
@@ -637,7 +849,9 @@ def fetch(url: str, session=None, headers=None, magic=None, retries: int = 30, t
     magic : tuple of bytes, optional
         Accepted leading bytes of the body, e.g. MAGIC_ZIP. No check when None.
     retries : int, optional
-        Number of attempts, the first one included; 0 makes one attempt, as 1 does (attempts()). Default 30.
+        Number of attempts without a byte, the first one included; 0 makes one attempt, as 1 does (attempts()): an
+        attempt of a resumable answer that brought bytes before it failed is not counted, every failed attempt of an
+        answer that cannot be resumed is. Default 30.
     timeout_second : float, optional
         Seconds between attempts. Default 3.
     timeout : tuple, optional
@@ -650,12 +864,15 @@ def fetch(url: str, session=None, headers=None, magic=None, retries: int = 30, t
         Seconds over which the rate is measured. Default 60.
     debug : bool, optional
         Print the retried failed attempts too; the last failed attempt and one that is not retried are always
-        printed, and NotFound never is. Default False.
+        printed, and NotFound never is. Default False. The failed attempts of a resumable answer are printed as
+        resumed() prints them ('ERROR: download of <url> attempt failed (<done> of <total> bytes kept, ...)'), the
+        others as 'ERROR: download attempt <k>/<n> failed for <url>: ...'.
 
     Returns
     -------
-    bytes
-        The response body.
+    bytes or bytearray
+        The response body: the bytearray it was read into for a resumable answer (resumed(), no copy of it made),
+        bytes for the others.
 
     Raises
     ------
@@ -673,28 +890,80 @@ def fetch(url: str, session=None, headers=None, magic=None, retries: int = 30, t
         from dask.utils import parse_bytes
         min_rate = parse_bytes(min_rate)
     session = session or _session()
-    for attempt in range(n):
+    # the Content-Type of the answer that served the first bytes: an HTML page in place of the payload is NotFound
+    content_type = ['']
+
+    def payload(data):
+        if magic is not None and not bytes(data[:8]).startswith(tuple(magic)):
+            if 'text/html' in content_type[0].lower():
+                raise NotFound(f'HTML page instead of the expected payload: {url}')
+            raise IOError(f'unexpected payload {bytes(data[:8])!r}')
+
+    def opened(ask):
+        # an answer of the URL, its 404 or 410 NotFound and its other error statuses raised (closed)
+        response = send(session.get, url, headers=ask, stream=True, timeout=timeout, check=False)
+        if response.status_code in (404, 410):
+            text = reply(response)
+            response.close()
+            raise NotFound(f'{url}: {text}')
+        raise_for_status(response, url)
+        return response
+
+    spent = 0
+    while True:
+        resuming = False
         try:
-            with send(session.get, url, headers=headers, stream=True, timeout=timeout, check=False) as response:
-                if response.status_code in (404, 410):
-                    raise NotFound(f'{url}: {reply(response)}')
-                raise_for_status(response, url)
+            response = opened(headers)
+            length = _announced(response)
+            if (response.status_code == 200 and length and
+                    response.headers.get('Accept-Ranges', '').strip().lower() == 'bytes'):
+                # a resumable answer: a later attempt asks only for the bytes not read yet (resumed)
+                first = [response]
+
+                def request(done):
+                    if first:
+                        r = first.pop()
+                    else:
+                        ask = dict(headers or {})
+                        if done:
+                            ask['Range'] = f'bytes={done}-{length - 1}'
+                        r = opened(ask)
+                    try:
+                        if r.status_code == 200 and _announced(r) == length:
+                            # the whole body (the first answer, or a server that ignored the Range): from byte 0
+                            content_type[0] = r.headers.get('Content-Type', '')
+                            return r, length, 0
+                        if done and r.status_code == 206:
+                            return r, range_served(r, done, length - 1, url)
+                        raise IOError(f'{url}: HTTP {r.status_code} with Content-Length '
+                                      f'{r.headers.get("Content-Length")} for the {length} bytes from byte {done}')
+                    except BaseException:
+                        r.close()
+                        raise
+
+                resuming = True
+                return resumed(f'download of {url}', length, request, retries, timeout_second, min_rate,
+                               min_rate_window, quiet=not debug, check=payload, spent=spent)
+            # not resumable: the whole body at every attempt
+            with response:
+                content_type[0] = response.headers.get('Content-Type', '')
                 body = read_body(response, min_rate, min_rate_window)
-                if magic is not None and not body[:8].startswith(tuple(magic)):
-                    if 'text/html' in response.headers.get('Content-Type', '').lower():
-                        raise NotFound(f'HTML page instead of the expected payload: {url}')
-                    raise IOError(f'unexpected payload {body[:8]!r}')
+                payload(body)
                 return body
         except NotFound:
             # an expected answer for some callers (an offshore DEM tile, a map tile the service does not have):
             # the caller prints its own message, or raises
             raise
         except Exception as e:
+            if resuming:
+                # resumed() counted, printed and raised it
+                raise
+            spent += 1
             stop = final(e)
-            if debug or stop or attempt + 1 == n:
-                print(f'ERROR: download attempt {attempt + 1}/{n} failed{" (not retried)" if stop else ""} '
+            if debug or stop or spent == n:
+                print(f'ERROR: download attempt {spent}/{n} failed{" (not retried)" if stop else ""} '
                       f'for {url}: {returned(e) or e}')
-            if stop or attempt + 1 == n:
+            if stop or spent == n:
                 raise
             time.sleep(timeout_second)
 
@@ -787,15 +1056,19 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
     found together, the renames were interrupted and are completed with no request), and a call over downloaded data
     runs offline.
 
-    The temporary files of a pattern are kept when the call fails, and the next attempt or call continues them: a
-    request for the rest of a file from the size of its temporary file (HTTP Range), so that a file already complete
+    A failed attempt keeps the bytes it wrote, and the next attempt continues the temporary file: a request for the
+    rest of the file from the size of its temporary file ('Range: bytes=<size>-'), so that a file already complete
     costs one request and no body, and a partial one its missing bytes only; a server that does not answer the range
-    restarts that file from its first byte. The temporary file of a URL is removed when the call fails, and each
-    attempt downloads the file from its first byte.
+    restarts that file from its first byte. The temporary files of a pattern are also kept when the call fails, and
+    the next call continues them. The temporary file of a URL is removed when the call fails, and one found at the
+    start of a call (left by a call that was stopped) is removed before the first request: a URL continues only the
+    bytes of the earlier attempts of the same call.
 
     Every failure that a retry can change, also a transfer slower than min_rate, repeats the request (the folder
-    listing, or one file) on a new connection, up to retries attempts; a failure that a retry cannot change (final())
-    raises at once.
+    listing, or the rest of one file) on a new connection; an attempt that grew the temporary file is not counted, so
+    that retries counts the attempts without a byte, and every failed attempt is printed as 'ERROR: download of <url>
+    attempt failed (<kept> of <size> bytes kept, <k>/<n> attempts without a byte): <error>'. A failure that a retry
+    cannot change (final()) raises at once.
 
     Parameters
     ----------
@@ -804,7 +1077,9 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
     dst : str
         The file to write for a URL, the folder of the files for a template; a missing folder is created.
     retries : int, optional
-        Number of attempts, the first one included; 0 makes one attempt, as 1 does (attempts()). Default 30.
+        Number of attempts without a byte of each file (and of the folder listing, fetch()), the first one included;
+        0 makes one attempt, as 1 does (attempts()). An attempt that wrote bytes before it failed is not counted.
+        Default 30.
     timeout_second : float, optional
         Seconds between attempts. Default 3.
     timeout : tuple, optional
@@ -866,11 +1141,17 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
     n = attempts(retries)
     for u, f in missing:
         tmp = f + '.tmp'
+        if not template and os.path.exists(tmp):
+            # a URL continues only the bytes of the earlier attempts of this call: a temporary file found at its start
+            # (left by a call that was stopped) is removed, as the first attempt would overwrite it
+            os.remove(tmp)
+        # the attempts without a byte (the temporary file did not grow), and the size of the file when known
+        empty, expected = 0, None
         try:
-            for attempt in range(n):
+            while True:
+                # the temporary file is continued: a request for the bytes after it
+                have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
                 try:
-                    # a pattern download continues its temporary file; a URL is downloaded from its first byte
-                    have = os.path.getsize(tmp) if template and os.path.exists(tmp) else 0
                     headers = {'Range': f'bytes={have}-'} if have else None
                     with send(requests.get, u, headers=headers, stream=True, timeout=timeout, check=False) as resp:
                         length = int(resp.headers.get('content-length', -1))
@@ -894,6 +1175,8 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
                                           f'{resp.headers.get("content-range")}')
                         raise_for_status(resp, u)
                         done = have if resp.status_code == 206 else 0
+                        if length >= 0:
+                            expected = done + length
                         with open(tmp, 'ab' if done else 'wb') as out, \
                              tqdm(total=done + max(length, 0), initial=done, unit="B", unit_scale=True,
                                   unit_divisor=1024, desc=os.path.basename(f)) as bar:
@@ -902,9 +1185,14 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
                     break
                 except Exception as e:
                     stop = final(e)
-                    print(f'ERROR: download attempt {attempt + 1}/{n} failed{" (not retried)" if stop else ""} '
-                          f'for {u}: {returned(e) or e}')
-                    if stop or attempt + 1 == n:
+                    # an attempt that grew the temporary file is not counted: the next one asks for the rest
+                    kept = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+                    if kept <= have:
+                        empty += 1
+                    of = f' of {expected}' if expected is not None else ''
+                    print(f'ERROR: download of {u} attempt failed ({kept}{of} bytes kept, {empty}/{n} attempts without '
+                          f'a byte){" (not retried)" if stop else ""}: {returned(e) or e}')
+                    if stop or empty >= n:
                         raise
                     time.sleep(timeout_second)
         except BaseException:

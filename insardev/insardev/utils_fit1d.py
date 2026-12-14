@@ -2263,7 +2263,8 @@ def _3d_partner_consensus(src, ga, good, v_abs, nsrc, min_agreeing,
     Gf = np.where(fin, G, 0.0)
     sw = np.maximum(Gf.sum(axis=1), 1e-30)
     with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)   # all-NaN rows
+        # numpy's 'All-NaN slice encountered' (RuntimeWarning) of np.nanmedian for a row without partners: its median is NaN
+        warnings.filterwarnings('ignore', message='All-NaN slice encountered', category=RuntimeWarning)
         med_v = np.nanmedian(V, axis=1)
     cen_v = (Gf * np.where(fin, V, 0.0)).sum(axis=1) / sw
     keep = fin & (np.abs(V - med_v[:, None]) <= float(err_v))
@@ -2274,7 +2275,8 @@ def _3d_partner_consensus(src, ga, good, v_abs, nsrc, min_agreeing,
         cen_h = (Gf * np.where(fin, Hm, 0.0)).sum(axis=1) / sw
         if err_h is not None:
             with warnings.catch_warnings():
-                warnings.simplefilter('ignore', RuntimeWarning)
+                # numpy's 'All-NaN slice encountered' (RuntimeWarning) of np.nanmedian for a row without partners
+                warnings.filterwarnings('ignore', message='All-NaN slice encountered', category=RuntimeWarning)
                 med_h = np.nanmedian(Hm, axis=1)
             keep &= np.abs(Hm - med_h[:, None]) <= float(err_h)
     nkeep = keep.sum(axis=1)

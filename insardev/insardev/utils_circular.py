@@ -231,7 +231,9 @@ def dissolve_pol(current_vals, others_vals: list, wrap: bool, extend: bool, weig
     current_valid = np.isfinite(current_vals)
 
     with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)
+        # numpy's 'invalid value encountered in multiply' (RuntimeWarning): np.where computes both branches, so an infinite
+        # value, which the isfinite masks leave out of the mean, is still multiplied (1j * inf, or a zero weight times inf)
+        warnings.filterwarnings('ignore', message='invalid value encountered in multiply', category=RuntimeWarning)
 
         if wrap:
             weighted_sum = np.where(current_valid, np.exp(1j * current_vals).astype(np.complex64) * w_current, np.complex64(0))

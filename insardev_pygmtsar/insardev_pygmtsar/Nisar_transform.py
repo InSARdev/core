@@ -692,303 +692,308 @@ class Nisar_transform(Nisar_align):
         import numpy as np
         from insardev_toolkit.utils_files import exists
 
-        warnings.filterwarnings('ignore', message='.*Consolidated metadata.*', category=UserWarning)
+        with warnings.catch_warnings():
+            # zarr's 'Consolidated metadata is currently not part in the Zarr format 3 specification' (a ZarrUserWarning, zarr/api/
+            # asynchronous.py consolidate_metadata), issued by each consolidation of the stores this call writes: expected, they are
+            # written with consolidated metadata
+            warnings.filterwarnings('ignore', message='Consolidated metadata is currently not part in the Zarr format 3 specification',
+                                    category=UserWarning)
 
-        if chunk is not None:
-            print(f'WARNING: chunk={chunk} is ignored: the stored chunks follow the S1 rule (at most 32 MiB '
-                  f'of complex64) and a worker processes 2 x 2 of them.')
+            if chunk is not None:
+                print(f'WARNING: chunk={chunk} is ignored: the stored chunks follow the S1 rule (at most 32 MiB '
+                      f'of complex64) and a worker processes 2 x 2 of them.')
 
-        # radar-coordinate output (epsg=0) is not supported: geocoding is always enabled
-        if epsg is not None and not isinstance(epsg, str) and epsg == 0:
-            raise ValueError("ERROR: epsg=0 (radar coordinates) is not supported, geocoding is always enabled. "
-                             "Use epsg='auto' (default) or an explicit EPSG code.")
+            # radar-coordinate output (epsg=0) is not supported: geocoding is always enabled
+            if epsg is not None and not isinstance(epsg, str) and epsg == 0:
+                raise ValueError("ERROR: epsg=0 (radar coordinates) is not supported, geocoding is always enabled. "
+                                 "Use epsg='auto' (default) or an explicit EPSG code.")
 
-        # the bbox in its canonical frame, once (-180..180, or 0..360 across 180; any spelling, wrapped west > east too);
-        # the messages name it as given
-        bbox_given = bbox
-        if bbox is not None:
-            from insardev_toolkit.utils_grid import normalize_bbox
-            bbox = normalize_bbox(bbox)
+            # the bbox in its canonical frame, once (-180..180, or 0..360 across 180; any spelling, wrapped west > east too);
+            # the messages name it as given
+            bbox_given = bbox
+            if bbox is not None:
+                from insardev_toolkit.utils_grid import normalize_bbox
+                bbox = normalize_bbox(bbox)
 
-        # Validate reference_height vs remove_topo_phase
-        if remove_topo_phase and reference_height is not None:
-            raise ValueError("reference_height is only used when remove_topo_phase=False (flat-earth mode for DEM generation)")
-        if reference_height is None:
-            reference_height = 0.0
+            # Validate reference_height vs remove_topo_phase
+            if remove_topo_phase and reference_height is not None:
+                raise ValueError("reference_height is only used when remove_topo_phase=False (flat-earth mode for DEM generation)")
+            if reference_height is None:
+                reference_height = 0.0
 
-        # Control library threading
-        # and put back when the transform ends, also on an error (N156)
-        thread_vars = ['OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
-                       'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS']
-        thread_vars_before = {var: os.environ.get(var) for var in thread_vars}
-        try:
-            for var in thread_vars:
-                os.environ[var] = '1'
+            # Control library threading
+            # and put back when the transform ends, also on an error (N156)
+            thread_vars = ['OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
+                           'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS']
+            thread_vars_before = {var: os.environ.get(var) for var in thread_vars}
+            try:
+                for var in thread_vars:
+                    os.environ[var] = '1'
 
-            if self.DEM is None:
-                raise ValueError('ERROR: DEM is not set. Please create a new instance with a DEM.')
+                if self.DEM is None:
+                    raise ValueError('ERROR: DEM is not set. Please create a new instance with a DEM.')
 
-            # Get reference and repeat scenes as groups: first, so a reference date without records raises its own error
-            refrep_dict = self.get_repref(ref=ref)
-            records = self.to_dataframe(ref=ref)
+                # Get reference and repeat scenes as groups: first, so a reference date without records raises its own error
+                refrep_dict = self.get_repref(ref=ref)
+                records = self.to_dataframe(ref=ref)
 
-            # Validate and determine frequency to use
-            if frequency is not None:
-                if frequency not in ('A', 'B'):
-                    raise ValueError(f"frequency must be 'A', 'B', or None, got '{frequency}'")
-                use_frequency = frequency
-            elif self.frequency is not None:
-                # Use frequency detected during __init__
-                use_frequency = self.frequency
-            else:
-                # Check what frequencies are available in input files
-                import h5py
-                from .utils_nisar import nisar_get_frequencies
-                sample_path = records['path'].iloc[0]
-                available_freqs = nisar_get_frequencies(sample_path)
-                if len(available_freqs) == 1:
-                    use_frequency = available_freqs[0]
+                # Validate and determine frequency to use
+                if frequency is not None:
+                    if frequency not in ('A', 'B'):
+                        raise ValueError(f"frequency must be 'A', 'B', or None, got '{frequency}'")
+                    use_frequency = frequency
+                elif self.frequency is not None:
+                    # Use frequency detected during __init__
+                    use_frequency = self.frequency
                 else:
-                    raise ValueError(
-                        f"Input files contain both frequencyA and frequencyB.\n"
-                        f"Please specify frequency='A' or frequency='B' parameter:\n"
-                        f"  frequency='A': 20MHz bandwidth (~7m resolution)\n"
-                        f"  frequency='B': 5MHz bandwidth (~25m resolution)"
-                    )
-
-            print(f'NOTE: Processing frequency{use_frequency}.')
-
-            if epsg is None:
-                print('NOTE: EPSG code will be computed automatically for each scene.')
-            elif isinstance(epsg, str) and epsg == 'auto':
-                from .utils_satellite import get_utm_epsg
-                import warnings
-                with warnings.catch_warnings():
-                    warnings.filterwarnings('ignore', message='.*geographic CRS.*centroid.*')
-                    epsgs = self.to_dataframe().centroid.apply(lambda geom: get_utm_epsg(geom.y, geom.x)).unique()
-                if len(epsgs) > 1:
-                    raise ValueError(f'ERROR: Multiple UTM zones found: {", ".join(map(str, epsgs))}.')
-                epsg = epsgs[0]
-                print(f'NOTE: EPSG code computed automatically: {epsg}.')
-
-            # the scenes the bbox meets (refrep_dict, read first above)
-            if bbox is not None and refrep_dict:
-                # only the scenes whose footprint meets the bbox, as S1 bursts, checked before the target is touched: the
-                # footprints of the reference records read in one window (footprint_window), each moved by whole turns
-                # next to the bbox's centre
-                from shapely import affinity
-                from shapely.geometry import box
-                from insardev_toolkit.utils_grid import footprint_window, unwrap_lon
-                centre = 0.5 * (bbox[0] + bbox[2])
-                footprints = footprint_window([self.get_record(v[0][0][-1]).geometry.iloc[0] for v in refrep_dict.values()])
-                middles = [0.5 * (f.bounds[0] + f.bounds[2]) for f in footprints]
-                skipped = [key for key, f, m in zip(refrep_dict, footprints, middles) if not affinity.translate(
-                    f, xoff=360.0 * round((unwrap_lon(m, centre) - m) / 360.0)).intersects(box(*bbox))]
-                if len(skipped) == len(refrep_dict):
-                    raise ValueError(f'ERROR: bbox {bbox_given} does not overlap any of the {len(refrep_dict)} scenes.')
-                if skipped:
-                    if debug:
-                        print(f'NOTE: bbox does not overlap {len(skipped)} of {len(refrep_dict)} scenes, skipped: {", ".join(skipped)}.')
-                    refrep_dict = {key: value for key, value in refrep_dict.items() if key not in skipped}
-            refreps = [v for v in refrep_dict.values()]
-
-            assert not os.path.exists(target) or os.path.isdir(target)
-            # overwrite=False keeps an existing target as it is, with or without append: nothing is modified or processed
-            if os.path.exists(target) and not overwrite:
-                print(f'NOTE: target exists and overwrite=False: skipping, nothing is modified.')
-                return
-            # an orbit that cannot be used raises before anything is removed or written
-            self._check_orbits(refreps, target, overwrite, append)
-            if overwrite and not append and os.path.exists(target):
-                print(f'NOTE: Removing all previous results (overwrite=True is the default now; overwrite=False keeps the target).')
-                shutil.rmtree(target)
-
-            metafile = os.path.join(target, 'zarr.json')
-            if os.path.exists(target):
-                # append (overwrite=True) extends the existing target; an empty metadata file raises
-                if not exists(metafile, again='run the processing'):
-                    print(f'NOTE: target processing is not completed. Continuing...')
-            # an empty metadata file of a scene raises before any scene is processed and before anything is removed
-            for scene_refs, _ in refreps:
-                exists(os.path.join(target, self.sceneId(scene_refs[0][-1]), 'zarr.json'), again='run the processing')
-            if os.path.exists(metafile):
-                os.remove(metafile)
-
-            tmpdir_base = tmpdir if tmpdir is not None else tempfile.gettempdir()
-
-            def process_scene_sequential(scenes, target, debug=False):
-                """Process a single scene group with dates processed sequentially. Returns whether the scene is kept
-                (False: skipped with a NOTE, nothing of it is kept), as S1.transform() for a burst."""
-                scene_refs = scenes[0]
-                scene_reps = scenes[1]
-                sceneId = self.sceneId(scene_refs[0][-1])
-                outdir = os.path.join(target, sceneId)
-                metafile_scene = os.path.join(outdir, 'zarr.json')
-
-                # Check if already completed
-                if os.path.exists(outdir):
-                    assert os.path.isdir(outdir)
-                    if exists(metafile_scene, again='run the processing'):
-                        return True
+                    # Check what frequencies are available in input files
+                    import h5py
+                    from .utils_nisar import nisar_get_frequencies
+                    sample_path = records['path'].iloc[0]
+                    available_freqs = nisar_get_frequencies(sample_path)
+                    if len(available_freqs) == 1:
+                        use_frequency = available_freqs[0]
                     else:
-                        print(f'NOTE: {sceneId} incomplete. Removing...')
-                        shutil.rmtree(outdir)
+                        raise ValueError(
+                            f"Input files contain both frequencyA and frequencyB.\n"
+                            f"Please specify frequency='A' or frequency='B' parameter:\n"
+                            f"  frequency='A': 20MHz bandwidth (~7m resolution)\n"
+                            f"  frequency='B': 5MHz bandwidth (~25m resolution)"
+                        )
 
-                # Phase 1: Compute transform - cache PRMs
-                prm_cache = {}
-                for scene_ref in scene_refs:
-                    prm, _, _ = self.align_ref(scene_ref[-1], debug=debug, return_slc=False)
-                    prm_cache[scene_ref[-1]] = prm
+                print(f'NOTE: Processing frequency{use_frequency}.')
 
-                ref_scene_name = scene_refs[0][-1]
-                prm_ref_main = prm_cache[ref_scene_name]
+                if epsg is None:
+                    print('NOTE: EPSG code will be computed automatically for each scene.')
+                elif isinstance(epsg, str) and epsg == 'auto':
+                    from .utils_satellite import get_utm_epsg
+                    import warnings
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings('ignore', message='.*geographic CRS.*centroid.*')
+                        epsgs = self.to_dataframe().centroid.apply(lambda geom: get_utm_epsg(geom.y, geom.x)).unique()
+                    if len(epsgs) > 1:
+                        raise ValueError(f'ERROR: Multiple UTM zones found: {", ".join(map(str, epsgs))}.')
+                    epsg = epsgs[0]
+                    print(f'NOTE: EPSG code computed automatically: {epsg}.')
 
-                # Compute transform and topo tile-by-tile, writing directly to zarr
-                # Never builds full arrays in memory - suitable for 12GB Colab
-                # Workers read DEM chunks from file - no full DEM in memory
-                from .utils_satellite import compute_conversion_chunked, get_utm_epsg, precise_transform_dir, NoOutputGridError
-                record = self.get_record(ref_scene_name)
-                conversion_dir = os.path.join(outdir, 'conversion')
-                # epsg=None: the scene's own UTM zone, from the centroid of its reference record
-                _centroid = record.geometry.iloc[0].centroid
-                scene_epsg = epsg if epsg is not None else get_utm_epsg(_centroid.y, _centroid.x)
+                # the scenes the bbox meets (refrep_dict, read first above)
+                if bbox is not None and refrep_dict:
+                    # only the scenes whose footprint meets the bbox, as S1 bursts, checked before the target is touched: the
+                    # footprints of the reference records read in one window (footprint_window), each moved by whole turns
+                    # next to the bbox's centre
+                    from shapely import affinity
+                    from shapely.geometry import box
+                    from insardev_toolkit.utils_grid import footprint_window, unwrap_lon
+                    centre = 0.5 * (bbox[0] + bbox[2])
+                    footprints = footprint_window([self.get_record(v[0][0][-1]).geometry.iloc[0] for v in refrep_dict.values()])
+                    middles = [0.5 * (f.bounds[0] + f.bounds[2]) for f in footprints]
+                    skipped = [key for key, f, m in zip(refrep_dict, footprints, middles) if not affinity.translate(
+                        f, xoff=360.0 * round((unwrap_lon(m, centre) - m) / 360.0)).intersects(box(*bbox))]
+                    if len(skipped) == len(refrep_dict):
+                        raise ValueError(f'ERROR: bbox {bbox_given} does not overlap any of the {len(refrep_dict)} scenes.')
+                    if skipped:
+                        if debug:
+                            print(f'NOTE: bbox does not overlap {len(skipped)} of {len(refrep_dict)} scenes, skipped: {", ".join(skipped)}.')
+                        refrep_dict = {key: value for key, value in refrep_dict.items() if key not in skipped}
+                refreps = [v for v in refrep_dict.values()]
 
-                valid_dates = []
-                try:
-                    compute_conversion_chunked(
-                        prm_ref_main, self.DEM, record.geometry.iloc[0], outdir,
-                        scale_factor=1 / dem_vertical_accuracy,
-                        epsg=scene_epsg, resolution=resolution, bbox=bbox,
-                        compute_topo=remove_topo_phase,
-                        n_jobs=n_jobs, debug=debug, datum=self.dem_datum()
-                    )
+                assert not os.path.exists(target) or os.path.isdir(target)
+                # overwrite=False keeps an existing target as it is, with or without append: nothing is modified or processed
+                if os.path.exists(target) and not overwrite:
+                    print(f'NOTE: target exists and overwrite=False: skipping, nothing is modified.')
+                    return
+                # an orbit that cannot be used raises before anything is removed or written
+                self._check_orbits(refreps, target, overwrite, append)
+                if overwrite and not append and os.path.exists(target):
+                    print(f'NOTE: Removing all previous results (overwrite=True is the default now; overwrite=False keeps the target).')
+                    shutil.rmtree(target)
 
-                    # Pre-compute SC_height
-                    sc_height_cache = {}
-                    for scene_ref in scene_refs:
-                        scene_ref_name = scene_ref[-1]
-                        prm_ref = prm_cache[scene_ref_name]
-                        sc_height_result = prm_ref.SAT_baseline(prm_ref, search_half_window=_granule_half_window(prm_ref))
-                        sc_height_cache[scene_ref_name] = {
-                            'SC_height': sc_height_result.get('SC_height'),
-                            'SC_height_start': sc_height_result.get('SC_height_start'),
-                            'SC_height_end': sc_height_result.get('SC_height_end')
-                        }
+                metafile = os.path.join(target, 'zarr.json')
+                if os.path.exists(target):
+                    # append (overwrite=True) extends the existing target; an empty metadata file raises
+                    if not exists(metafile, again='run the processing'):
+                        print(f'NOTE: target processing is not completed. Continuing...')
+                # an empty metadata file of a scene raises before any scene is processed and before anything is removed
+                for scene_refs, _ in refreps:
+                    exists(os.path.join(target, self.sceneId(scene_refs[0][-1]), 'zarr.json'), again='run the processing')
+                if os.path.exists(metafile):
+                    os.remove(metafile)
 
-                    # Phase 2: Process dates sequentially
-                    all_dates = scene_reps + scene_refs
-                    for scene_item in all_dates:
-                        is_reference = scene_item in scene_refs
-                        scene_ref = [s for s in scene_refs if s[:2] == scene_item[:2]][0]
-                        scene_ref_name = scene_ref[-1]
-                        scene_name = scene_item[-1]
-                        prm_ref = prm_cache[scene_ref_name]
+                tmpdir_base = tmpdir if tmpdir is not None else tempfile.gettempdir()
 
-                        # Get HDF5 path and polarization for this scene
-                        rec = self.get_record(scene_name)
-                        h5_path = rec['path'].iloc[0]
-                        pol = rec.index.get_level_values(1)[0]
+                def process_scene_sequential(scenes, target, debug=False):
+                    """Process a single scene group with dates processed sequentially. Returns whether the scene is kept
+                    (False: skipped with a NOTE, nothing of it is kept), as S1.transform() for a burst."""
+                    scene_refs = scenes[0]
+                    scene_reps = scenes[1]
+                    sceneId = self.sceneId(scene_refs[0][-1])
+                    outdir = os.path.join(target, sceneId)
+                    metafile_scene = os.path.join(outdir, 'zarr.json')
 
-                        if is_reference:
-                            prm, _, _ = self.align_ref(scene_name, debug=debug, return_slc=False)
-                            prm = prm_ref
-                            baseline_params = None
+                    # Check if already completed
+                    if os.path.exists(outdir):
+                        assert os.path.isdir(outdir)
+                        if exists(metafile_scene, again='run the processing'):
+                            return True
                         else:
-                            prm, _, _ = self.align_rep(scene_name, scene_ref_name, prm_ref,
-                                                        degrees=alignment_spacing, debug=debug,
-                                                        return_slc=False, xcorr=xcorr, n_jobs=n_jobs)
-                            baseline_result = prm_ref.SAT_baseline(prm, search_half_window=_granule_half_window(prm))
-                            baseline_params = {
-                                'baseline_start': baseline_result.get('baseline_start'),
-                                'baseline_center': baseline_result.get('baseline_center'),
-                                'baseline_end': baseline_result.get('baseline_end'),
-                                'alpha_start': baseline_result.get('alpha_start'),
-                                'alpha_center': baseline_result.get('alpha_center'),
-                                'alpha_end': baseline_result.get('alpha_end'),
-                                'B_offset_start': baseline_result.get('B_offset_start'),
-                                'B_offset_center': baseline_result.get('B_offset_center'),
-                                'B_offset_end': baseline_result.get('B_offset_end')
+                            print(f'NOTE: {sceneId} incomplete. Removing...')
+                            shutil.rmtree(outdir)
+
+                    # Phase 1: Compute transform - cache PRMs
+                    prm_cache = {}
+                    for scene_ref in scene_refs:
+                        prm, _, _ = self.align_ref(scene_ref[-1], debug=debug, return_slc=False)
+                        prm_cache[scene_ref[-1]] = prm
+
+                    ref_scene_name = scene_refs[0][-1]
+                    prm_ref_main = prm_cache[ref_scene_name]
+
+                    # Compute transform and topo tile-by-tile, writing directly to zarr
+                    # Never builds full arrays in memory - suitable for 12GB Colab
+                    # Workers read DEM chunks from file - no full DEM in memory
+                    from .utils_satellite import compute_conversion_chunked, get_utm_epsg, precise_transform_dir, NoOutputGridError
+                    record = self.get_record(ref_scene_name)
+                    conversion_dir = os.path.join(outdir, 'conversion')
+                    # epsg=None: the scene's own UTM zone, from the centroid of its reference record
+                    _centroid = record.geometry.iloc[0].centroid
+                    scene_epsg = epsg if epsg is not None else get_utm_epsg(_centroid.y, _centroid.x)
+
+                    valid_dates = []
+                    try:
+                        compute_conversion_chunked(
+                            prm_ref_main, self.DEM, record.geometry.iloc[0], outdir,
+                            scale_factor=1 / dem_vertical_accuracy,
+                            epsg=scene_epsg, resolution=resolution, bbox=bbox,
+                            compute_topo=remove_topo_phase,
+                            n_jobs=n_jobs, debug=debug, datum=self.dem_datum()
+                        )
+
+                        # Pre-compute SC_height
+                        sc_height_cache = {}
+                        for scene_ref in scene_refs:
+                            scene_ref_name = scene_ref[-1]
+                            prm_ref = prm_cache[scene_ref_name]
+                            sc_height_result = prm_ref.SAT_baseline(prm_ref, search_half_window=_granule_half_window(prm_ref))
+                            sc_height_cache[scene_ref_name] = {
+                                'SC_height': sc_height_result.get('SC_height'),
+                                'SC_height_start': sc_height_result.get('SC_height_start'),
+                                'SC_height_end': sc_height_result.get('SC_height_end')
                             }
 
-                        # Build record dict
-                        record_dict = {}
-                        record_reset = rec.reset_index()
-                        for col in record_reset.columns:
-                            val = record_reset[col].iloc[0]
-                            if hasattr(val, 'wkt'):
-                                record_dict[col] = val.wkt
+                        # Phase 2: Process dates sequentially
+                        all_dates = scene_reps + scene_refs
+                        for scene_item in all_dates:
+                            is_reference = scene_item in scene_refs
+                            scene_ref = [s for s in scene_refs if s[:2] == scene_item[:2]][0]
+                            scene_ref_name = scene_ref[-1]
+                            scene_name = scene_item[-1]
+                            prm_ref = prm_cache[scene_ref_name]
+
+                            # Get HDF5 path and polarization for this scene
+                            rec = self.get_record(scene_name)
+                            h5_path = rec['path'].iloc[0]
+                            pol = rec.index.get_level_values(1)[0]
+
+                            if is_reference:
+                                prm, _, _ = self.align_ref(scene_name, debug=debug, return_slc=False)
+                                prm = prm_ref
+                                baseline_params = None
                             else:
-                                record_dict[col] = val
+                                prm, _, _ = self.align_rep(scene_name, scene_ref_name, prm_ref,
+                                                            degrees=alignment_spacing, debug=debug,
+                                                            return_slc=False, xcorr=xcorr, n_jobs=n_jobs)
+                                baseline_result = prm_ref.SAT_baseline(prm, search_half_window=_granule_half_window(prm))
+                                baseline_params = {
+                                    'baseline_start': baseline_result.get('baseline_start'),
+                                    'baseline_center': baseline_result.get('baseline_center'),
+                                    'baseline_end': baseline_result.get('baseline_end'),
+                                    'alpha_start': baseline_result.get('alpha_start'),
+                                    'alpha_center': baseline_result.get('alpha_center'),
+                                    'alpha_end': baseline_result.get('alpha_end'),
+                                    'B_offset_start': baseline_result.get('B_offset_start'),
+                                    'B_offset_center': baseline_result.get('B_offset_center'),
+                                    'B_offset_end': baseline_result.get('B_offset_end')
+                                }
 
-                        # Use chunked processing for memory efficiency with parallel chunks
-                        valid_dates.append(_transform_slc_int16_nisar_chunked(
-                            outdir=outdir, conversion_dir=conversion_dir,
-                            prm_rep=prm, prm_ref=prm_ref,
-                            scene_name=scene_name, record_dict=record_dict,
-                            epsg=scene_epsg, baseline_params=baseline_params,
-                            sc_height_params=sc_height_cache[scene_ref_name],
-                            remove_tidal_phase=remove_tidal_phase,
-                            remove_topo_phase=remove_topo_phase,
-                            h5_path=h5_path, pol=pol, frequency=self.frequency,
-                            n_jobs=n_jobs, debug=debug,
-                            reference_height=reference_height
-                        ))
-                except NoOutputGridError:
-                    # the bbox meets the footprint but not the output grid (compute_conversion_chunked): nothing is kept
-                    print(f'NOTE: {sceneId} skipped: the bbox meets its footprint but not its output grid (no valid output cell).')
-                    if os.path.isdir(outdir):
+                            # Build record dict
+                            record_dict = {}
+                            record_reset = rec.reset_index()
+                            for col in record_reset.columns:
+                                val = record_reset[col].iloc[0]
+                                if hasattr(val, 'wkt'):
+                                    record_dict[col] = val.wkt
+                                else:
+                                    record_dict[col] = val
+
+                            # Use chunked processing for memory efficiency with parallel chunks
+                            valid_dates.append(_transform_slc_int16_nisar_chunked(
+                                outdir=outdir, conversion_dir=conversion_dir,
+                                prm_rep=prm, prm_ref=prm_ref,
+                                scene_name=scene_name, record_dict=record_dict,
+                                epsg=scene_epsg, baseline_params=baseline_params,
+                                sc_height_params=sc_height_cache[scene_ref_name],
+                                remove_tidal_phase=remove_tidal_phase,
+                                remove_topo_phase=remove_topo_phase,
+                                h5_path=h5_path, pol=pol, frequency=self.frequency,
+                                n_jobs=n_jobs, debug=debug,
+                                reference_height=reference_height
+                            ))
+                    except NoOutputGridError:
+                        # the bbox meets the footprint but not the output grid (compute_conversion_chunked): nothing is kept
+                        print(f'NOTE: {sceneId} skipped: the bbox meets its footprint but not its output grid (no valid output cell).')
+                        if os.path.isdir(outdir):
+                            shutil.rmtree(outdir)
+                        return False
+                    finally:
+                        # The radar-coordinate topo and the precise transform are temporary: only the dates above read them
+                        # (a completed scene is skipped on a rerun or append, an incomplete one is removed and rebuilt with a
+                        # new topo and transform), so they are removed when they are done, and after a failure too, with
+                        # their conversion directory
+                        for temp_dir in (os.path.join(conversion_dir, 'topo'), precise_transform_dir(outdir)):
+                            if os.path.exists(temp_dir):
+                                shutil.rmtree(temp_dir)
+                        if os.path.isdir(conversion_dir) and not os.listdir(conversion_dir):
+                            os.rmdir(conversion_dir)
+
+                    # no valid output cell in any date (the radar data is NaN in the bbox): the scene is skipped, nothing is kept
+                    if not any(valid_dates):
+                        print(f'NOTE: {sceneId} skipped: no valid output cell in the bbox (its radar data is NaN there).')
                         shutil.rmtree(outdir)
-                    return False
+                        return False
+                    # Cleanup and consolidate
+                    del prm_cache
+                    self.consolidate_metadata(target, record_id=all_dates[-1][-1])
+                    return True
+
+                n_scenes = len(refreps)
+                n_dates = len(refreps[0][0]) + len(refreps[0][1]) if refreps else 1
+
+                # n_jobs of every internal step (tiles, alignment and xcorr, chunks); None or -1: all cores
+                if n_jobs is None or n_jobs == -1:
+                    n_jobs = os.cpu_count()
+                print(f'NOTE: Processing {n_scenes} scene(s), {n_dates} dates, chunks parallel with n_jobs={n_jobs}')
+                # the processing reads self.frequency: it is set for this call only, and restored when the call ends or raises
+                original_frequency = self.frequency
+                self.frequency = use_frequency
+                try:
+                    valid_scenes = []
+                    for scenes in tqdm(refreps, desc='Transforming SLC...'.ljust(25)):
+                        valid_scenes.append(process_scene_sequential(scenes, target, debug=debug))
+
+                    # the scenes with no valid output cell were skipped (each with a NOTE): when none is left, the call raises
+                    skipped = [self.sceneId(scenes[0][0][-1]) for scenes, valid in zip(refreps, valid_scenes) if not valid]
+                    if refreps and len(skipped) == len(refreps):
+                        where = f'bbox {bbox_given}' if bbox is not None else 'the output grid'
+                        raise ValueError(f'ERROR: {where} has no valid output cell in any scene: {", ".join(skipped)}.')
+                    # Consolidate zarr metadata
+                    self.consolidate_metadata(target)
                 finally:
-                    # The radar-coordinate topo and the precise transform are temporary: only the dates above read them
-                    # (a completed scene is skipped on a rerun or append, an incomplete one is removed and rebuilt with a
-                    # new topo and transform), so they are removed when they are done, and after a failure too, with
-                    # their conversion directory
-                    for temp_dir in (os.path.join(conversion_dir, 'topo'), precise_transform_dir(outdir)):
-                        if os.path.exists(temp_dir):
-                            shutil.rmtree(temp_dir)
-                    if os.path.isdir(conversion_dir) and not os.listdir(conversion_dir):
-                        os.rmdir(conversion_dir)
-
-                # no valid output cell in any date (the radar data is NaN in the bbox): the scene is skipped, nothing is kept
-                if not any(valid_dates):
-                    print(f'NOTE: {sceneId} skipped: no valid output cell in the bbox (its radar data is NaN there).')
-                    shutil.rmtree(outdir)
-                    return False
-                # Cleanup and consolidate
-                del prm_cache
-                self.consolidate_metadata(target, record_id=all_dates[-1][-1])
-                return True
-
-            n_scenes = len(refreps)
-            n_dates = len(refreps[0][0]) + len(refreps[0][1]) if refreps else 1
-
-            # n_jobs of every internal step (tiles, alignment and xcorr, chunks); None or -1: all cores
-            if n_jobs is None or n_jobs == -1:
-                n_jobs = os.cpu_count()
-            print(f'NOTE: Processing {n_scenes} scene(s), {n_dates} dates, chunks parallel with n_jobs={n_jobs}')
-            # the processing reads self.frequency: it is set for this call only, and restored when the call ends or raises
-            original_frequency = self.frequency
-            self.frequency = use_frequency
-            try:
-                valid_scenes = []
-                for scenes in tqdm(refreps, desc='Transforming SLC...'.ljust(25)):
-                    valid_scenes.append(process_scene_sequential(scenes, target, debug=debug))
-
-                # the scenes with no valid output cell were skipped (each with a NOTE): when none is left, the call raises
-                skipped = [self.sceneId(scenes[0][0][-1]) for scenes, valid in zip(refreps, valid_scenes) if not valid]
-                if refreps and len(skipped) == len(refreps):
-                    where = f'bbox {bbox_given}' if bbox is not None else 'the output grid'
-                    raise ValueError(f'ERROR: {where} has no valid output cell in any scene: {", ".join(skipped)}.')
-                # Consolidate zarr metadata
-                self.consolidate_metadata(target)
+                    self.frequency = original_frequency
+                # the idle joblib workers keep their memory: stop them, the next parallel step starts its own
+                release_workers()
             finally:
-                self.frequency = original_frequency
-            # the idle joblib workers keep their memory: stop them, the next parallel step starts its own
-            release_workers()
-        finally:
-            for var, value in thread_vars_before.items():
-                if value is None:
-                    os.environ.pop(var, None)
-                else:
-                    os.environ[var] = value
+                for var, value in thread_vars_before.items():
+                    if value is None:
+                        os.environ.pop(var, None)
+                    else:
+                        os.environ[var] = value
