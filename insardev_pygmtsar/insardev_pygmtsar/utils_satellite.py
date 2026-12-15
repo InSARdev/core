@@ -1905,8 +1905,9 @@ def radar_extent_polygon(prm, native=None):
 
 # Default closest-approach search half window (s) of satellite_baseline around the repeat scene start (t21), used only when
 # the caller gives none. The window the callers should give: Sentinel-1, half the repeat burst's duration from its PRM;
-# NISAR, half the repeat granule's duration from the granule's own metadata (user QW, 2026-10-19), not a cropped scene.
-# A closest approach outside the window means the orbits do not match the pair.
+# NISAR, half the repeat granule's duration from the granule's own metadata (user QW, 2026-10-19), not a cropped scene;
+# stripmap (Envisat, ERS, ALOS-1, ALOS-2), the whole duration of the repeat record from its PRM (the user, 2026-12-15).
+# A closest approach outside the window means the records do not overlap along track or the orbits do not match the pair.
 SEARCH_HALF_WINDOW = 1.5
 
 
@@ -1915,6 +1916,17 @@ def s1_burst_half_window(prm):
     burst, num_patches x num_valid_az / PRF / 2 (GFD U38a). The window comes from the PRM, not from a constant.
     NISAR: nisar_granule_half_window (U38b)."""
     return float(prm.get('num_patches')) * float(prm.get('num_valid_az')) / float(prm.get('PRF')) / 2.0
+
+
+def stripmap_record_half_window(prm):
+    """Closest-approach search half window (s) of satellite_baseline for a stripmap repeat PRM (Envisat, ERS, ALOS-1, ALOS-2): the
+    whole duration of the repeat record, num_patches x num_valid_az / PRF, so the closest approach of the reference start is found
+    for every pair whose records overlap along track. Stripmap scenes are not on a burst grid: the Envisat scenes of one slot are
+    shifted by up to about 10 s along track (Rosamond, track 120 slot 0693, 39-47 % overlap, measured 2026-12-15), and GMTSAR's
+    half-record window, made for satellites with precise orbital control, refuses them (the user, 2026-12-15). Records that do not
+    overlap and orbits that do not match are still refused (satellite_baseline). Sentinel-1: s1_burst_half_window; NISAR:
+    nisar_granule_half_window."""
+    return float(prm.get('num_patches')) * float(prm.get('num_valid_az')) / float(prm.get('PRF'))
 
 
 def nisar_granule_half_window(prm):
@@ -1932,12 +1944,14 @@ def _check_closest_approach(offset, at_edge, arg, search_half_window=SEARCH_HALF
     Inside the window a negative squared baseline is a rounded zero (the vertex of a self-baseline lies at the reference
     itself, -1e-9 to -3e-9 m2): the function returns 0, and the caller takes the square root of the returned value.
     search_half_window is the caller's half window in s (satellite_baseline: Sentinel-1 half the repeat burst; NISAR half
-    the repeat granule's duration from its metadata; the default SEARCH_HALF_WINDOW only when the caller gives none).
+    the repeat granule's duration from its metadata; stripmap the whole repeat record, stripmap_record_half_window; the
+    default SEARCH_HALF_WINDOW only when the caller gives none).
     The group check (Satellite.baselines) names the group and the date."""
     if at_edge or not abs(offset) <= search_half_window or np.isnan(arg):
         raise FileNotFoundError(f'the closest approach of the repeat orbit is outside its search window of '
                                 f'{search_half_window:.6g} s around the repeat scene start (offset {offset:.3f} s, squared '
-                                f'baseline {arg:.6g} m2): the orbits of the two dates do not match')
+                                f'baseline {arg:.6g} m2): the records do not overlap along track or the orbits of the two '
+                                f'dates do not match')
     return max(float(arg), 0.0)
 
 
@@ -2091,8 +2105,10 @@ def satellite_baseline(orbit_df1: "pd.DataFrame", orbit_df2: "pd.DataFrame",
         Half width in s of the closest-approach search around the repeat scene start (t21). The window is derived per
         mission: Sentinel-1, half the repeat burst's duration, num_patches_rep x num_valid_az_rep / prf_rep / 2, from the
         repeat PRM; NISAR, half the repeat granule's duration from the granule's own metadata (the zeroDopplerTime span of
-        metadata/geolocationGrid, user QW 2026-10-19), never a cropped scene's duration. Default SEARCH_HALF_WINDOW (1.5 s)
-        applies only when the caller gives none. The error (FileNotFoundError) names the window used.
+        metadata/geolocationGrid, user QW 2026-10-19), never a cropped scene's duration; stripmap (Envisat, ERS, ALOS-1,
+        ALOS-2), the whole repeat record, num_patches_rep x num_valid_az_rep / prf_rep (stripmap_record_half_window, the user
+        2026-12-15). Default SEARCH_HALF_WINDOW (1.5 s) applies only when the caller gives none. The error
+        (FileNotFoundError) names the window used.
 
     Returns
     -------
@@ -2106,8 +2122,9 @@ def satellite_baseline(orbit_df1: "pd.DataFrame", orbit_df2: "pd.DataFrame",
     ------
     FileNotFoundError
         The closest approach of the repeat orbit is outside its search window (search_half_window s either side of the
-        repeat scene start; the message gives the value used), lies on a window edge, or the squared baseline is NaN:
-        the orbits do not match the pair.
+        repeat scene start; the message gives the value used: Sentinel-1 half the repeat burst, NISAR half the repeat
+        granule, stripmap the whole repeat record), lies on a window edge, or the squared baseline is NaN: the records do
+        not overlap along track or the orbits do not match the pair.
         A negative squared baseline inside the window is a rounded zero: the baseline is 0 (a self-baseline gives 0).
     AssertionError
         A sign error of the horizontal baseline bh at the start, the centre or the end of the reference record: bh on the

@@ -187,7 +187,9 @@ class PRM_gmtsar:
             If True, print debug information. Default is False.
         search_half_window : float, optional
             Closest-approach search half window in s (see satellite_baseline). Sentinel-1 callers pass half the repeat
-            burst's duration, NISAR callers half the repeat granule's duration (nisar_granule_half_window).
+            burst's duration (s1_burst_half_window), stripmap callers (Envisat, ERS, ALOS-1, ALOS-2) the whole duration of
+            the repeat record (stripmap_record_half_window), NISAR callers half the repeat granule's duration
+            (nisar_granule_half_window).
             None: SEARCH_HALF_WINDOW (1.5 s).
 
         Returns

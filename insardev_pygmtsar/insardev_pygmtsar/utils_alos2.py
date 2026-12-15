@@ -497,8 +497,8 @@ def alos2_prm(img_path: str, led_path: str) -> dict:
     PRM parameters of an ALOS-2 IMG file.
 
     The keys of utils_nisar.nisar_prm, from the LED (radar constants, ellipsoid, look direction), the line timing (alos2_timing)
-    and the file name, without granule_duration and frequency: the closest-approach search window of an ALOS-2 repeat is half
-    the record's own duration (utils_satellite.s1_burst_half_window). The name keys 'path', 'frame', 'subswath' and
+    and the file name, without granule_duration and frequency: the closest-approach search window of an ALOS-2 repeat is the
+    whole record (utils_satellite.stripmap_record_half_window). The name keys 'path', 'frame', 'subswath' and
     'polarization' are technical PRM keys, as NISAR's 'track' and 'frame'.
 
     Parameters

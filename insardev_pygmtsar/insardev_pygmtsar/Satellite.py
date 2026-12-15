@@ -121,10 +121,13 @@ class Satellite(progressbar_joblib, datagrid):
             orbits do not solve (ValueError or IndexError of SAT_baseline) is reported as an
             ERROR and left NaN.
         FileNotFoundError
-            A closest approach of the repeat orbit outside its search window (satellite_baseline): the error
-            names the group and the date and the window used. For Sentinel-1 the window is half the duration
-            of the repeat burst (num_patches x num_valid_az / PRF / 2 of its PRM); ALOS-2 the same, half the duration of
-            the repeat record (its records hold their orbit file, the LED); Nisar: half the duration of the repeat granule (granule_duration of its PRM).
+            A closest approach of the repeat orbit outside its search window (satellite_baseline): the records
+            do not overlap along track or the orbits do not match; the error names the group and the date and
+            the window used. For Sentinel-1 the window is half the duration of the repeat burst (num_patches x
+            num_valid_az / PRF / 2 of its PRM); for the stripmap missions (Envisat, ERS, ALOS-1, ALOS-2: their
+            records hold their orbit file) the whole duration of the repeat record (num_patches x num_valid_az /
+            PRF, stripmap_record_half_window); Nisar: half the duration of the repeat granule (granule_duration of
+            its PRM).
         ValueError
             An orbit that cannot be used: a Sentinel-1 orbit file that does not cover its burst or
             holds a state vector that is not finite, or a baseline that is not finite.
@@ -132,7 +135,7 @@ class Satellite(progressbar_joblib, datagrid):
         import numpy as np
         import pandas as pd
         from tqdm.auto import tqdm
-        from .utils_satellite import s1_burst_half_window, nisar_granule_half_window
+        from .utils_satellite import s1_burst_half_window, stripmap_record_half_window, nisar_granule_half_window
 
         BPRs = pd.Series(np.nan, index=self.df.index, name='BPR')
         if 'orbit' in self.df.columns and self.df.orbit.isnull().all():
@@ -147,6 +150,9 @@ class Satellite(progressbar_joblib, datagrid):
         # and one NOTE per call (a line per group only for an error)
         todo, missing = [], []
         for group, records in self.df.groupby(level=group_level):
+            # the records in date order, so the origin below is the first date: the scene names need not sort by date (an ERS group
+            # holds ER1_ names before ER2_ ones, an ESA slot folder off-grid scenes coded with their own frame)
+            records = records.sort_values('startTime', kind='stable')
             dates = records.startTime.dt.date
             # the polarizations share the acquisition, so one record per date is enough
             firsts = records[~dates.duplicated()]
@@ -175,10 +181,16 @@ class Satellite(progressbar_joblib, datagrid):
                     # the origin is the first date and never moves: it only shifts the whole scale,
                     # so moving it would hide a defect instead of reporting one
                     origin, origin_date = names[0], name_dates[0]
-                    # Sentinel-1 and ALOS-2 (the records hold an orbit file; ALOS-2's is the LED): the closest-approach
-                    # search half window is half the repeat burst's or record's duration from its PRM, as the transform
-                    # uses it. NISAR: half the repeat granule's duration (granule_duration of its PRM).
-                    s1 = 'orbit' in records.columns
+                    # the closest-approach search half window per mission, as the transforms use it: Sentinel-1 (bursts)
+                    # half the repeat burst's duration from its PRM; the stripmap scenes with an orbit column (Envisat,
+                    # ERS, ALOS-1, ALOS-2) the whole duration of the repeat record from its PRM; the scenes without
+                    # (NISAR) half the repeat granule's duration (granule_duration of its PRM)
+                    if unit == 'bursts':
+                        half_window = s1_burst_half_window
+                    elif 'orbit' in records.columns:
+                        half_window = stripmap_record_half_window
+                    else:
+                        half_window = nisar_granule_half_window
                     origins.setdefault(origin_date, []).append(group)
                     values = {}
                     for name, date in zip(names, name_dates):
@@ -189,7 +201,7 @@ class Satellite(progressbar_joblib, datagrid):
                             # FileNotFoundError, any OSError) or any other read error raises, it is no unsolved baseline
                             prm_origin, prm_name = prm_of(origin), prm_of(name)
                             try:
-                                window = {'search_half_window': s1_burst_half_window(prm_name) if s1 else nisar_granule_half_window(prm_name)}
+                                window = {'search_half_window': half_window(prm_name)}
                                 value = float(prm_origin.SAT_baseline(prm_name, **window).get('B_perpendicular'))
                             except FileNotFoundError as e:
                                 # the repeat orbit has no closest approach inside its search window (satellite_baseline):

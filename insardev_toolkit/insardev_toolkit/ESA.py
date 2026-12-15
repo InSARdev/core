@@ -1018,15 +1018,33 @@ def _ranged(task, start, stop, sink, state):
     Every other answer is handled as on the direct route.
 
     From an origin (task['origin'], ESA.download(origin=...)) every request is the plain file <url>/<start>/<length>.bin of
-    the call's own range, answered 200 with exactly its length (a dropped transfer asks the same path again and skips the bytes
-    already read), and its HTTP 404 raises _NotInOrigin at once, never retried.
+    the call's own range, asked with no Range header and Accept-Encoding: gzip, answered 200 and decoded as it arrives
+    (HTTP.iter_body: a gzip stream cut or with data after its end fails the attempt) to exactly its length, the Content-Length
+    compared only for an uncoded answer (a dropped transfer asks the same path again and skips the bytes already read), and
+    its HTTP 404 raises _NotInOrigin at once, never retried. With task['compress'] (and no store) the
+    file is <url>/<start>/<length>.bin.gz, asked whole (no Range header, Accept-Encoding: identity), and its body is
+    decoded on arrival (zlib.decompressobj(wbits=31), HTTP._inflate): the decoded bytes are the range, the length checks
+    are made on them (its Content-Length, the compressed size, is not compared), a dropped transfer asks the same file
+    again whole and skips the decoded bytes already in the sink; a gzip error, data after the gzip member, a member cut
+    at the body's end or a decoded length other than the range's fails the attempt as a wrong length does.
+
+    With a store (task['store'], ESA.upload) the answer is kept as it is under the path that download(origin=...) asks after
+    its base, <store>/<collection>/<productId>/<start>/<length>.bin, by the file rules of HTTP.Kept: a complete stored file is
+    the range, read with no request; the bytes of its .tmp (an interrupted upload) are taken and the reads go on after them
+    (through the proxy the next request asks from there); every byte read is appended to the .tmp, renamed when the range is
+    complete. A retry through the proxy asks another path, as without a store; the stored file is the whole range under the
+    range's own path. With task['compress'] the store keeps the range as <path>.gz (HTTP.Kept(compress=True): the .tmp
+    read and resumed as above, compressed when complete; a stored .gz is the range, decoded with no request); the reads
+    stay plain.
 
     Parameters
     ----------
     task : dict
         The scene's task (_fetch_scene): url (the product's URL, or <proxy>/<collection>/<productId> through the proxy, or
         <origin>/<collection>/<productId> from an origin), proxy (optional, default False), origin (optional, default False),
-        session, retries, timeout_second, wait, debug.
+        store (optional: the folder of an upload, with collection and scene; default None), compress (optional: from an
+        origin without a store the .gz files, with a store the .gz keys; default False), session, retries, timeout_second,
+        wait, debug.
     start, stop : int
         The byte range, stop excluded.
     sink : bytearray or _Block
@@ -1034,7 +1052,8 @@ def _ranged(task, start, stop, sink, state):
     state : dict
         The scene's counters: 'gets' (requests sent), 'bytes' (bytes read), 'waited' (seconds), 'total' (the product's
         size, from Content-Range, or X-Upstream-Range through the proxy; never set from an origin). Optional: 'tick' (a
-        function called with the bytes of each network read, for the scene's byte bar).
+        function called with the bytes of each network read, for the scene's byte bar). From an origin, 'bytes' and
+        'tick' count the decoded bytes.
 
     Returns
     -------
@@ -1044,6 +1063,10 @@ def _ranged(task, start, stop, sink, state):
     ------
     _NotServed
         Every answer within the scene's wait is 202.
+    IOError
+        With a store: a stored file of another size than the range, a stored .tmp longer than it (HTTP.Kept); with
+        compress, a stored .gz whose gzip ISIZE is not the range's length modulo 2**32 or that does not decode to it, a
+        plain file found. From an origin with compress, the last attempt's gzip error or decoded length.
     _ProductError
         Through the proxy: ESA cannot serve the product (the proxy's 502 with ESA's HTTP 500).
     _NotInOrigin
@@ -1055,111 +1078,176 @@ def _ranged(task, start, stop, sink, state):
     --------
     >>> _ranged(task, 0, 65536, bytearray(), dict(gets=0, bytes=0, waited=0.0, total=None))
     """
+    import os
     import time
-    from .HTTP import attempts, final, iter_body, raise_for_status, reply, returned, send
+    import zlib
+    from .HTTP import Kept, _inflate, attempts, final, iter_body, raise_for_status, reply, returned, send
 
     session, url, proxy = task['session'], task['url'], task.get('proxy', False)
     origin = task.get('origin', False)
+    compress = task.get('compress', False)
     n = attempts(task['retries'])
     attempt, base = 0, len(sink)
     tick = state.get('tick')
-    while base + (stop - start) > len(sink):
-        offset = start + len(sink) - base
-        before = len(sink)
-        try:
-            state['gets'] += 1
-            if origin:
-                # the origin: one plain file per call, the call's own range in the path (never a partial one); a dropped
-                # transfer asks the same path again and skips the bytes already in the sink
-                target = f'{url}/{start}/{stop - start}.bin'
-                with send(session.get, target, headers={'Accept-Encoding': 'identity'}, stream=True, timeout=(30, 300),
-                          check=False) as response:
-                    if response.status_code == 404:
-                        raise _NotInOrigin(f'{target} is not in the origin (HTTP 404)')
-                    raise_for_status(response, target)
-                    if response.status_code != 200:
-                        raise IOError(f'{target}: HTTP {response.status_code} from the origin, 200 expected')
-                    length = response.headers.get('Content-Length')
-                    if length is not None and (not length.strip().isdigit() or int(length) != stop - start):
-                        raise IOError(f'{target}: Content-Length {length} from the origin, {stop - start} expected')
-                    # the bytes of a network read go to the sink when the next one arrives, the last read when the body
-                    # ends with exactly stop - start bytes: the sink is complete only for a body of the call's length
-                    received, at, held = 0, 0, b''
+    kept = None
+    if task.get('store') is not None:
+        # an upload: the range kept under the path download(origin=...) asks (with compress, as <path>.gz); a stored one is
+        # read with no request
+        kept = Kept(os.path.join(task['store'], task['collection'], task['scene'], str(start), f'{stop - start}.bin'),
+                    stop - start, url, compress=compress)
+        if kept.size:
+            data = bytearray(kept.size)
+            kept.load(memoryview(data))
+            sink += data
+            del data
+
+    def keep(piece):
+        # an upload: the bytes the sink gets appended to the stored range's .tmp, after the range's bytes already in it
+        if kept is not None and len(piece):
+            kept.append(piece, len(sink) - base)
+
+    try:
+        while base + (stop - start) > len(sink):
+            offset = start + len(sink) - base
+            before = len(sink)
+            try:
+                state['gets'] += 1
+                if origin:
+                    # the origin: one plain file per call, the call's own range in the path (never a partial one); a dropped
+                    # transfer asks the same path again and skips the bytes already in the sink
+                    # with compress (a download, no store) the range's .gz file, decoded on arrival; an upload reads plain
+                    gz = compress and kept is None
+                    target = f'{url}/{start}/{stop - start}.bin{".gz" if gz else ""}'
+                    # the plain file asked as gzip (no Range; decoded as it arrives, HTTP.iter_body), the .gz file uncoded
+                    with send(session.get, target, headers={'Accept-Encoding': 'identity' if gz else 'gzip'}, stream=True,
+                              timeout=(30, 300), check=False) as response:
+                        if response.status_code == 404:
+                            raise _NotInOrigin(f'{target} is not in the origin (HTTP 404)')
+                        raise_for_status(response, target)
+                        if response.status_code != 200:
+                            raise IOError(f'{target}: HTTP {response.status_code} from the origin, 200 expected')
+                        if gz:
+                            # the decoded bytes are the range, checked as the plain body's bytes below (its Content-Length,
+                            # the compressed size, not compared); a decoded piece goes to the sink when the next one
+                            # arrives, the last one when the gzip member ended with exactly stop - start decoded bytes
+                            decoder, decoded, at, held = zlib.decompressobj(wbits=31), 0, 0, b''
+                            for chunk in iter_body(response, min_rate=_MIN_RATE):
+                                for piece in _inflate(decoder, chunk, target):
+                                    state['bytes'] += len(piece)
+                                    if tick is not None:
+                                        tick(len(piece))
+                                    decoded += len(piece)
+                                    if decoded > stop - start:
+                                        raise IOError(f'{target}: decodes to more than {stop - start} bytes')
+                                    if len(sink) - base < at + len(held):
+                                        part = held[len(sink) - base - at:]
+                                        keep(part)
+                                        sink += part
+                                    at, held = at + len(held), piece
+                            if not decoder.eof or decoded != stop - start:
+                                raise IOError(f'{target}: decodes to {decoded} of {stop - start} bytes'
+                                              f'{"" if decoder.eof else ", its gzip member cut"}')
+                            if len(sink) - base < at + len(held):
+                                part = held[len(sink) - base - at:]
+                                keep(part)
+                                sink += part
+                            continue
+                        # the Content-Length of an uncoded answer only (a gzip answer's counts its compressed bytes)
+                        length = response.headers.get('Content-Length')
+                        identity = response.headers.get('Content-Encoding', 'identity').lower() == 'identity'
+                        if identity and length is not None and (not length.strip().isdigit() or int(length) != stop - start):
+                            raise IOError(f'{target}: Content-Length {length} from the origin, {stop - start} expected')
+                        # the decoded bytes of a network read go to the sink when the next one arrives, the last read when
+                        # the body ends with exactly stop - start decoded bytes: the sink is complete only for a body of the
+                        # call's length
+                        received, at, held = 0, 0, b''
+                        for chunk in iter_body(response, min_rate=_MIN_RATE):
+                            state['bytes'] += len(chunk)
+                            if tick is not None:
+                                tick(len(chunk))
+                            received += len(chunk)
+                            if received > stop - start:
+                                raise IOError(f'{target}: more than {stop - start} bytes from the origin')
+                            if len(sink) - base < at + len(held):
+                                piece = held[len(sink) - base - at:]
+                                keep(piece)
+                                sink += piece
+                            at, held = at + len(held), chunk
+                        if received != stop - start:
+                            raise IOError(f'{target}: {received} bytes from the origin, {stop - start} expected')
+                        if len(sink) - base < at + len(held):
+                            piece = held[len(sink) - base - at:]
+                            keep(piece)
+                            sink += piece
+                    continue
+                if proxy:
+                    # the cache proxy: the bytes still to read as one block, its offset and length in the path
+                    target, headers = f'{url}/{offset}/{stop - offset}.bin', {'Accept-Encoding': 'identity'}
+                else:
+                    target, headers = url, {'Range': f'bytes={offset}-{stop - 1}', 'Connection': 'close'}
+                with send(session.get, target, headers=headers, stream=True, timeout=(30, 300), check=False) as response:
+                    if proxy and response.status_code == 502 and response.headers.get('X-Upstream-Status') == '500':
+                        raise _ProductError(f'ESA cannot serve the product (the cache proxy answered HTTP 502 with ESA\'s HTTP 500: '
+                                            f'{reply(response)})')
+                    if response.status_code == 202:
+                        text = response.headers.get('Retry-After', '')
+                        wait = float(text) if text.strip().isdigit() else _RETRY_AFTER
+                        left = task['wait'] - state['waited']
+                        if left <= 0:
+                            raise _NotServed(f'ESA did not serve it within {task["wait"]:.0f} s of processing (HTTP 202)')
+                        wait = min(max(wait, _RETRY_MIN), left)
+                        if task['debug']:
+                            print(f'ESA processes {url}: waiting {wait:.0f} s (HTTP 202)')
+                        time.sleep(wait)
+                        state['waited'] += wait
+                        continue
+                    raise_for_status(response, url)
+                    if proxy:
+                        # the proxy answers a block as a whole resource (200), ESA's Content-Range in X-Upstream-Range
+                        if response.status_code != 200:
+                            raise IOError(f'{target}: HTTP {response.status_code} from the cache proxy, 200 expected')
+                        found = re.match(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('X-Upstream-Range', ''))
+                        if not found or int(found.group(1)) != offset or int(found.group(2)) > stop - 1:
+                            raise IOError(f'{target}: X-Upstream-Range {response.headers.get("X-Upstream-Range")!r} for bytes '
+                                          f'{offset}-{stop - 1}')
+                    else:
+                        if response.status_code != 206:
+                            raise IOError(f'{url}: HTTP {response.status_code} for a Range request, 206 expected')
+                        found = re.match(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range', ''))
+                        if not found or int(found.group(1)) != offset or int(found.group(2)) > stop - 1:
+                            raise IOError(f'{url}: Content-Range {response.headers.get("Content-Range")!r} for bytes {offset}-{stop - 1}')
+                    state['total'] = int(found.group(3))
                     for chunk in iter_body(response, min_rate=_MIN_RATE):
+                        piece = chunk[:max(0, base + (stop - start) - len(sink))]
+                        keep(piece)
+                        sink += piece
                         state['bytes'] += len(chunk)
                         if tick is not None:
                             tick(len(chunk))
-                        received += len(chunk)
-                        if received > stop - start:
-                            raise IOError(f'{target}: more than {stop - start} bytes from the origin')
-                        if len(sink) - base < at + len(held):
-                            sink += held[len(sink) - base - at:]
-                        at, held = at + len(held), chunk
-                    if received != stop - start:
-                        raise IOError(f'{target}: {received} bytes from the origin, {stop - start} expected')
-                    if len(sink) - base < at + len(held):
-                        sink += held[len(sink) - base - at:]
-                continue
-            if proxy:
-                # the cache proxy: the bytes still to read as one block, its offset and length in the path
-                target, headers = f'{url}/{offset}/{stop - offset}.bin', {'Accept-Encoding': 'identity'}
-            else:
-                target, headers = url, {'Range': f'bytes={offset}-{stop - 1}', 'Connection': 'close'}
-            with send(session.get, target, headers=headers, stream=True, timeout=(30, 300), check=False) as response:
-                if proxy and response.status_code == 502 and response.headers.get('X-Upstream-Status') == '500':
-                    raise _ProductError(f'ESA cannot serve the product (the cache proxy answered HTTP 502 with ESA\'s HTTP 500: '
-                                        f'{reply(response)})')
-                if response.status_code == 202:
-                    text = response.headers.get('Retry-After', '')
-                    wait = float(text) if text.strip().isdigit() else _RETRY_AFTER
-                    left = task['wait'] - state['waited']
-                    if left <= 0:
-                        raise _NotServed(f'ESA did not serve it within {task["wait"]:.0f} s of processing (HTTP 202)')
-                    wait = min(max(wait, _RETRY_MIN), left)
-                    if task['debug']:
-                        print(f'ESA processes {url}: waiting {wait:.0f} s (HTTP 202)')
-                    time.sleep(wait)
-                    state['waited'] += wait
-                    continue
-                raise_for_status(response, url)
-                if proxy:
-                    # the proxy answers a block as a whole resource (200), ESA's Content-Range in X-Upstream-Range
-                    if response.status_code != 200:
-                        raise IOError(f'{target}: HTTP {response.status_code} from the cache proxy, 200 expected')
-                    found = re.match(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('X-Upstream-Range', ''))
-                    if not found or int(found.group(1)) != offset or int(found.group(2)) > stop - 1:
-                        raise IOError(f'{target}: X-Upstream-Range {response.headers.get("X-Upstream-Range")!r} for bytes '
-                                      f'{offset}-{stop - 1}')
-                else:
-                    if response.status_code != 206:
-                        raise IOError(f'{url}: HTTP {response.status_code} for a Range request, 206 expected')
-                    found = re.match(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range', ''))
-                    if not found or int(found.group(1)) != offset or int(found.group(2)) > stop - 1:
-                        raise IOError(f'{url}: Content-Range {response.headers.get("Content-Range")!r} for bytes {offset}-{stop - 1}')
-                state['total'] = int(found.group(3))
-                for chunk in iter_body(response, min_rate=_MIN_RATE):
-                    sink += chunk[:max(0, base + (stop - start) - len(sink))]
-                    state['bytes'] += len(chunk)
-                    if tick is not None:
-                        tick(len(chunk))
-                if len(sink) == before:
-                    raise IOError(f'{url}: an empty body for bytes {offset}-{stop - 1}')
-        except (_NotServed, _ProductError, _NotInOrigin):
-            raise
-        except Exception as e:
-            stop_now = final(e)
-            if len(sink) > before and task['debug']:
-                # the request read bytes before it failed: not counted, the next one resumes after them
-                print(f'ESA transfer cut after {len(sink) - before} bytes for {url}: {returned(e) or e}')
-            if len(sink) <= before:
-                # an attempt without a byte
-                attempt += 1
-            if task['debug'] or stop_now or attempt == n:
-                print(f'ERROR: ESA download attempt {attempt}/{n} failed{" (not retried)" if stop_now else ""} '
-                      f'for {url}: {returned(e) or e}')
-            if stop_now or attempt == n:
+                    if len(sink) == before:
+                        raise IOError(f'{url}: an empty body for bytes {offset}-{stop - 1}')
+            except (_NotServed, _ProductError, _NotInOrigin):
                 raise
-            time.sleep(task['timeout_second'])
+            except Exception as e:
+                stop_now = final(e)
+                if len(sink) > before and task['debug']:
+                    # the request read bytes before it failed: not counted, the next one resumes after them
+                    print(f'ESA transfer cut after {len(sink) - before} bytes for {url}: {returned(e) or e}')
+                if len(sink) <= before:
+                    # an attempt without a byte
+                    attempt += 1
+                if task['debug'] or stop_now or attempt == n:
+                    print(f'ERROR: ESA download attempt {attempt}/{n} failed{" (not retried)" if stop_now else ""} '
+                          f'for {url}: {returned(e) or e}')
+                if stop_now or attempt == n:
+                    raise
+                time.sleep(task['timeout_second'])
+    finally:
+        if kept is not None:
+            kept.close()
+    if kept is not None:
+        # the range complete: its .tmp becomes the stored answer
+        kept.finish()
 
 
 def _precheck(task, session, cache):
@@ -1258,7 +1346,12 @@ def _fetch_scene(task):
     cropped. A served scene that holds less of the bbox than min_pixels lines or range samples (utils_envisat.bbox_extent of
     the bbox clipped to the served product) is not stored: no record is read after the header. From an origin
     (task['origin']) the same ranges are read as the plain files of the cache proxy's paths, the product's size taken from
-    its header's TOT_SIZE, and a range the origin does not hold ends the scene as 'not_in_origin'.
+    its header's TOT_SIZE, and a range the origin does not hold ends the scene as 'not_in_origin'; with task['compress']
+    each range is its .gz file, decoded on arrival (_ranged). With a store
+    (task['store'], ESA.upload) every read is made as from an origin (the header reads of the origin, the product's size
+    from TOT_SIZE when no answer served it, the orbit, the window, the records i and j, every block) and kept in the store
+    by _ranged; no crop file, folder, crop header or orbit dataset is made, the blocks are read and dropped, and the scene
+    is 'stored' when every read is stored (file: the folder <store>/<collection>/<productId> of its answers).
 
     Parameters
     ----------
@@ -1266,7 +1359,8 @@ def _fetch_scene(task):
         scene (the productId), satellite, url, proxy (optional: True reads every range through the cache proxy, url then
         <proxy>/<collection>/<productId>, and session a plain one with no sign-in; _ranged), origin (optional: True reads
         every range from the origin of ESA.download, url then <origin>/<collection>/<productId>, session a plain one with
-        no sign-in; _ranged), path (the file), bbox (or None),
+        no sign-in; _ranged), store (optional: the folder of ESA.upload, with collection; _ranged), compress (optional:
+        from an origin the .gz files, with a store the .gz keys; _ranged; default False), path (the file), bbox (or None),
         session, retries, timeout_second, wait (seconds of 202 processing accepted), min_pixels (the smallest overlap of the
         bbox and the served scene stored, lines and range samples: _MIN_CROP_PIXELS), debug, position (optional: the tqdm
         position of the scene's byte bar, its index modulo the parallel scenes plus 1 in a parallel download; default None).
@@ -1304,8 +1398,9 @@ def _fetch_scene(task):
                 header = utils_envisat.read_header(bytes(head))
                 break
             except ValueError:
-                # a header longer than the bytes read: read it again, twice as long (at most 4 MB)
-                if task.get('origin'):
+                # a header longer than the bytes read: read it again, twice as long (at most 4 MB); an upload makes the
+                # reads of an origin
+                if task.get('origin') or task.get('store') is not None:
                     # an origin serves no total: the products are far larger than 4 MB, the same requests as the proxy's
                     if size >= (4 << 20):
                         raise
@@ -1315,8 +1410,9 @@ def _fetch_scene(task):
                     raise
                 size = min(2 * size, state['total'])
         out['served'] = header['mph'].get('PRODUCT')
-        if task.get('origin'):
+        if task.get('origin') or (task.get('store') is not None and state['total'] is None):
             # the product's size from its header: the check against a served total is the proxy and direct routes' only
+            # (an upload whose header reads were all stored has no served total)
             state['total'] = header['mph']['TOT_SIZE']
         if header['mph']['TOT_SIZE'] != state['total']:
             raise IOError(f'{task["url"]}: TOT_SIZE {header["mph"]["TOT_SIZE"]} of {out["served"]} is not the served '
@@ -1354,21 +1450,30 @@ def _fetch_scene(task):
         if j > i:
             last = bytearray()
             _ranged(task, stop - size, stop, last, state)
-        crop_head = utils_envisat.crop_header(bytes(head[:header['size']]), i, j, bytes(first), bytes(last), orbit)
-        crop_tail = utils_envisat.crop_orbit(orbit)
+        store = task.get('store')
+        if store is None:
+            crop_head = utils_envisat.crop_header(bytes(head[:header['size']]), i, j, bytes(first), bytes(last), orbit)
+            crop_tail = utils_envisat.crop_orbit(orbit)
         records = stop - start
         # the records per block
         step = max(1, _BLOCK_BYTES // size)
-        os.makedirs(os.path.dirname(task['path']), exist_ok=True)
+        if store is None:
+            os.makedirs(os.path.dirname(task['path']), exist_ok=True)
 
         def write(tmp):
-            # a stale temporary file is overwritten
+            # a stale temporary file is overwritten; tmp None (an upload): the blocks are read, no file
             buffer = bytearray(min(step * size, records))
             code = os.path.splitext(os.path.basename(task['path']))[0]
             with tqdm(total=records, unit='B', unit_scale=True, desc=code, position=task.get('position'), leave=True,
                       dynamic_ncols=False, ncols=80, mininterval=0.3, smoothing=0) as bar:
                 state['tick'] = bar.update
                 try:
+                    if tmp is None:
+                        # every block read as by a download, kept in the store by _ranged, its bytes dropped
+                        for a in range(start, stop, step * size):
+                            block = _Block(buffer, min(step * size, stop - a))
+                            _ranged(task, a, a + block.size, block, state)
+                        return
                     with open(tmp, 'wb') as f:
                         f.write(crop_head)
                         for a in range(start, stop, step * size):
@@ -1391,6 +1496,14 @@ def _fetch_scene(task):
             if (written_first, written_last) != (bytes(first), bytes(last)):
                 raise IOError(f'{task["url"]}: the records of lines {i + 1} and {j + 1} differ between two reads')
 
+        if store is not None:
+            # an upload: every read stored, no file
+            write(None)
+            out.update(status='stored', file=os.path.join(store, task['collection'], task['scene']))
+            seconds = time.monotonic() - t0
+            tqdm.write(f'ESA scene {task["scene"]}: stored, {state["bytes"] / 1e6:.1f} MB read in {seconds / 60:.1f} min, '
+                       f'{state["bytes"] / 1e6 / max(seconds, 1e-9):.2f} MB/s')
+            return out
         write_atomic(task['path'], write)
         out.update(status='stored', file=task['path'])
         seconds = time.monotonic() - t0
@@ -1588,7 +1701,7 @@ class ESA(progressbar_joblib):
         return path if _complete(path) is not None else None
 
     def download(self, basedir, scenes, bbox=None, session=None, n_jobs=None, joblib_backend='loky', skip_exist=True,
-                 retries=30, timeout_second=3, debug=False, origin=None):
+                 retries=30, timeout_second=3, debug=False, origin=None, compress=False, *, _store=None):
         """
         Download Envisat and ERS scenes from the ESA (A)SAR Online Dissemination service, cropped to a bbox, with the precise
         orbit embedded.
@@ -1718,6 +1831,16 @@ class ESA(progressbar_joblib):
             as without it. A scene the origin does not hold (HTTP 404) is not stored, as 'not_in_origin', with no ESA request;
             another call without origin downloads such scenes from ESA, skip_exist skipping the stored ones. Not with a
             session. None reads from the cache proxy or ESA as above. Default None.
+        compress : bool, optional
+            True reads the origin's compressed files (as ESA.upload(..., compress=True) stores them): every product read
+            is the file <origin>/<collection>/<productId>/<offset>/<length>.bin.gz, asked whole (no Range header,
+            Accept-Encoding: identity) and decoded on arrival (gzip); the decoded bytes are the answer, of exactly its
+            length (a gzip error, data after the gzip member or another decoded length fails the attempt, retried as a
+            dropped transfer: a cut transfer is asked again whole and its decoded bytes already read are skipped). The
+            byte bar counts the decoded bytes. Needs origin. Default False.
+        _store : str or None, optional
+            Internal, the store mode of ESA.upload (not for a direct call): the folder every product answer is kept in
+            under its request path, no file written. Default None.
 
         Returns
         -------
@@ -1728,8 +1851,8 @@ class ESA(progressbar_joblib):
         ------
         ValueError
             Before any request: no scene, a malformed sceneName or code, a row's code of another satellite or date, one scene
-            given with two codes, a malformed bbox, or an origin with another scheme than http or https or together with a
-            session. Before any product request: a code or productId
+            given with two codes, a malformed bbox, an origin with another scheme than http or https or together with a
+            session, or compress=True without origin. Before any product request: a code or productId
             that no row of the scene index holds (after the index reads); a bbox under 512 x 512 radar pixels on a scene to
             request (after the precise-orbit checks). A refused sign-in (with an account).
 
@@ -1746,6 +1869,8 @@ class ESA(progressbar_joblib):
         >>> esa.download('data', ESA.search(geometry=AOI, startTime='2008-01-01', stopTime='2008-12-31'), bbox=AOI.bounds)
         >>> # the same rows read from an origin that holds the cache proxy's requests
         >>> esa.download('data', rows, bbox=AOI.bounds, origin='https://esar-cache-r2.insar.dev')
+        >>> # the same rows read from an origin that holds the compressed answers of ESA.upload(..., compress=True)
+        >>> esa.download('data', rows, bbox=AOI.bounds, origin='https://esar-cache-r2.insar.dev', compress=True)
         """
         import time
         import joblib
@@ -1753,6 +1878,10 @@ class ESA(progressbar_joblib):
         from tqdm.auto import tqdm
         from .HTTP import attempts, download_jobs
         from .utils_pool import release_workers
+
+        # _store (private, used by ESA.upload): a folder that receives every product answer of the reads below under the
+        # path download(origin=...) asks, and no file; every scene is requested (no skip-exist check), through the cache
+        # proxy or the origin, with no ESA session and no account
 
         # every check before any request or folder
         attempts(retries)
@@ -1788,6 +1917,11 @@ class ESA(progressbar_joblib):
             if code['prefix'] != _PREFIX[info['platform']] or code['date'] != f'{info["start"]:%Y%m%d}':
                 raise ValueError(f'ESA scene {scene}: its code {item["code"]} names another satellite or date.')
         bbox = _bbox(bbox)
+        if _store is not None:
+            # upload: the cache proxy or the origin, never an ESA session; every scene requested, whatever skip_exist is
+            if session is not None:
+                raise ValueError('ESA upload reads through the cache proxy or an origin, with no ESA session.')
+            skip_exist = False
         if origin is not None:
             # 'https://host[/prefix]' or a bare host (https:// added), with no trailing '/'
             text = origin.strip().rstrip('/') if isinstance(origin, str) else ''
@@ -1798,6 +1932,9 @@ class ESA(progressbar_joblib):
             if session is not None:
                 raise ValueError('ESA origin and session cannot be given together.')
             origin = text
+        if compress and origin is None and _store is None:
+            # the compressed answers are the files of an origin (an upload with compress reads plain answers, stores .gz)
+            raise ValueError('ESA compress reads .gz files from an origin: give origin.')
         jobs = download_jobs(_JOBS if n_jobs is None else n_jobs)
 
         # the rows of the scenes: as given, or from the scene index; a code whose file exists needs no read
@@ -1834,8 +1971,9 @@ class ESA(progressbar_joblib):
         pending = [scene for scene in order if not (skip_exist and ESA._existing(basedir, rows[scene]['code']) is not None)]
         if not pending:
             return None
-        # no account and no session: every product read goes through the cache proxy, with no sign-in
-        proxy = session is None and not (self.username and self.password)
+        # no account and no session: every product read goes through the cache proxy, with no sign-in (an upload always
+        # does, whatever the account)
+        proxy = session is None and (_store is not None or not (self.username and self.password))
         if origin is not None:
             # an origin: every product read from it, with no sign-in and no account
             proxy = False
@@ -1862,9 +2000,12 @@ class ESA(progressbar_joblib):
                               path=ESA._path(basedir, row['code']), bbox=bbox, retries=retries, timeout_second=timeout_second,
                               wait=_PROCESSING_WAIT, min_pixels=_MIN_CROP_PIXELS, debug=debug, begin=begins[scene], end=ends[scene],
                               footprint=geometry if getattr(geometry, 'is_empty', True) is False else None,
-                              swath=ESA._parse_code(row['code'])['swath']))
+                              swath=ESA._parse_code(row['code'])['swath'], compress=bool(compress)))
             if origin is not None:
                 tasks[-1].update(url=f'{origin}/{info["collection"]}/{scene}', origin=True)
+            if _store is not None:
+                # an upload: every read kept in the store, no file (_fetch_scene, _ranged)
+                tasks[-1]['store'] = _store
             if not (isinstance(start, str) and start):
                 tasks[-1]['begin_late'] = 1.0
 
@@ -1966,6 +2107,68 @@ class ESA(progressbar_joblib):
         if not stored:
             return None
         return pd.DataFrame(stored, columns=['sceneName', 'code', 'file'])
+
+    def upload(self, basedir, scenes, bbox=None, n_jobs=None, joblib_backend='loky', retries=30, timeout_second=3, debug=False,
+               origin=None, compress=False):
+        """
+        Store every answer of the product reads ESA.download makes, as it is, without producing local scenes.
+
+        upload() makes the product reads of download(origin=...) for the same scenes and bbox, with download()'s own code
+        (the same scene index reads, checks before the request, header reads, precise orbit, line window of the bbox, records
+        and blocks), and stores each answer as it is under basedir/<collection>/<productId>/<offset>/<length>.bin, the path
+        that download(origin=...) asks after its base: the header, the first and last records of the bbox's lines and
+        every block of the records. It writes no product: no scene folder, no crop file, no rewritten header, no orbit
+        dataset (the scene index and the orbits are read from ersorbits.insar.dev as by download, not stored). The file name
+        is the only state: <key>.tmp is an incomplete answer, <key> a complete one, written to <key>.tmp and renamed when
+        complete; a complete key is never requested again (a repeated call over a complete folder makes no product
+        request), and a cut transfer is continued from the bytes of its .tmp (through the cache proxy the next request asks
+        from there). Every scene is requested (there is no skip_exist).
+
+        It reads through the cache proxy esar-cache-esa.insar.dev with no account (ESA(username, password) is not used),
+        or from origin; a session is refused (ValueError). The folder can be copied to R2 as it is, and read by
+        ESA().download(..., origin=<its base URL>), which then makes the same requests and gets the same answers.
+
+        With compress=True each answer is read and kept as above (its bytes in <key>.tmp, a cut transfer continued from
+        them) and, when complete, compressed (gzip level 6, mtime 0 and no file name in its header: the same answer gives
+        the same bytes) to <key>.gz.tmp, renamed to <key>.gz, and the .tmp removed: the stored keys are <key>.gz and no
+        <key> is written (HTTP.Kept). A stored <key>.gz is complete (no request; its gzip ISIZE must be the answer's length
+        modulo 2**32), a <key>.gz.tmp found is made again from the .tmp, and a plain <key> found raises IOError (the scene
+        fails). The reads stay plain (the cache proxy, or an origin's plain files). The folder is read by
+        ESA().download(..., origin=<its base URL>, compress=True).
+
+        Parameters
+        ----------
+        basedir : str
+            The folder of the stored answers.
+        scenes, bbox, n_jobs, joblib_backend
+            As for ESA.download.
+        retries, timeout_second, debug, origin
+            As for ESA.download (origin: its plain files; reading an origin's .gz files is not supported here).
+        compress : bool, optional
+            Store each answer as <key>.gz, as above. Default False.
+
+        Returns
+        -------
+        pandas.DataFrame or None
+            The scenes whose answers are all stored (sceneName, code, file: the folder <basedir>/<collection>/<productId>
+            of their answers), or None when none is.
+
+        Raises
+        ------
+        ValueError
+            As ESA.download, before any request.
+
+        Examples
+        --------
+        >>> esa = ESA()
+        >>> esa.upload('chunks', rows, bbox=AOI.bounds)
+        >>> # later, the folder copied to R2 as it is
+        >>> esa.download('data', rows, bbox=AOI.bounds, origin='https://esar-cache-r2.insar.dev')
+        >>> # the answers stored compressed, read back by download(..., compress=True)
+        >>> esa.upload('chunks_gz', rows, bbox=AOI.bounds, compress=True)
+        """
+        return self.download(basedir, scenes, bbox=bbox, n_jobs=n_jobs, joblib_backend=joblib_backend, retries=retries,
+                             timeout_second=timeout_second, debug=debug, origin=origin, compress=compress, _store=basedir)
 
     @staticmethod
     def search(geometry, startTime=None, stopTime=None, flightDirection=None, platform='ENVISAT', polarization=None, swath=None):

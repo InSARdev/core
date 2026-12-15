@@ -58,8 +58,8 @@ class Alos1_transform(Stripmap_transform, Alos1_align):
         covers the reference image's own lines. The SLC is demodulated about the date's centroid for the interpolation
         (_doppler_centroid). The polarizations of a date share ONE alignment, defined by HH (geometry, xcorr, tide): HV (and
         VH, VV of a PLR date) is resampled on it, all in one pass over the date's chunks. The closest-approach search of the
-        baselines uses half the record's own duration (a crop does not carry its scene's duration; decision D3), as a
-        Sentinel-1 burst.
+        baselines spans the whole duration of the repeat record (a crop does not carry its scene's duration; decision
+        D3), so every pair whose records overlap along track is solved (utils_satellite.stripmap_record_half_window).
 
         Parameters
         ----------

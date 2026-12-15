@@ -8,8 +8,8 @@
 # See the LICENSE file in the insardev_pygmtsar directory for license terms.
 # ----------------------------------------------------------------------------
 from .Stripmap_align import Stripmap_align
-# the half window of the closest-approach search: half the record's own duration (decision D3), as a Sentinel-1 burst
-from .utils_satellite import s1_burst_half_window as _record_half_window
+# the half window of the closest-approach search: the whole duration of the repeat record (the user, 2026-12-15)
+from .utils_satellite import stripmap_record_half_window as _record_half_window
 # the split of an output chunk into blocks by the radar box of their pixels (shared with insardev_ecef)
 from insardev_toolkit.utils_chunks import radar_boxes as _radar_boxes
 from insardev_toolkit.utils_pool import release_workers
@@ -795,8 +795,9 @@ class Stripmap_transform(Stripmap_align):
 
         The polarizations of a date share ONE alignment: the co-pol (HH or VV) defines the date's alignment (geometry, xcorr,
         tide) and the cross-pol (HV or VH) is resampled on it, both in one pass over the date's chunks. A cross-pol without its
-        co-pol on that date forms its own group and aligns itself. The closest-approach search of the baselines uses half the
-        record's own duration (a crop does not carry its scene's duration; decision D3), as a Sentinel-1 burst.
+        co-pol on that date forms its own group and aligns itself. The closest-approach search of the baselines spans the
+        whole duration of the repeat record (a crop does not carry its scene's duration; decision D3), so every pair whose
+        records overlap along track is solved (utils_satellite.stripmap_record_half_window).
 
         What cannot be used is skipped with a NOTE, as Sentinel-1 skips a burst (scene and crop footprints vary between
         dates): a scene whose reference misses the bbox (its footprint or its output grid) is skipped; a repeat date too

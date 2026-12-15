@@ -63,8 +63,8 @@ class Esa_transform(Stripmap_transform, Esa_align):
         has none. The per-date azimuth offsets of the image against its zero-Doppler geometry, measured at -2.78 .. +0.18
         line between Envisat dates and up to 18.4 lines between ERS dates, are absorbed by the rank-1 xcorr shift. The stack
         attribute 'mission' is the record's own (ENVISAT, ERS-1 or ERS-2). The closest-approach search of
-        the baselines uses half the record's own duration (a crop does not carry its scene's duration; decision D3), as a
-        Sentinel-1 burst.
+        the baselines spans the whole duration of the repeat record (a crop does not carry its scene's duration; decision
+        D3), so every pair whose records overlap along track is solved (utils_satellite.stripmap_record_half_window).
 
         What cannot be used is skipped with a NOTE, as Sentinel-1 skips a burst (scene and crop footprints vary between
         dates): a scene whose reference misses the bbox (its footprint or its output grid) is skipped; a repeat date too

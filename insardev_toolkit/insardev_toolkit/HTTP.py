@@ -482,6 +482,13 @@ def iter_body(response, min_rate='100KB', min_rate_window: float = 60, progress=
     server that stays silent before it, as a proxy does while it fetches the data upstream, is bounded by the read
     timeout of the request. A transfer that keeps the minimum rate is never cut, however long it takes.
 
+    The body is decoded as it arrives. An answer with Content-Encoding: gzip is read as sent and decoded here
+    (zlib.decompressobj(wbits=31), _inflate): urllib3's own decoder ends a cut gzip stream without an error, so a body
+    cut where its framing does not show it (an answer ended by the server's close) would look complete; here the gzip
+    member must end at the body's end, with no data after it, else IOError. Other encodings are decoded by urllib3,
+    and only an uncoded body (no Content-Encoding, or identity) is compared with its Content-Length. The rate, progress
+    and the chunks yielded count the decoded bytes.
+
     Parameters
     ----------
     response : requests.Response
@@ -492,12 +499,12 @@ def iter_body(response, min_rate='100KB', min_rate_window: float = 60, progress=
     min_rate_window : float, optional
         Seconds over which the rate is measured. Default 60.
     progress : callable, optional
-        Called with the byte count of every network read, such as the update of a progress bar.
+        Called with the decoded byte count of every network read, such as the update of a progress bar.
 
     Yields
     ------
     bytes
-        The next part of the body, transparently decoded.
+        The next part of the body, decoded.
 
     Raises
     ------
@@ -508,9 +515,12 @@ def iter_body(response, min_rate='100KB', min_rate_window: float = 60, progress=
         a read timeout as requests.ConnectionError, a broken transfer, also a body that ends before its
         Content-Length, as requests.ChunkedEncodingError.
     IOError
-        A body shorter than its Content-Length that the read did not report.
+        A body shorter than its Content-Length that the read did not report. A gzip answer whose gzip member has not
+        ended at the body's end ('truncated body: the gzip stream ended before its end'), with data after its end
+        ('gzip body: data after the end of the gzip member') or a gzip error ('gzip body: gzip error: ...').
     """
     import time
+    import zlib
     from urllib3.exceptions import DecodeError, ProtocolError, ReadTimeoutError, SSLError
 
     if isinstance(min_rate, str):
@@ -521,19 +531,33 @@ def iter_body(response, min_rate='100KB', min_rate_window: float = 60, progress=
     # read1() returns what one network read brings, up to 64 KB, so the rate check never waits for
     # more; urllib3 before 2.0 has no read1() and its read() waits for the whole 64 KB
     read1 = getattr(response.raw, 'read1', None)
-    while True:
-        try:
-            chunk = read1(64 * 1024, decode_content=True) if read1 else response.raw.read(64 * 1024, decode_content=True)
-        except ProtocolError as e:
-            raise requests.exceptions.ChunkedEncodingError(e)
-        except DecodeError as e:
-            raise requests.exceptions.ContentDecodingError(e)
-        except ReadTimeoutError as e:
-            raise requests.exceptions.ConnectionError(e)
-        except SSLError as e:
-            raise requests.exceptions.SSLError(e)
-        if not chunk:
-            break
+    # a gzip answer is read as sent and decoded here: urllib3's decoder ends a cut gzip stream without an error (it never
+    # checks the member's end), so a body cut where its framing does not show it (a close-delimited answer) would look whole
+    gzipped = response.headers.get('Content-Encoding', 'identity').strip().lower() in ('gzip', 'x-gzip')
+    decoder = zlib.decompressobj(wbits=31) if gzipped else None
+
+    def reads():
+        # the decoded bytes of every network read
+        while True:
+            try:
+                chunk = (read1(64 * 1024, decode_content=not gzipped) if read1
+                         else response.raw.read(64 * 1024, decode_content=not gzipped))
+            except ProtocolError as e:
+                raise requests.exceptions.ChunkedEncodingError(e)
+            except DecodeError as e:
+                raise requests.exceptions.ContentDecodingError(e)
+            except ReadTimeoutError as e:
+                raise requests.exceptions.ConnectionError(e)
+            except SSLError as e:
+                raise requests.exceptions.SSLError(e)
+            if not chunk:
+                return
+            if decoder is None:
+                yield chunk
+            else:
+                yield from _inflate(decoder, chunk, 'gzip body')
+
+    for chunk in reads():
         size += len(chunk)
         yield chunk
         if progress is not None:
@@ -549,7 +573,10 @@ def iter_body(response, min_rate='100KB', min_rate_window: float = 60, progress=
             if rate < min_rate:
                 raise TimeoutError(f'transfer rate {rate / 1000:.1f} KB/s is below {min_rate / 1000:.0f} KB/s')
             window_t, window_n = now, 0
-    # a transparently decoded body has another length than the one announced
+    if decoder is not None and not decoder.eof:
+        # the body ended inside its gzip member: cut (the data after its end raised in _inflate)
+        raise IOError('truncated body: the gzip stream ended before its end')
+    # a decoded body has another length than the one announced
     encoding = response.headers.get('Content-Encoding', 'identity').lower()
     expected = response.headers.get('Content-Length')
     if expected is not None and encoding == 'identity' and size != int(expected):
@@ -667,8 +694,292 @@ def range_served(response, first, last, what):
     raise IOError(f'{what}: HTTP {response.status_code} for bytes {first}-{last}, 206 expected')
 
 
+def _inflate(decoder, data, what):
+    """
+    The decoded bytes of the next part of a gzip member, fed to decoder (zlib.decompressobj(wbits=31)), at most 1 MiB at a
+    time (a highly compressed part is never decoded whole in memory). Data after the end of the member, here or in a later
+    part, and a gzip error raise IOError; whether the member is complete is the caller's check at its end (decoder.eof).
+
+    Parameters
+    ----------
+    decoder : zlib.Decompress
+        The decoder of the member, zlib.decompressobj(wbits=31).
+    data : bytes-like
+        The next compressed bytes.
+    what : str
+        The name of the read in the errors, such as 'download of <url>'.
+
+    Yields
+    ------
+    bytes
+        The next decoded bytes.
+
+    Raises
+    ------
+    IOError
+        Data after the end of the gzip member, a gzip error.
+
+    Examples
+    --------
+    >>> b''.join(_inflate(zlib.decompressobj(wbits=31), gzip.compress(b'abcd', mtime=0), 'read of abcd'))
+    b'abcd'
+    """
+    import zlib
+    limit = 1 << 20
+    while True:
+        if decoder.eof:
+            if data or decoder.unused_data:
+                raise IOError(f'{what}: data after the end of the gzip member')
+            return
+        try:
+            out = decoder.decompress(data, limit)
+        except zlib.error as e:
+            raise IOError(f'{what}: gzip error: {e}') from e
+        data = decoder.unconsumed_tail
+        if out:
+            yield out
+        # an output of exactly the limit may leave decoded bytes in the decoder: asked again with no input
+        if not data and len(out) < limit:
+            if decoder.eof and decoder.unused_data:
+                raise IOError(f'{what}: data after the end of the gzip member')
+            return
+
+
+class Kept:
+    """
+    The file of one answer kept as it is under its request path (the store of an upload): the one implementation of the
+    store's file rules, used by resumed(keep=) and by ESA's _ranged with a store. The file name is the only state: a file of
+    exactly total bytes at keep is the complete answer, read with no request; a file of another size raises IOError (the
+    store holds another answer under this path). keep + '.tmp' holds the bytes of an interrupted read: they are loaded
+    (load()) and the read goes on after them; a .tmp longer than total raises IOError. Every chunk read is appended to the
+    .tmp (created with its folders at the first byte) and flushed (append()), so the .tmp holds exactly the bytes kept:
+    when bytes are dropped it is cut back to them (cut()). When the read is complete the .tmp is closed (close()) and then
+    renamed to keep (finish(), os.replace; never an open file renamed).
+
+    With compress=True the stored answer is keep + '.gz' (gzip, level 6, mtime 0 and no file name in its header, so the
+    same answer gives the same bytes), and no keep is written. A stored .gz is the complete answer, read with no request:
+    its gzip trailer's ISIZE (its last 4 bytes, little-endian) must equal total modulo 2**32, else IOError (the store holds
+    another answer under this path); load() decodes it whole, and a decoded length other than total, a gzip error or data
+    after the gzip member raises IOError. A plain keep found raises IOError (the store holds the plain form). A
+    keep + '.gz.tmp' found (a cut compression) is removed, and the .gz is made again from the .tmp; a .tmp found beside a
+    complete .gz (a stop between its rename and the removal of the .tmp) is removed. The .tmp is read,
+    resumed and cut as without compress; finish() compresses the closed .tmp to keep + '.gz.tmp' in blocks (the answer
+    never held twice), closes it, renames it to keep + '.gz' (os.replace) and then removes the .tmp.
+
+    Parameters
+    ----------
+    keep : str
+        The path of the stored answer.
+    total : int
+        The bytes of the answer, at least 1.
+    what : str
+        The name of the read in the errors, such as 'download of <url>'.
+    compress : bool, optional
+        Store the answer as keep + '.gz', as above. Default False.
+
+    Attributes
+    ----------
+    size : int
+        The bytes stored: total for the complete answer, the size of the .tmp, or 0.
+    complete : bool
+        Whether keep (with compress, keep + '.gz') holds the complete answer.
+    stored : str
+        The path of the complete answer: keep, or keep + '.gz' with compress.
+
+    Raises
+    ------
+    IOError
+        A stored file of another size than total, a stored .tmp longer than total; with compress, a stored .gz whose ISIZE
+        is not total modulo 2**32, and a plain keep found.
+
+    Examples
+    --------
+    >>> kept = Kept('store/G/0/16.bin', 16, 'download of url')
+    >>> kept.size, kept.complete
+    (0, False)
+    >>> kept = Kept('store/G/0/16.bin', 16, 'download of url', compress=True)
+    """
+
+    def __init__(self, keep, total, what, compress=False):
+        self.keep, self.total, self.what, self.tmp = keep, total, what, keep + '.tmp'
+        self.handle, self.part, self.complete = None, False, False
+        self.compress = compress
+        self.stored = keep + '.gz' if compress else keep
+        if compress:
+            if os.path.exists(keep):
+                raise IOError(f'{what}: the store holds the plain file {keep}, a compressed {self.stored} expected')
+            if os.path.exists(keep + '.gz.tmp'):
+                # a cut compression: made again from the .tmp
+                os.remove(keep + '.gz.tmp')
+        if compress and os.path.exists(self.stored):
+            with open(self.stored, 'rb') as f:
+                length = f.seek(0, os.SEEK_END)
+                isize = None
+                if length >= 18:
+                    # the gzip trailer (18 bytes at least in a member): CRC32, then ISIZE, the decoded length
+                    # modulo 2**32, little-endian
+                    f.seek(length - 4)
+                    isize = int.from_bytes(f.read(4), 'little')
+            if isize is None:
+                raise IOError(f'{what}: the stored file {self.stored} holds {length} bytes, no gzip member')
+            if isize != total % 2**32:
+                raise IOError(f'{what}: the stored file {self.stored} holds an answer of {isize} (mod 2**32) bytes, '
+                              f'{total} expected')
+            if os.path.exists(self.tmp):
+                # a stop between the rename of the .gz and the removal of the .tmp: the .gz is the answer
+                os.remove(self.tmp)
+            self.size, self.complete = total, True
+        elif os.path.exists(self.stored):
+            size = os.path.getsize(keep)
+            if size != total:
+                raise IOError(f'{what}: the stored file {keep} holds {size} bytes, {total} expected')
+            self.size, self.complete = total, True
+        elif os.path.exists(self.tmp):
+            size = os.path.getsize(self.tmp)
+            if size > total:
+                raise IOError(f'{what}: the stored part {self.tmp} holds {size} bytes, more than the {total} expected')
+            self.size, self.part = size, True
+        else:
+            self.size = 0
+
+    def load(self, view):
+        """
+        Read the stored bytes into view (a writable buffer of at least size bytes): the complete answer, or the bytes of
+        the .tmp, which is then opened for the bytes that follow them. With compress the complete answer is the .gz,
+        decoded in blocks.
+
+        Parameters
+        ----------
+        view : writable buffer
+            The buffer of the bytes, at least size bytes.
+
+        Returns
+        -------
+        int
+            The bytes read, size.
+
+        Raises
+        ------
+        IOError
+            A stored file that gives fewer bytes than size; with compress, a .gz that decodes to another length than
+            total, a gzip error, data after the gzip member.
+
+        Examples
+        --------
+        >>> done = kept.load(memoryview(bytearray(16)))
+        """
+        if self.complete and self.compress:
+            import zlib
+            decoder, got = zlib.decompressobj(wbits=31), 0
+            with open(self.stored, 'rb') as f:
+                while block := f.read(1 << 20):
+                    for piece in _inflate(decoder, block, f'{self.what}: the stored file {self.stored}'):
+                        if got + len(piece) > self.total:
+                            raise IOError(f'{self.what}: the stored file {self.stored} decodes to more than '
+                                          f'{self.total} bytes')
+                        view[got:got + len(piece)] = piece
+                        got += len(piece)
+            if not decoder.eof or got != self.total:
+                raise IOError(f'{self.what}: the stored file {self.stored} decodes to {got} of {self.total} bytes'
+                              f'{"" if decoder.eof else ", its gzip member cut"}')
+            return got
+        if self.complete:
+            with open(self.keep, 'rb') as f:
+                got = f.readinto(view[:self.total])
+            if got != self.total:
+                raise IOError(f'{self.what}: the stored file {self.keep} gave {got} of {self.total} bytes')
+            return got
+        if not self.part:
+            return 0
+        with open(self.tmp, 'rb') as f:
+            done = f.readinto(view[:self.size])
+        if done != self.size:
+            raise IOError(f'{self.what}: the stored part {self.tmp} gave {done} of {self.size} bytes')
+        self.handle = open(self.tmp, 'r+b')
+        self.handle.seek(done)
+        return done
+
+    def cut(self, done):
+        """
+        Cut the .tmp back to the done bytes kept, when bytes were dropped.
+
+        Parameters
+        ----------
+        done : int
+            The bytes kept.
+
+        Examples
+        --------
+        >>> kept.cut(0)
+        """
+        if self.handle is not None and self.handle.tell() != done:
+            self.handle.seek(done)
+            self.handle.truncate()
+            self.handle.flush()
+
+    def append(self, chunk, done):
+        """
+        Append a chunk read after the done bytes kept to the .tmp (created with its folders at the first byte), flushed.
+
+        Parameters
+        ----------
+        chunk : bytes-like
+            The bytes read.
+        done : int
+            The bytes kept before the chunk.
+
+        Examples
+        --------
+        >>> kept.append(b'abcd', 0)
+        """
+        if self.handle is None:
+            os.makedirs(os.path.dirname(os.path.abspath(self.keep)), exist_ok=True)
+            self.handle = open(self.tmp, 'w+b')
+        self.cut(done)
+        self.handle.write(chunk)
+        self.handle.flush()
+
+    def close(self):
+        """
+        Close the .tmp, if one was opened.
+
+        Examples
+        --------
+        >>> kept.close()
+        """
+        if self.handle is not None:
+            # closed before the rename: no open file is renamed (Windows)
+            self.handle.close()
+
+    def finish(self):
+        """
+        Rename the closed .tmp of a complete read to keep (os.replace), if one was opened. With compress the .tmp is
+        compressed in blocks to keep + '.gz.tmp' (gzip level 6, mtime 0, no file name), which is closed and renamed to
+        keep + '.gz' (os.replace), and then the .tmp is removed.
+
+        Examples
+        --------
+        >>> kept.finish()
+        """
+        if self.handle is not None and self.compress:
+            import gzip
+            # every byte read and checked: the .tmp compressed, block by block, to the stored answer
+            part = self.keep + '.gz.tmp'
+            with open(self.tmp, 'rb') as src, open(part, 'wb') as dst:
+                # no file name and mtime 0 in the header: the same answer gives the same bytes
+                with gzip.GzipFile(filename='', mode='wb', compresslevel=6, fileobj=dst, mtime=0) as packed:
+                    shutil.copyfileobj(src, packed, 1 << 20)
+            # both closed before the rename and the removal: no open file is renamed or removed (Windows)
+            os.replace(part, self.stored)
+            os.remove(self.tmp)
+        elif self.handle is not None:
+            # every byte read and checked: the .tmp becomes the stored answer
+            os.replace(self.tmp, self.keep)
+
+
 def resumed(what, total, request, retries: int = 30, timeout_second: float = 3, min_rate='100KB',
-            min_rate_window: float = 60, progress=None, into=None, quiet=False, redact=None, check=None, spent=0):
+            min_rate_window: float = 60, progress=None, into=None, quiet=False, redact=None, check=None, spent=0,
+            keep=None, keep_gz=False, gz=False):
     """
     The `total` bytes of a resource read by requests that each ask only for the bytes not read yet: a failed transfer
     keeps the bytes it brought, and the next attempt asks for the rest. The one retry loop of the toolkit's downloaders
@@ -724,6 +1035,33 @@ def resumed(what, total, request, retries: int = 30, timeout_second: float = 3, 
         counts as one without a byte and the next one reads from byte 0. Default None.
     spent : int, optional
         Attempts without a byte the caller made before this call (fetch()), counted toward retries. Default 0.
+    keep : str, optional
+        The path of a file the answer is stored in as it is (the store of an upload, ASF._cache_range with store), by
+        the file rules of Kept. A file
+        of exactly total bytes at keep is the answer: its bytes are returned and request is never called; a file of
+        another size raises IOError (the store holds another answer under this path). Every chunk read is appended to
+        keep + '.tmp' (created with its folders at the first byte) and flushed, so the .tmp holds exactly the bytes
+        kept: when bytes are dropped (an answer from byte 0, a check failure, an over-long answer) it is cut back to
+        them. A .tmp left by an interrupted call holds the bytes already read: they are loaded, and the first request
+        asks from byte <its size> (a .tmp longer than total raises IOError; a complete one is checked as a completed
+        read). When all total bytes are read and check passed, the .tmp is closed and renamed to keep (os.replace;
+        never an open file renamed). Progress is not called for the stored bytes (no network read). Default None: no
+        file.
+    keep_gz : bool, optional
+        With keep: the answer is stored compressed as keep + '.gz' (Kept(compress=True)): a stored .gz is the answer,
+        decoded with no request (a .gz whose gzip ISIZE is not total modulo 2**32 raises IOError before any request,
+        a plain keep found raises IOError); the bytes read are kept in keep + '.tmp' as without keep_gz, and the
+        complete .tmp is compressed to keep + '.gz' and then removed. Default False.
+    gz : bool, optional
+        The answers are a gzip file of the whole resource (an origin's <path>.gz): request(done) returns (response,
+        total) for every done (no Range), and (response, n, 0) or n other than total raises IOError (a failed attempt).
+        The body is decoded chunk by chunk (zlib.decompressobj(wbits=31)): the decoded bytes before done (kept by an
+        earlier attempt or the .tmp) are skipped, the ones after them are kept (and appended to the .tmp with keep);
+        an attempt counts as one with bytes only when it adds decoded bytes. At the end of the body the gzip member must
+        be complete, with no data after it, and decode to total bytes; a body that decodes to more, a gzip error, data
+        after the member, a member that is cut or decodes to another length: IOError, none of the bytes of the attempt
+        is kept (it counts as one without a byte), retried. The Content-Length (of the compressed body) is not compared
+        with total. progress is called with the decoded bytes added (iter_body() gets none). Default False.
 
     Returns
     -------
@@ -734,14 +1072,21 @@ def resumed(what, total, request, retries: int = 30, timeout_second: float = 3, 
     ------
     ValueError
         For a negative retries, before any request.
+    IOError
+        With keep: a stored file of another size than total, a stored .tmp longer than total, before any request. With
+        keep_gz: a stored .gz whose gzip ISIZE is not total modulo 2**32, or that does not decode to total bytes, a
+        plain keep found, before any request.
     Exception
         A failure a retry cannot change, at once, or the failure of the last attempt without a byte.
 
     Examples
     --------
     >>> data = resumed('download of ' + url, size, lambda done: (requests.get(url, headers={'Range': f'bytes={done}-{size - 1}'}, stream=True), size - done))
+    >>> data = resumed('download of ' + url, size, request, keep='store/G/0/16.bin')
+    >>> data = resumed('download of ' + url, size, lambda done: (requests.get(url + '.gz', stream=True), size), gz=True, keep='store/G/0/16.bin', keep_gz=True)
     """
     import time
+    import zlib
 
     n = attempts(retries)
     if isinstance(min_rate, str):
@@ -750,60 +1095,129 @@ def resumed(what, total, request, retries: int = 30, timeout_second: float = 3, 
     buffer = bytearray(total) if into is None else into
     view = memoryview(buffer).cast('B')
     done, empty = 0, spent
-    while done < total:
-        before, dropped = done, False
+    kept = None
+    if keep is not None:
+        # the store's file rules (Kept): the stored answer, or the bytes an interrupted call read
         try:
-            answer_ = request(done)
-            response, count = answer_[0], answer_[1]
-            with response:
-                if len(answer_) > 2 and answer_[2] == 0 and done:
-                    # the answer is the resource from its first byte: the bytes kept are dropped, read again from it
-                    done, dropped = 0, True
-                if not 0 < count <= total - done:
-                    raise IOError(f'{what}: an answer of {count} bytes for the {total - done} bytes from byte {done}')
-                announced = _announced(response)
-                if announced is not None and announced > count:
-                    raise IOError(f'range response longer than the {count} bytes requested')
-                end = done + count
-                for chunk in iter_body(response, min_rate, min_rate_window, progress):
-                    if done + len(chunk) > end:
-                        # not the answer asked for: none of its bytes is kept
-                        done, dropped = before if not dropped else 0, True
-                        raise IOError(f'range response longer than the {count} bytes requested')
-                    view[done:done + len(chunk)] = chunk
-                    done += len(chunk)
-                if done < end:
-                    raise IOError(f'truncated body: {count - (end - done)} of {count} bytes')
-            if done == total and check is not None:
-                try:
-                    check(view[:total])
-                except BaseException:
-                    # the bytes are not the expected ones: none is kept
-                    done, dropped = 0, True
-                    raise
-        except NotFound:
-            # an expected answer for some callers: the caller prints its own message, or raises
+            kept = Kept(keep, total, what, compress=keep_gz)
+            done = kept.load(view)
+        except BaseException:
+            view.release()
             raise
-        except Exception as e:
-            stop = final(e)
-            if dropped or done <= before:
-                empty += 1
-            last = stop or empty >= n
-            text = (f'ERROR: {what} attempt failed ({done} of {total} bytes kept, {empty}/{n} attempts without a '
-                    f'byte){" (not retried)" if stop else ""}: {returned(e) or e}')
-            if redact is not None:
-                text = redact(text)
-            if not quiet or last:
-                print(text)
-            if last:
-                if redact is not None:
-                    clean = redact(str(e))
-                    if clean != str(e):
-                        e.args = (clean,)
-                        e.__cause__ = None
-                        e.__suppress_context__ = True
+        if kept.complete:
+            # the stored answer: no request
+            view.release()
+            return buffer
+
+    try:
+        if kept is not None and done == total and check is not None:
+            # a complete stored part is checked as a completed read
+            try:
+                check(view[:total])
+            except Exception as e:
+                done = 0
+                kept.cut(done)
+                text = f'ERROR: {what} stored part failed the check, read again from byte 0: {returned(e) or e}'
+                print(redact(text) if redact is not None else text)
+        while done < total:
+            before, dropped = done, False
+            try:
+                answer_ = request(done)
+                response, count = answer_[0], answer_[1]
+                with response:
+                    if gz:
+                        # the whole resource as a gzip file: decoded as it arrives, the decoded bytes kept skipped
+                        if len(answer_) > 2 or count != total:
+                            raise IOError(f'{what}: a gzip answer of {count} bytes'
+                                          f'{" from byte 0" if len(answer_) > 2 else ""}, the whole {total} expected')
+                        decoder, decoded = zlib.decompressobj(wbits=31), 0
+                        for chunk in iter_body(response, min_rate, min_rate_window):
+                            try:
+                                for piece in _inflate(decoder, chunk, what):
+                                    decoded += len(piece)
+                                    if decoded > total:
+                                        raise IOError(f'{what}: the gzip answer decodes to more than {total} bytes')
+                                    if decoded > done:
+                                        new = piece[len(piece) - (decoded - done):]
+                                        view[done:decoded] = new
+                                        if kept is not None:
+                                            # the decoded bytes appended to the .tmp, cut back first to the bytes kept
+                                            kept.append(new, done)
+                                        done = decoded
+                                        if progress is not None:
+                                            progress(len(new))
+                            except IOError:
+                                # not the answer asked for: none of the bytes of this attempt is kept
+                                done, dropped = before, True
+                                raise
+                        if not decoder.eof or decoded != total:
+                            # not the answer asked for: none of the bytes of this attempt is kept
+                            done, dropped = before, True
+                            raise IOError(f'{what}: the gzip answer decodes to {decoded} of {total} bytes'
+                                          f'{"" if decoder.eof else ", its gzip member cut"}')
+                    else:
+                        if len(answer_) > 2 and answer_[2] == 0 and done:
+                            # the answer is the resource from its first byte: the bytes kept are dropped, read again
+                            # from it
+                            done, dropped = 0, True
+                        if not 0 < count <= total - done:
+                            raise IOError(f'{what}: an answer of {count} bytes for the {total - done} bytes from byte '
+                                          f'{done}')
+                        announced = _announced(response)
+                        if announced is not None and announced > count:
+                            raise IOError(f'range response longer than the {count} bytes requested')
+                        end = done + count
+                        for chunk in iter_body(response, min_rate, min_rate_window, progress):
+                            if done + len(chunk) > end:
+                                # not the answer asked for: none of its bytes is kept
+                                done, dropped = before if not dropped else 0, True
+                                raise IOError(f'range response longer than the {count} bytes requested')
+                            view[done:done + len(chunk)] = chunk
+                            if kept is not None:
+                                # the chunk appended to the .tmp, cut back first to the bytes kept
+                                kept.append(chunk, done)
+                            done += len(chunk)
+                        if done < end:
+                            raise IOError(f'truncated body: {count - (end - done)} of {count} bytes')
+                if done == total and check is not None:
+                    try:
+                        check(view[:total])
+                    except BaseException:
+                        # the bytes are not the expected ones: none is kept
+                        done, dropped = 0, True
+                        raise
+            except NotFound:
+                # an expected answer for some callers: the caller prints its own message, or raises
                 raise
-            time.sleep(timeout_second)
+            except Exception as e:
+                if kept is not None:
+                    # the .tmp holds exactly the bytes kept: cut back when bytes were dropped
+                    kept.cut(done)
+                stop = final(e)
+                if dropped or done <= before:
+                    empty += 1
+                last = stop or empty >= n
+                text = (f'ERROR: {what} attempt failed ({done} of {total} bytes kept, {empty}/{n} attempts without a '
+                        f'byte){" (not retried)" if stop else ""}: {returned(e) or e}')
+                if redact is not None:
+                    text = redact(text)
+                if not quiet or last:
+                    print(text)
+                if last:
+                    if redact is not None:
+                        clean = redact(str(e))
+                        if clean != str(e):
+                            e.args = (clean,)
+                            e.__cause__ = None
+                            e.__suppress_context__ = True
+                    raise
+                time.sleep(timeout_second)
+    finally:
+        if kept is not None:
+            kept.close()
+    if kept is not None:
+        # every byte read and checked: the .tmp becomes the stored answer
+        kept.finish()
     view.release()
     return buffer
 
