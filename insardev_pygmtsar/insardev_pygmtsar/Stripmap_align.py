@@ -11,7 +11,6 @@ from .PRM import PRM
 # the mission-agnostic xcorr estimator of NISAR, as it is
 from .Nisar_align import _xcorr_pc, _xcorr_recentre, XCORR_RECENTRE_PASSES
 from .Nisar_align import _xcorr_area_error as _nisar_xcorr_area_error
-from insardev_toolkit.utils_pool import release_workers
 
 
 class XcorrAreaError(RuntimeError):
@@ -374,7 +373,8 @@ class Stripmap_align:
 
         The scene is aligned as stripmap (no deramp/reramp): the geometry offsets of the DEM points
         (SAT_llt2rat of both dates, the bilinear fit), then the xcorr refinement of the residual. Returns the PRM with the
-        alignment offsets.
+        alignment offsets. The joblib workers of its SAT_llt2rat and xcorr steps stay alive for the next call;
+        Stripmap_transform.transform releases them when it ends.
 
         Parameters
         ----------
@@ -556,9 +556,6 @@ class Stripmap_align:
 
         # Recompute Doppler with earth_radius
         prm_rep.calc_dop_orb(earth_radius, inplace=True, debug=debug)
-
-        # the idle joblib workers of the SAT_llt2rat and xcorr steps keep their memory: stop them
-        release_workers()
 
         return prm_rep, slc_data, None  # No reramp_params for stripmap
 

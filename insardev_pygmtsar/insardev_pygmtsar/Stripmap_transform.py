@@ -58,7 +58,7 @@ def _date_groups(items: list, records) -> list:
 
 def _process_chunk_stripmap_worker(args):
     """
-    Wrapper for ProcessPoolExecutor - unpacks tuple and calls _process_chunk_stripmap.
+    Wrapper for the chunk pass of the transform's process pool - unpacks tuple and calls _process_chunk_stripmap.
 
     Parameters
     ----------
@@ -90,9 +90,10 @@ def _process_chunk_stripmap(iy, ix, chunk_y, chunk_x, n_y, n_x,
     """
     Process a single output chunk of every polarization of one date - designed for parallel execution.
 
-    All parameters are serializable (no xarray/PRM objects) for ProcessPoolExecutor. Each worker exits after one chunk
-    (max_tasks_per_child=1), releasing all memory. The polarizations of the date share one alignment (the co-pol's): every
-    block reads the box of each polarization from its SLC file and remaps it with the same maps, and the flat-earth, topo and
+    All parameters are serializable (no xarray/PRM objects) for the pool's worker processes. The workers of the chunk pass's pool
+    (the spawned processes of one scene) run the chunks of every date, one chunk at a time each, and keep no data of a chunk
+    after it. The polarizations of the
+    date share one alignment (the co-pol's): every block reads the box of each polarization from its SLC file and remaps it with the same maps, and the flat-earth, topo and
     tide phase of a block is computed once and applied to every polarization. tide_nodes are the tidal phase nodes of
     tidal_phase_nodes() (None: no tide) of the whole scene, so the chunk's values do not depend on the chunk size.
 
@@ -408,19 +409,95 @@ def _process_chunk_stripmap(iy, ix, chunk_y, chunk_x, n_y, n_x,
     return has_valid
 
 
-def _transform_slc_int16_stripmap_chunked(outdir, conversion_dir, prm_rep, prm_ref, pols, epsg,
-                                           slc_box, scale, path_attr, band, mission,
-                                           baseline_params=None, sc_height_params=None,
-                                           remove_tidal_phase=True,
-                                           remove_topo_phase=True,
-                                           n_jobs=None, debug=False,
-                                           reference_height=0.0, doppler=None, native_ref=None, native=None):
-    """
-    Transform the polarizations of one stripmap date to geocoded int16 zarr groups using chunked I/O.
+# the keys of SAT_baseline's result the chunk workers read (flat_earth_topo_phase); _align_group_stripmap adds B_perpendicular
+_BASELINE_KEYS = ('baseline_start', 'baseline_center', 'baseline_end', 'alpha_start', 'alpha_center', 'alpha_end',
+                  'B_offset_start', 'B_offset_center', 'B_offset_end')
 
-    The polarizations share the date's alignment (prm_rep, the co-pol's): one ProcessPoolExecutor pass over the output chunks
-    writes every polarization (_process_chunk_stripmap), each to its own group outdir/<scene>. Memory-efficient: suitable for
-    limited RAM systems (e.g., 12GB Colab).
+
+def _align_group_stripmap(obj, scene_name, scene_ref_name, prm_ref, alignment_spacing, xcorr, n_jobs, debug,
+                          half_window=None):
+    """
+    The alignment of one repeat date group and its baselines: a task of the transform's alignment pass.
+
+    It runs obj.align_rep with the transform's n_jobs under joblib's sequential backend, so SAT_llt2rat and the xcorr split
+    their work into the same blocks as with workers of their own and run them in this task's process, then the baselines
+    of the date (SAT_baseline of the reference with it, the closest-approach search of half_window: the stripmap repeat record
+    by default, the NISAR granule for Nisar_transform). What it prints
+    and the warnings it raises are captured and returned: the caller prints and re-issues them in the order of the dates.
+    The task runs in a worker of joblib's loky pool, which pickles its arguments with cloudpickle: the mission object obj
+    may be of a class defined in a function or a notebook.
+
+    Parameters
+    ----------
+    obj : Stripmap_transform
+        The mission object (its align_rep).
+    scene_name, scene_ref_name : str
+        The repeat scene of the group's defining polarization and its reference scene.
+    prm_ref : PRM
+        The reference PRM, with its orbit.
+    alignment_spacing : float
+        The alignment spacing in decimal degrees (align_rep's degrees).
+    xcorr : tuple, int or None
+        The xcorr window of align_rep.
+    n_jobs : int
+        The transform's n_jobs: the blocks of SAT_llt2rat and the xcorr batches.
+    debug : bool
+        Print debug information (captured).
+    half_window : callable, optional
+        The function giving SAT_baseline's search_half_window from the aligned PRM. None (default): the closest-approach
+        search over the repeat record (utils_satellite.stripmap_record_half_window); the NISAR transform passes
+        utils_satellite.nisar_granule_half_window.
+
+    Returns
+    -------
+    tuple
+        (outcome, text, warnings): outcome ('ok', prm, baseline) with prm the aligned PRM and baseline the dict of
+        _BASELINE_KEYS and 'B_perpendicular', or ('skip', reason) for an XcorrAreaError (too little overlap to align); text
+        what the task printed; warnings the list of (message, category, filename, lineno) it raised. Any other exception
+        propagates.
+
+    Examples
+    --------
+    >>> _align_group_stripmap(alos2, 'AL2_129_4450_F4_20150516_HH', 'AL2_129_4450_F4_20150404_HH', prm_ref, 12.0 / 3600,
+    ...                       (256, 256), 16, False)
+    """
+    import io
+    import contextlib
+    import warnings
+    import joblib
+    from .Stripmap_align import XcorrAreaError
+
+    text = io.StringIO()
+    with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stdout(text):
+        warnings.simplefilter('always')
+        with joblib.parallel_config(backend='sequential'):
+            try:
+                prm, _, _ = obj.align_rep(scene_name, scene_ref_name, prm_ref,
+                                          degrees=alignment_spacing, debug=debug,
+                                          return_slc=False, xcorr=xcorr, n_jobs=n_jobs)
+            except XcorrAreaError as e:
+                outcome = ('skip', e.reason)
+            else:
+                if half_window is None:
+                    half_window = _record_half_window
+                baseline_result = prm_ref.SAT_baseline(prm, search_half_window=half_window(prm))
+                baseline = {name: baseline_result.get(name) for name in _BASELINE_KEYS + ('B_perpendicular',)}
+                outcome = ('ok', prm, baseline)
+    return outcome, text.getvalue(), [(w.message, w.category, w.filename, w.lineno) for w in caught]
+
+
+def _stripmap_date_prepare(outdir, conversion_dir, prm_rep, prm_ref, pols, slc_box, scale,
+                           baseline_params=None, sc_height_params=None,
+                           remove_tidal_phase=True, remove_topo_phase=True,
+                           n_jobs=None, debug=False,
+                           reference_height=0.0, doppler=None, native_ref=None, native=None):
+    """
+    Prepare the chunks of one stripmap date: the zarr groups of its polarizations and the arguments of its chunk workers.
+
+    The zarr output of every polarization is created (outdir/<scene>, the S1-rule chunks of grid_chunks), and the argument
+    tuple of _process_chunk_stripmap is built for each processing chunk: the alignment, the tide (its nodes on the whole radar
+    grid, once per date), the PRMs as dicts. The caller runs the tuples (_process_chunk_stripmap_worker) and then
+    _stripmap_date_finalize writes the attributes.
 
     Parameters
     ----------
@@ -434,24 +511,16 @@ def _transform_slc_int16_stripmap_chunked(outdir, conversion_dir, prm_rep, prm_r
         The reference PRM, with its orbit.
     pols : list of dict
         {pol, scene_name, img_path, record_dict} of every polarization of the date, the co-pol first.
-    epsg : int
-        The EPSG code of the output.
     slc_box : callable
         The mission's box reader (the hook _slc_box): a top-level function (path, row_slice, col_slice) -> complex64.
     scale : float
         The mission's int16 scale (the hook _int16_scale): value = int16 x scale.
-    path_attr : str
-        The PRM key of the path number (the hook _path_attr): the pathNumber attribute.
-    band, mission : str
-        The band and mission attributes (the hooks _band, _mission).
     baseline_params, sc_height_params : dict, optional
-        The baselines of the date (None on the reference date) and the heights of the reference.
+        The baselines of the date (_BASELINE_KEYS, None on the reference date) and the heights of the reference.
     remove_tidal_phase, remove_topo_phase : bool, optional
         As transform().
     n_jobs : int, optional
-        Number of parallel chunk workers. None or -1 (default): all cores.
-        Each worker holds one processing chunk of every polarization, 2 x 2 zarr chunks of at most 32 MiB of complex64 each
-        (grid_chunks): lower n_jobs to use less RAM.
+        The number of chunk workers, for the debug text only. None or -1 (default): all cores.
     debug : bool, optional
         Print debug information.
     reference_height : float, optional
@@ -468,21 +537,18 @@ def _transform_slc_int16_stripmap_chunked(outdir, conversion_dir, prm_rep, prm_r
 
     Returns
     -------
-    bool
-        Whether the date holds a valid output cell (a stored sample other than the fill value) of any polarization: the
-        caller removes a date without one.
+    tuple
+        (chunk_args, prepared): the argument tuples of _process_chunk_stripmap, and the dict of what
+        _stripmap_date_finalize needs (zarr_paths, fill_value, t0).
 
     Examples
     --------
-    >>> _transform_slc_int16_stripmap_chunked(outdir, conversion_dir, prm, prm_ref, pols, 32718,
-    ...                                       _alos2_slc_box, 2.0, 'path', 'L', 'ALOS-2')
+    >>> chunk_args, prepared = _stripmap_date_prepare(outdir, conversion_dir, prm, prm_ref, pols, _alos2_slc_box, 2.0)
     """
     import os
     import time
     import numpy as np
-    import pandas as pd
     import zarr
-    from .PRM import PRM
 
     _t0_total = time.perf_counter()
 
@@ -596,7 +662,7 @@ def _transform_slc_int16_stripmap_chunked(outdir, conversion_dir, prm_rep, prm_r
         n_chunks_x = (n_x + chunk_x - 1) // chunk_x
         print(f'Processing {n_chunks_y}x{n_chunks_x} = {n_chunks} chunks of {len(pols)} polarizations with n_jobs={n_jobs}')
 
-    # Build argument tuples for ProcessPoolExecutor
+    # Build argument tuples for the chunk workers
     chunk_args = [
         (iy, ix, chunk_y, chunk_x, n_y, n_x,
          outdir, worker_pols, slc_box,
@@ -609,25 +675,67 @@ def _transform_slc_int16_stripmap_chunked(outdir, conversion_dir, prm_rep, prm_r
          reference_height, radar_shape, tide_nodes, doppler, native_ref, native, radar_a0)
         for iy, ix in chunks
     ]
+    return chunk_args, dict(zarr_paths=zarr_paths, fill_value=fill_value, t0=_t0_total)
 
-    # Process chunks using subprocess pool with memory isolation
-    # Each worker processes one chunk then exits (max_tasks_per_child=1), releasing memory
-    import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor
 
-    _t0_chunks = time.perf_counter()
-    # the joblib workers of the alignment (the SAT_llt2rat and xcorr workers of this date) stay alive in loky's
-    # reusable executor and hold memory the chunk workers need: stop them, the next joblib step starts its own
-    release_workers()
-    with ProcessPoolExecutor(max_workers=n_jobs, mp_context=mp.get_context('spawn'),
-                             max_tasks_per_child=1) as executor:
-        # whether each chunk holds a valid output cell
-        has_valid = any(list(executor.map(_process_chunk_stripmap_worker, chunk_args)))
-    if debug:
-        print(f'PROFILE: SLC ProcessPoolExecutor ({n_chunks} chunks, {len(pols)} polarizations, {n_jobs} workers) '
-              f'{time.perf_counter() - _t0_chunks:.3f}s')
+def _stripmap_date_finalize(outdir, prm_rep, prm_ref, pols, prepared, epsg, scale, path_attr, band, mission, has_valid,
+                            baseline=None, remove_topo_phase=True, reference_height=0.0, native_ref=None, debug=False):
+    """
+    Finalize one stripmap date after its chunks: the attributes, y and x of every polarization's zarr group, consolidated.
 
-    del chunk_args
+    Parameters
+    ----------
+    outdir : str
+        The scene's output directory.
+    prm_rep : PRM
+        The PRM of the date (its co-pol), with the alignment offsets of a repeat date; prm_ref itself on the reference date.
+    prm_ref : PRM
+        The reference PRM, with its orbit.
+    pols : list of dict
+        {pol, scene_name, img_path, record_dict} of every polarization of the date, the co-pol first.
+    epsg : int
+        The EPSG code of the output.
+    scale : float
+        The mission's int16 scale (the hook _int16_scale): value = int16 x scale.
+    path_attr : str
+        The PRM key of the path number (the hook _path_attr): the pathNumber attribute.
+    band, mission : str
+        The band and mission attributes (the hooks _band, _mission).
+    prepared : dict
+        What _stripmap_date_prepare returned for the date (zarr_paths, fill_value, t0).
+    has_valid : bool
+        Whether any chunk of the date holds a valid output cell.
+    baseline : dict, optional
+        The baselines of a repeat date (_align_group_stripmap: _BASELINE_KEYS and B_perpendicular, as SAT_baseline gives
+        them); None (default) on the reference date: BPR and the baseline triples are 0.
+    remove_topo_phase : bool, optional
+        As transform(): the ref_height attribute is NaN (DEM mode) or reference_height.
+    reference_height : float, optional
+        With remove_topo_phase=False: the height of the WGS84 ellipsoid whose flat-earth phase is removed.
+    native_ref : dict, optional
+        The native-geometry parameters of the reference date (the hook _native_geometry): the extent of the stored geometry
+        attribute follows the reference image. None (default): zero Doppler.
+    debug : bool, optional
+        Print debug information.
+
+    Returns
+    -------
+    bool
+        has_valid.
+
+    Examples
+    --------
+    >>> _stripmap_date_finalize(outdir, prm, prm_ref, pols, prepared, 32718, 2.0, 'path', 'L', 'ALOS-2', True, baseline)
+    """
+    import os
+    import time
+    import numpy as np
+    import pandas as pd
+    import zarr
+    from .PRM import PRM
+
+    zarr_paths = prepared['zarr_paths']
+    fill_value = prepared['fill_value']
 
     def _convert_value(v):
         """
@@ -650,13 +758,12 @@ def _transform_slc_int16_stripmap_chunked(outdir, conversion_dir, prm_rep, prm_r
     # end) as SAT_baseline gives them, then BPR: one alignment, so the same on every polarization. The reference date's
     # are 0, as its BPR: SAT_baseline of a date with itself is undefined (NaN lengths from the closest-approach fit)
     triples = ('baseline_start', 'baseline_center', 'baseline_end', 'alpha_start', 'alpha_center', 'alpha_end')
-    if is_reference:
+    if baseline is None:
         BPR = 0.0
         baselines = dict.fromkeys(triples, 0.0)
     else:
-        baseline = prm_ref.SAT_baseline(prm_rep, search_half_window=_record_half_window(prm_rep))
-        BPR = baseline.get('B_perpendicular')
-        baselines = {name: _convert_value(baseline.get(name) + 0) for name in triples}
+        BPR = baseline['B_perpendicular']
+        baselines = {name: _convert_value(baseline[name] + 0) for name in triples}
 
     # The exact radar extent polygon of the scene (the crop) from prm_ref, as S1 stores it; a native-geometry reference
     # (native_ref): the zero-Doppler lines its image covers, the extent of the data written
@@ -743,7 +850,7 @@ def _transform_slc_int16_stripmap_chunked(outdir, conversion_dir, prm_rep, prm_r
         del root, store
 
     if debug:
-        print(f'Total time: {time.perf_counter() - _t0_total:.1f}s')
+        print(f'Total time: {time.perf_counter() - prepared["t0"]:.1f}s')
     return has_valid
 
 
@@ -861,7 +968,9 @@ class Stripmap_transform(Stripmap_align):
         n_jobs : int, optional
             Number of parallel workers of every internal step: the geocoding tiles, the alignment
             (SAT_llt2rat and xcorr) and the SLC chunks. None or -1 (default): all cores.
-            Each chunk worker holds one processing chunk of every polarization, 2 x 2 zarr chunks of at most 32 MiB of
+            The repeat dates are aligned in parallel, one date per worker (joblib's loky workers, ended when the
+            alignment is done), then a pool of spawned processes, started for the scene's chunk pass and ended with it, runs
+            the SLC chunks of every date, one chunk at a time each: a worker holds one processing chunk of every polarization, 2 x 2 zarr chunks of at most 32 MiB of
             complex64 each (the S1 rule): lower n_jobs to use less RAM.
         scheduler : str, optional
             Not used for stripmap (kept for API compatibility).
@@ -917,6 +1026,9 @@ class Stripmap_transform(Stripmap_align):
             try:
                 for var in thread_vars:
                     os.environ[var] = '1'
+                # the pools of this call start with those limits (a joblib pool left by an earlier call keeps the limits it
+                # started with)
+                release_workers()
 
                 if self.DEM is None:
                     raise ValueError('ERROR: DEM is not set. Please create a new instance with a DEM.')
@@ -961,7 +1073,9 @@ class Stripmap_transform(Stripmap_align):
 
                 def process_scene_sequential(scenes, target, debug=False):
                     """
-                    Process a single scene group with dates processed sequentially, one alignment per date.
+                    Process a single scene group, one alignment per date: the repeat dates are aligned in parallel, one date
+                    per task, on joblib's loky pool (pass A), then the chunks of every date run in one pass over a pool of
+                    spawned processes (a standard-library ProcessPoolExecutor, closed after the pass: pass B).
 
                     A scene whose reference misses the bbox (NoOutputGridError), a repeat date too little overlapping the
                     reference to align (XcorrAreaError) and a date with no valid output cell are skipped, each with a NOTE;
@@ -976,9 +1090,11 @@ class Stripmap_transform(Stripmap_align):
                     --------
                     >>> process_scene_sequential(refreps[0], 'stack')
                     """
+                    import joblib
+                    import multiprocessing
+                    from concurrent.futures import ProcessPoolExecutor
                     import pandas as pd
                     from .utils_satellite import NoOutputGridError
-                    from .Stripmap_align import XcorrAreaError
                     scene_refs = scenes[0]
                     scene_reps = scenes[1]
                     sceneId = self.sceneId(scene_refs[0][-1])
@@ -1046,21 +1162,18 @@ class Stripmap_transform(Stripmap_align):
                                 'SC_height_end': sc_height_result.get('SC_height_end')
                             }
 
-                        # Phase 2: Process dates sequentially, one alignment per date: a date's co-pol item and its cross-pol
-                        # item are one group, the co-pol first (_date_groups); the group's PRM, xcorr and tide are the co-pol's
+                        # Phase 2: one alignment per date: a date's co-pol item and its cross-pol item are one group, the
+                        # co-pol first (_date_groups); the group's PRM, xcorr and tide are the co-pol's. Two passes on two
+                        # pools: A aligns the repeat dates, one date per task, on joblib's loky pool; B runs the chunks of
+                        # every date kept, on a pool of spawned processes
                         all_dates = self._date_groups(scene_reps, self.df) + self._date_groups(scene_refs, self.df)
-                        # (date, the zarr groups of its polarizations, whether they hold a valid output cell) of every group
-                        # written
-                        written = []
+                        # the group's defining item, its reference scene, its polarizations and its date, in all_dates order
+                        infos = []
                         for group in all_dates:
                             scene_item = group[0]
-                            is_reference = scene_item in scene_refs
                             # the reference item of the group's defining polarization (the xcorr reads it on both dates)
                             scene_ref = [s for s in scene_refs if s[:2] == scene_item[:2]][0]
-                            scene_ref_name = scene_ref[-1]
                             scene_name = scene_item[-1]
-                            prm_ref = prm_cache[scene_ref_name]
-
                             # the polarizations of the date: the SLC path and the record of each item
                             pols = []
                             for item in group:
@@ -1072,54 +1185,92 @@ class Stripmap_transform(Stripmap_align):
                                     record_dict[col] = val.wkt if hasattr(val, 'wkt') else val
                                 pols.append(dict(pol=item[1], scene_name=item[-1], img_path=rec['path'].iloc[0],
                                                  record_dict=record_dict))
-                            # the date of the group (its co-pol's record), as the NOTEs name it
-                            date = pd.Timestamp(self.get_record(scene_name).startTime.iloc[0]).strftime('%Y-%m-%d')
+                            infos.append(dict(
+                                is_reference=scene_item in scene_refs, scene_name=scene_name, scene_ref_name=scene_ref[-1],
+                                pols=pols,
+                                # the date of the group (its co-pol's record), as the NOTEs name it
+                                date=pd.Timestamp(self.get_record(scene_name).startTime.iloc[0]).strftime('%Y-%m-%d')))
 
-                            if is_reference:
-                                prm = prm_ref
+                        # Pass A carries the mission object (self), which loky sends with cloudpickle: a mission subclass
+                        # defined in a function or a notebook can be sent by value, the standard library's pickle cannot.
+                        # The idle joblib workers of the scene's earlier steps hold memory: stop them, so that the pass
+                        # starts on fresh workers whose first task is an alignment (loky restarts a worker whose memory
+                        # grows by 300 MB after its first task)
+                        release_workers()
+                        repeats = [info for info in infos if not info['is_reference']]
+                        # the alignment and the baselines of every repeat group, one task each (in the caller with debug=True,
+                        # as S1); what a task printed and warned is shown in all_dates order
+                        aligned = joblib.Parallel(n_jobs=n_jobs, backend='sequential' if debug else None)(
+                            joblib.delayed(_align_group_stripmap)(self, info['scene_name'], info['scene_ref_name'],
+                                                                  prm_cache[info['scene_ref_name']], alignment_spacing, xcorr,
+                                                                  n_jobs, debug)
+                            for info in repeats)
+                        # the alignment workers exit before the chunk pool opens, so that their memory is free for it
+                        release_workers()
+                        # one registry for the pass: a warning from one location is shown once, as the default filter
+                        # showed it when the dates were aligned in this process
+                        shown = {}
+                        for info, (outcome, text, caught) in zip(repeats, aligned):
+                            print(text, end='')
+                            for message, category, filename, lineno in caught:
+                                warnings.warn_explicit(message, category, filename, lineno, registry=shown)
+                            if outcome[0] == 'skip':
+                                # too few xcorr patches fit inside both SLCs or are accepted: the date is skipped, nothing
+                                # of it is written (stripmap footprints vary between dates)
+                                print(f'NOTE: {sceneId} {info["date"]} skipped: too little overlap with the reference to '
+                                      f'align ({outcome[1]}).')
+                                info['skip'] = True
+                            else:
+                                _, info['prm'], info['baseline'] = outcome
+                        del aligned
+
+                        # Pass B: the chunks of every kept group (the reference groups included) in one pass
+                        kept_infos = [info for info in infos if not info.get('skip')]
+                        chunk_args = []
+                        for info in kept_infos:
+                            prm_ref = prm_cache[info['scene_ref_name']]
+                            if info['is_reference']:
+                                prm = info['prm'] = prm_ref
                                 baseline_params = None
                             else:
-                                try:
-                                    prm, _, _ = self.align_rep(scene_name, scene_ref_name, prm_ref,
-                                                                degrees=alignment_spacing, debug=debug,
-                                                                return_slc=False, xcorr=xcorr, n_jobs=n_jobs)
-                                except XcorrAreaError as e:
-                                    # too few xcorr patches fit inside both SLCs or are accepted: the date is skipped, nothing
-                                    # of it is written (stripmap footprints vary between dates)
-                                    print(f'NOTE: {sceneId} {date} skipped: too little overlap with the reference to align '
-                                          f'({e.reason}).')
-                                    continue
-                                baseline_result = prm_ref.SAT_baseline(prm, search_half_window=_record_half_window(prm))
-                                baseline_params = {
-                                    'baseline_start': baseline_result.get('baseline_start'),
-                                    'baseline_center': baseline_result.get('baseline_center'),
-                                    'baseline_end': baseline_result.get('baseline_end'),
-                                    'alpha_start': baseline_result.get('alpha_start'),
-                                    'alpha_center': baseline_result.get('alpha_center'),
-                                    'alpha_end': baseline_result.get('alpha_end'),
-                                    'B_offset_start': baseline_result.get('B_offset_start'),
-                                    'B_offset_center': baseline_result.get('B_offset_center'),
-                                    'B_offset_end': baseline_result.get('B_offset_end')
-                                }
-
-                            # one call per date: every polarization of the group
-                            has_valid = _transform_slc_int16_stripmap_chunked(
-                                outdir=outdir, conversion_dir=conversion_dir,
-                                prm_rep=prm, prm_ref=prm_ref, pols=pols,
-                                epsg=scene_epsg, slc_box=self._slc_box, scale=self._int16_scale,
-                                path_attr=self._path_attr, band=self._band, mission=self._mission,
+                                prm = info['prm']
+                                baseline_params = {name: info['baseline'][name] for name in _BASELINE_KEYS}
+                            date_args, info['prepared'] = _stripmap_date_prepare(
+                                outdir, conversion_dir, prm, prm_ref, info['pols'],
+                                slc_box=self._slc_box, scale=self._int16_scale,
                                 baseline_params=baseline_params,
-                                sc_height_params=sc_height_cache[scene_ref_name],
+                                sc_height_params=sc_height_cache[info['scene_ref_name']],
                                 remove_tidal_phase=remove_tidal_phase,
                                 remove_topo_phase=remove_topo_phase,
                                 n_jobs=n_jobs, debug=debug,
                                 reference_height=reference_height,
                                 doppler=self._doppler_centroid(prm),
                                 native_ref=self._native_geometry(prm_ref),
-                                native=self._native_geometry(prm)
-                            )
-                            written.append((date, [os.path.join(outdir, os.path.basename(item['scene_name'])) for item in pols],
-                                            has_valid))
+                                native=self._native_geometry(prm))
+                            info['chunks'] = slice(len(chunk_args), len(chunk_args) + len(date_args))
+                            chunk_args += date_args
+                        # the arguments of the chunks are plain values (no mission object): the pool of the standard
+                        # library's ProcessPoolExecutor, started with spawn, which has no memory guard (a loky worker is
+                        # restarted when its memory grows by 300 MB after its first task, as the chunk tasks make it)
+                        with ProcessPoolExecutor(max_workers=n_jobs, mp_context=multiprocessing.get_context('spawn')) as executor:
+                            # whether each chunk holds a valid output cell; the chunks never run in the caller (debug=True too)
+                            chunk_valid = list(executor.map(_process_chunk_stripmap_worker, chunk_args))
+                        del chunk_args
+
+                        # (date, the zarr groups of its polarizations, whether they hold a valid output cell) of every group
+                        # written
+                        written = []
+                        for info in kept_infos:
+                            has_valid = _stripmap_date_finalize(
+                                outdir, info['prm'], prm_cache[info['scene_ref_name']], info['pols'], info['prepared'],
+                                scene_epsg, self._int16_scale, self._path_attr, self._band, self._mission,
+                                any(chunk_valid[info['chunks']]),
+                                baseline=None if info['is_reference'] else info['baseline'],
+                                remove_topo_phase=remove_topo_phase, reference_height=reference_height,
+                                native_ref=self._native_geometry(prm_cache[info['scene_ref_name']]), debug=debug)
+                            written.append((info['date'], [os.path.join(outdir, os.path.basename(item['scene_name']))
+                                                           for item in info['pols']], has_valid))
+                        del chunk_valid, infos, kept_infos
 
                         # a date (all its polarizations) with no valid output cell is removed: stripmap footprints vary between
                         # dates, so it is decided per date (S1 decides per burst)

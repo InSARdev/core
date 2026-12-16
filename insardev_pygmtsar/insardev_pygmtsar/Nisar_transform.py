@@ -10,18 +10,19 @@
 # N140: two bbox crops of one NISAR frame can differ on the REFERENCE date by at most 0.0036 rad
 # on 0.049 % of the common pixels (2,157 of 4,423,870 measured). The one quantity on this path that
 # depends on the crop is the Doppler centroid, taken at the centre of the crop's own radar extent
-# (nisar_doppler_centroid, called in _transform_slc_int16_nisar_chunked). The link between it and the
+# (nisar_doppler_centroid, called in _nisar_date_prepare). The link between it and the
 # unequal pixels is not proven. A bit-reproducibility difference between crops, not an accuracy defect,
 # but it can affect tests that compare crops.
 from .Nisar_align import Nisar_align
 from .utils_satellite import nisar_granule_half_window as _granule_half_window
+from .Stripmap_transform import _date_groups, _align_group_stripmap, _BASELINE_KEYS
 # the split of an output chunk into blocks by the radar box of their pixels (shared with insardev_ecef)
 from insardev_toolkit.utils_chunks import radar_boxes as _radar_boxes
 from insardev_toolkit.utils_pool import release_workers
 
 
 def _process_chunk_nisar_worker(args):
-    """Wrapper for ProcessPoolExecutor - unpacks tuple and calls _process_chunk_nisar."""
+    """Wrapper for the chunk pass of the transform's process pool - unpacks tuple and calls _process_chunk_nisar."""
     return _process_chunk_nisar(*args)
 
 
@@ -38,8 +39,9 @@ def _process_chunk_nisar(iy, ix, chunk_y, chunk_x, n_y, n_x,
     """
     Process a single output chunk - designed for parallel execution.
 
-    All parameters are serializable (no xarray/PRM objects) for ProcessPoolExecutor.
-    Each worker exits after one chunk (max_tasks_per_child=1), releasing all memory.
+    All parameters are serializable (no xarray/PRM objects) for the pool's worker processes. The workers of the chunk
+    pass's pool (the spawned processes of one scene) run the chunks of every date, one chunk at a time each, and keep no
+    data of a chunk after it.
 
     IMPORTANT: Uses zarr directly (not xarray) to avoid loading full arrays.
 
@@ -271,41 +273,63 @@ def _process_chunk_nisar(iy, ix, chunk_y, chunk_x, n_y, n_x,
     return has_valid
 
 
-def _transform_slc_int16_nisar_chunked(outdir, conversion_dir, prm_rep, prm_ref,
-                                        scene_name, record_dict, epsg,
-                                        baseline_params=None, sc_height_params=None,
-                                        remove_tidal_phase=True,
-                                        remove_topo_phase=True,
-                                        h5_path=None, pol=None, frequency=None,
-                                        n_jobs=None, debug=False,
-                                        reference_height=0.0):
+def _nisar_date_prepare(outdir, conversion_dir, prm_rep, prm_ref, scene_name,
+                        baseline_params=None, sc_height_params=None,
+                        remove_tidal_phase=True,
+                        remove_topo_phase=True,
+                        h5_path=None, pol=None, frequency=None,
+                        n_jobs=None, debug=False,
+                        reference_height=0.0):
     """
-    Transform Nisar SLC to geocoded int16 zarr using chunked I/O.
+    Prepare the chunks of one NISAR item (a date's polarization): its zarr group and the arguments of its chunk workers.
 
-    Memory-efficient version that processes chunks in parallel with joblib.
+    The zarr output is created (outdir/<scene>, the S1-rule chunks of grid_chunks), the Doppler centroid of the
+    demodulation is read from the item's own file, and the argument tuple of _process_chunk_nisar is built for each
+    processing chunk: the alignment, the tide (its nodes on the whole radar grid, once per item), the PRMs as dicts. The
+    caller runs the tuples (_process_chunk_nisar_worker) and then _nisar_date_finalize writes the attributes.
     Suitable for large NISAR frequency A data on limited RAM systems (e.g., 12GB Colab).
 
     Parameters
     ----------
+    outdir : str
+        The scene's output directory.
+    conversion_dir : str
+        The directory of the radar-coordinate topo.
+    prm_rep : PRM
+        The PRM of the item, with the alignment offsets of a repeat date; prm_ref itself on the reference date.
+    prm_ref : PRM
+        The reference PRM, with its orbit.
+    scene_name : str
+        The item's scene: its zarr group is outdir/<basename>.
+    baseline_params, sc_height_params : dict, optional
+        The baselines of the date (Stripmap_transform._BASELINE_KEYS, None on the reference date) and the heights of the
+        reference.
+    remove_tidal_phase, remove_topo_phase : bool, optional
+        As transform().
+    h5_path, pol, frequency : str, optional
+        The item's HDF5 file, polarization and frequency band.
     n_jobs : int, optional
-        Number of parallel chunk workers. None or -1 (default): all cores.
-        Each worker holds one processing chunk, 2 x 2 zarr chunks of at most 32 MiB of complex64 (grid_chunks):
-        lower n_jobs to use less RAM.
+        The number of chunk workers, for the debug text only. None or -1 (default): all cores.
+    debug : bool, optional
+        Print debug information.
     reference_height : float, optional
         With remove_topo_phase=False: the height of the WGS84 ellipsoid whose flat-earth phase is removed.
 
     Returns
     -------
-    bool
-        Whether the date holds a valid output cell (a stored sample other than the fill value): the caller removes a
-        scene without one on any date.
+    tuple
+        (chunk_args, prepared): the argument tuples of _process_chunk_nisar, and the dict of what _nisar_date_finalize
+        needs (zarr_path, scale, fill_value, t0).
+
+    Examples
+    --------
+    >>> chunk_args, prepared = _nisar_date_prepare(outdir, conversion_dir, prm, prm_ref, scene_name, baseline_params,
+    ...                                            sc_height_params, h5_path=h5_path, pol='HH', frequency='A')
     """
     import os
     import time
     import numpy as np
-    import pandas as pd
     import zarr
-    from insardev_toolkit.datagrid import datagrid
 
     _t0_total = time.perf_counter()
 
@@ -402,16 +426,17 @@ def _transform_slc_int16_nisar_chunked(outdir, conversion_dir, prm_rep, prm_ref,
     store = zarr.storage.LocalStore(zarr_path)
     root = zarr.group(store=store, zarr_format=3, overwrite=True)
 
-    re_arr = root.create_array('re', shape=(n_y, n_x), chunks=zarr_chunks, dtype=np.int16,
-                                fill_value=fill_value, overwrite=True, dimension_names=['y', 'x'])
-    im_arr = root.create_array('im', shape=(n_y, n_x), chunks=zarr_chunks, dtype=np.int16,
-                                fill_value=fill_value, overwrite=True, dimension_names=['y', 'x'])
+    root.create_array('re', shape=(n_y, n_x), chunks=zarr_chunks, dtype=np.int16,
+                      fill_value=fill_value, overwrite=True, dimension_names=['y', 'x'])
+    root.create_array('im', shape=(n_y, n_x), chunks=zarr_chunks, dtype=np.int16,
+                      fill_value=fill_value, overwrite=True, dimension_names=['y', 'x'])
+    del root, store
 
     # SLC dimensions for bounds checking
     num_lines = prm_rep.get('num_lines')
     num_rng_bins = prm_rep.get('num_rng_bins')
 
-    # Serialize PRM objects to dicts for joblib
+    # Serialize PRM objects to dicts for the workers
     prm_rep_dict = {k: v for k, v in prm_rep.df.itertuples()}
     prm_ref_dict = {k: v for k, v in prm_ref.df.itertuples()}
 
@@ -425,7 +450,7 @@ def _transform_slc_int16_nisar_chunked(outdir, conversion_dir, prm_rep, prm_ref,
         n_chunks_x = (n_x + chunk_x - 1) // chunk_x
         print(f'Processing {n_chunks_y}x{n_chunks_x} = {n_chunks} chunks with n_jobs={n_jobs}')
 
-    # Build argument tuples for ProcessPoolExecutor
+    # Build argument tuples for the chunk workers
     chunk_args = [
         (iy, ix, chunk_y, chunk_x, n_y, n_x,
          outdir, zarr_path,
@@ -439,23 +464,64 @@ def _transform_slc_int16_nisar_chunked(outdir, conversion_dir, prm_rep, prm_ref,
          reference_height, radar_shape, doppler, tide_nodes)
         for iy, ix in chunks
     ]
+    return chunk_args, dict(zarr_path=zarr_path, scale=scale, fill_value=fill_value, t0=_t0_total)
 
-    # Process chunks using subprocess pool with memory isolation
-    # Each worker processes one chunk then exits (max_tasks_per_child=1), releasing memory
-    import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor
 
-    _t0_chunks = time.perf_counter()
-    # the joblib workers of the alignment (the SAT_llt2rat and xcorr workers of this date) stay alive in loky's
-    # reusable executor and hold memory the chunk workers need: stop them, the next joblib step starts its own
-    release_workers()
-    with ProcessPoolExecutor(max_workers=n_jobs, mp_context=mp.get_context('spawn'),
-                             max_tasks_per_child=1) as executor:
-        has_valid = any(list(executor.map(_process_chunk_nisar_worker, chunk_args)))
-    if debug:
-        print(f'PROFILE: SLC ProcessPoolExecutor ({n_chunks} chunks, {n_jobs} workers) {time.perf_counter() - _t0_chunks:.3f}s')
+def _nisar_date_finalize(outdir, prm_rep, prm_ref, scene_name, record_dict, epsg, pol, frequency, prepared, has_valid,
+                         baseline=None, remove_topo_phase=True, reference_height=0.0, debug=False):
+    """
+    Finalize one NISAR item (a date's polarization) after its chunks: the attributes, y and x of its zarr group,
+    consolidated.
 
-    del chunk_args
+    Parameters
+    ----------
+    outdir : str
+        The scene's output directory.
+    prm_rep : PRM
+        The PRM of the item, with the alignment offsets of a repeat date; prm_ref itself on the reference date.
+    prm_ref : PRM
+        The reference PRM, with its orbit.
+    scene_name : str
+        The item's scene: the burst attribute.
+    record_dict : dict
+        The item's scan record (flightDirection, lookDirection, startTime).
+    epsg : int
+        The EPSG code of the output.
+    pol, frequency : str
+        The polarization and frequency attributes.
+    prepared : dict
+        What _nisar_date_prepare returned for the item (zarr_path, scale, fill_value, t0).
+    has_valid : bool
+        Whether any chunk of the item holds a valid output cell.
+    baseline : dict, optional
+        The baselines of a repeat date (Stripmap_transform._align_group_stripmap: _BASELINE_KEYS and B_perpendicular, as
+        SAT_baseline gives them); None (default) on the reference date: BPR and the baseline triples are 0.
+    remove_topo_phase : bool, optional
+        As transform(): the ref_height attribute is NaN (DEM mode) or reference_height.
+    reference_height : float, optional
+        With remove_topo_phase=False: the height of the WGS84 ellipsoid whose flat-earth phase is removed.
+    debug : bool, optional
+        Print debug information.
+
+    Returns
+    -------
+    bool
+        has_valid: whether the item holds a valid output cell (a stored sample other than the fill value); the caller
+        removes a scene without one on any date.
+
+    Examples
+    --------
+    >>> _nisar_date_finalize(outdir, prm, prm_ref, scene_name, record_dict, 32616, 'HH', 'A', prepared, True, baseline)
+    """
+    import os
+    import time
+    import numpy as np
+    import pandas as pd
+    import zarr
+
+    zarr_path = prepared['zarr_path']
+    scale = prepared['scale']
+    fill_value = prepared['fill_value']
 
     # Add metadata directly to zarr without loading data
     attrs = {}
@@ -483,13 +549,13 @@ def _transform_slc_int16_nisar_chunked(outdir, conversion_dir, prm_rep, prm_ref,
     # end) as SAT_baseline gives them, then BPR (this is the cutoff point for to_dataframe). The reference date's
     # are 0, as its BPR: SAT_baseline of a date with itself is undefined (NaN lengths from the closest-approach fit)
     triples = ('baseline_start', 'baseline_center', 'baseline_end', 'alpha_start', 'alpha_center', 'alpha_end')
-    if prm_rep is prm_ref:
+    if baseline is None:
         BPR = 0.0
         attrs.update(dict.fromkeys(triples, 0.0))
     else:
-        baseline = prm_ref.SAT_baseline(prm_rep, search_half_window=_granule_half_window(prm_rep))
-        BPR = baseline.get('B_perpendicular')
-        attrs.update({name: _convert_value(baseline.get(name) + 0) for name in triples})
+        # the date group's baselines of the alignment pass (one SAT_baseline per group)
+        BPR = baseline['B_perpendicular']
+        attrs.update({name: _convert_value(baseline[name] + 0) for name in triples})
     attrs['BPR'] = BPR + 0
 
     # === User-facing attributes AFTER BPR (for Stack.to_dataframe) ===
@@ -574,7 +640,7 @@ def _transform_slc_int16_nisar_chunked(outdir, conversion_dir, prm_rep, prm_ref,
     zarr.consolidate_metadata(store)
 
     if debug:
-        print(f'Total time: {time.perf_counter() - _t0_total:.1f}s')
+        print(f'Total time: {time.perf_counter() - prepared["t0"]:.1f}s')
     return has_valid
 
 
@@ -606,6 +672,10 @@ class Nisar_transform(Nisar_align):
                   debug: bool = False):
         """
         Transform Nisar SLC data to geographic coordinates.
+
+        The polarizations of a date share ONE alignment: the co-pol (HH or VV) defines the date's alignment (geometry, xcorr,
+        tide) and the cross-pol (HV or VH) is resampled on it. A cross-pol without its co-pol on that date forms its own
+        group and aligns itself.
 
         Parameters
         ----------
@@ -673,8 +743,10 @@ class Nisar_transform(Nisar_align):
         n_jobs : int, optional
             Number of parallel workers of every internal step: the geocoding tiles, the alignment
             (SAT_llt2rat and xcorr) and the SLC chunks. None or -1 (default): all cores.
-            Each chunk worker holds one processing chunk, 2 x 2 zarr chunks of at most 32 MiB of complex64 (the
-            S1 rule): lower n_jobs to use less RAM.
+            The repeat dates are aligned in parallel, one date per worker (joblib's loky workers, ended when the
+            alignment is done), then a pool of spawned processes, started for the scene's chunk pass and ended with it,
+            runs the SLC chunks of every date, one chunk at a time each: a worker holds one processing chunk, 2 x 2 zarr
+            chunks of at most 32 MiB of complex64 (the S1 rule): lower n_jobs to use less RAM.
         scheduler : str, optional
             Not used for NISAR (kept for API compatibility).
         tmpdir : str, optional
@@ -729,6 +801,9 @@ class Nisar_transform(Nisar_align):
             try:
                 for var in thread_vars:
                     os.environ[var] = '1'
+                # the pools of this call start with those limits (a joblib pool left by an earlier call keeps the limits it
+                # started with)
+                release_workers()
 
                 if self.DEM is None:
                     raise ValueError('ERROR: DEM is not set. Please create a new instance with a DEM.')
@@ -822,8 +897,14 @@ class Nisar_transform(Nisar_align):
                 tmpdir_base = tmpdir if tmpdir is not None else tempfile.gettempdir()
 
                 def process_scene_sequential(scenes, target, debug=False):
-                    """Process a single scene group with dates processed sequentially. Returns whether the scene is kept
-                    (False: skipped with a NOTE, nothing of it is kept), as S1.transform() for a burst."""
+                    """Process a single scene group, one alignment per date: the repeat dates are aligned in parallel, one
+                    date per task, on joblib's loky pool (pass A), then the chunks of every date run in one pass over a
+                    pool of spawned processes (a standard-library ProcessPoolExecutor, closed after the pass: pass B).
+                    Returns whether the scene is kept (False: skipped with a NOTE, nothing of it is kept), as
+                    S1.transform() for a burst."""
+                    import time
+                    import multiprocessing
+                    from concurrent.futures import ProcessPoolExecutor
                     scene_refs = scenes[0]
                     scene_reps = scenes[1]
                     sceneId = self.sceneId(scene_refs[0][-1])
@@ -880,64 +961,120 @@ class Nisar_transform(Nisar_align):
                                 'SC_height_end': sc_height_result.get('SC_height_end')
                             }
 
-                        # Phase 2: Process dates sequentially
-                        all_dates = scene_reps + scene_refs
-                        for scene_item in all_dates:
-                            is_reference = scene_item in scene_refs
+                        # Phase 2: one alignment per date: a date's co-pol item and its cross-pol item are one group, the
+                        # co-pol first (_date_groups of the stripmap base); the group's PRM, xcorr and baselines are the
+                        # co-pol's, and every item of the group is resampled on them. Two passes on two pools, as the
+                        # stripmap transform: A aligns the repeat dates, one date per task, on joblib's loky pool; B runs the
+                        # chunks of every item of every date, on a pool of spawned processes
+                        all_groups = _date_groups(scene_reps, self.df) + _date_groups(scene_refs, self.df)
+                        # the group, whether it is the reference date, its defining item and that item's reference scene
+                        infos = []
+                        for group in all_groups:
+                            scene_item = group[0]
+                            # the reference item of the group's defining polarization (the xcorr reads it on both dates)
                             scene_ref = [s for s in scene_refs if s[:2] == scene_item[:2]][0]
-                            scene_ref_name = scene_ref[-1]
-                            scene_name = scene_item[-1]
-                            prm_ref = prm_cache[scene_ref_name]
+                            infos.append(dict(group=group, is_reference=scene_item in scene_refs,
+                                              scene_name=scene_item[-1], scene_ref_name=scene_ref[-1]))
 
-                            # Get HDF5 path and polarization for this scene
-                            rec = self.get_record(scene_name)
-                            h5_path = rec['path'].iloc[0]
-                            pol = rec.index.get_level_values(1)[0]
+                        # Pass A carries the mission object (self), which loky sends with cloudpickle: a mission subclass
+                        # defined in a function or a notebook can be sent by value, the standard library's pickle cannot.
+                        # The idle joblib workers of the scene's earlier steps hold memory: stop them, so that the pass
+                        # starts on fresh workers whose first task is an alignment (loky restarts a worker whose memory
+                        # grows by 300 MB after its first task)
+                        release_workers()
+                        repeats = [info for info in infos if not info['is_reference']]
+                        # the alignment and the baselines of every repeat group, one task each (in the caller with debug=True,
+                        # as S1), the baselines with the closest-approach search of the NISAR granule; what a task printed
+                        # and warned is shown in all_groups order
+                        aligned = joblib.Parallel(n_jobs=n_jobs, backend='sequential' if debug else None)(
+                            joblib.delayed(_align_group_stripmap)(self, info['scene_name'], info['scene_ref_name'],
+                                                                  prm_cache[info['scene_ref_name']], alignment_spacing, xcorr,
+                                                                  n_jobs, debug, half_window=_granule_half_window)
+                            for info in repeats)
+                        # the alignment workers exit before the chunk pool opens, so that their memory is free for it
+                        release_workers()
+                        # one registry for the pass: a warning from one location is shown once, as the default filter
+                        # showed it when the dates were aligned in this process
+                        shown = {}
+                        for info, (outcome, text, caught) in zip(repeats, aligned):
+                            print(text, end='')
+                            for message, category, filename, lineno in caught:
+                                warnings.warn_explicit(message, category, filename, lineno, registry=shown)
+                            # NISAR's alignment errors are not XcorrAreaError and propagate from the pass: no date is skipped
+                            assert outcome[0] == 'ok', f'ERROR: unexpected alignment outcome {outcome[0]} of {info["scene_name"]}'
+                            _, info['prm'], info['baseline'] = outcome
+                        del aligned
 
-                            if is_reference:
-                                prm, _, _ = self.align_ref(scene_name, debug=debug, return_slc=False)
-                                prm = prm_ref
-                                baseline_params = None
-                            else:
-                                prm, _, _ = self.align_rep(scene_name, scene_ref_name, prm_ref,
-                                                            degrees=alignment_spacing, debug=debug,
-                                                            return_slc=False, xcorr=xcorr, n_jobs=n_jobs)
-                                baseline_result = prm_ref.SAT_baseline(prm, search_half_window=_granule_half_window(prm))
-                                baseline_params = {
-                                    'baseline_start': baseline_result.get('baseline_start'),
-                                    'baseline_center': baseline_result.get('baseline_center'),
-                                    'baseline_end': baseline_result.get('baseline_end'),
-                                    'alpha_start': baseline_result.get('alpha_start'),
-                                    'alpha_center': baseline_result.get('alpha_center'),
-                                    'alpha_end': baseline_result.get('alpha_end'),
-                                    'B_offset_start': baseline_result.get('B_offset_start'),
-                                    'B_offset_center': baseline_result.get('B_offset_center'),
-                                    'B_offset_end': baseline_result.get('B_offset_end')
-                                }
-
-                            # Build record dict
-                            record_dict = {}
-                            record_reset = rec.reset_index()
-                            for col in record_reset.columns:
-                                val = record_reset[col].iloc[0]
-                                if hasattr(val, 'wkt'):
-                                    record_dict[col] = val.wkt
+                        # Pass B: every item of every group (the reference groups included) is prepared in group order,
+                        # then the chunks of all of them run in one pass
+                        items = []
+                        chunk_args = []
+                        for info in infos:
+                            for item in info['group']:
+                                scene_name = item[-1]
+                                if info['is_reference']:
+                                    # the reference date: each item on its own reference PRM (prm_rep is prm_ref marks it)
+                                    item_ref_name = [s for s in scene_refs if s[:2] == item[:2]][0][-1]
+                                    prm_ref_item = prm_cache[item_ref_name]
+                                    prm_item = prm_ref_item
+                                    baseline = None
                                 else:
-                                    record_dict[col] = val
+                                    item_ref_name = info['scene_ref_name']
+                                    prm_ref_item = prm_cache[item_ref_name]
+                                    prm_item = info['prm']
+                                    baseline = info['baseline']
 
-                            # Use chunked processing for memory efficiency with parallel chunks
-                            valid_dates.append(_transform_slc_int16_nisar_chunked(
-                                outdir=outdir, conversion_dir=conversion_dir,
-                                prm_rep=prm, prm_ref=prm_ref,
-                                scene_name=scene_name, record_dict=record_dict,
-                                epsg=scene_epsg, baseline_params=baseline_params,
-                                sc_height_params=sc_height_cache[scene_ref_name],
-                                remove_tidal_phase=remove_tidal_phase,
-                                remove_topo_phase=remove_topo_phase,
-                                h5_path=h5_path, pol=pol, frequency=self.frequency,
-                                n_jobs=n_jobs, debug=debug,
-                                reference_height=reference_height
-                            ))
+                                # Get HDF5 path and polarization for this scene
+                                rec = self.get_record(scene_name)
+                                h5_path = rec['path'].iloc[0]
+                                pol = rec.index.get_level_values(1)[0]
+
+                                # Build record dict
+                                record_dict = {}
+                                record_reset = rec.reset_index()
+                                for col in record_reset.columns:
+                                    val = record_reset[col].iloc[0]
+                                    if hasattr(val, 'wkt'):
+                                        record_dict[col] = val.wkt
+                                    else:
+                                        record_dict[col] = val
+
+                                # the item's zarr group and chunk arguments; its Doppler centroid is read from its own file
+                                date_args, prepared = _nisar_date_prepare(
+                                    outdir=outdir, conversion_dir=conversion_dir,
+                                    prm_rep=prm_item, prm_ref=prm_ref_item,
+                                    scene_name=scene_name,
+                                    baseline_params=None if baseline is None else {name: baseline[name] for name in _BASELINE_KEYS},
+                                    sc_height_params=sc_height_cache[item_ref_name],
+                                    remove_tidal_phase=remove_tidal_phase,
+                                    remove_topo_phase=remove_topo_phase,
+                                    h5_path=h5_path, pol=pol, frequency=self.frequency,
+                                    n_jobs=n_jobs, debug=debug,
+                                    reference_height=reference_height)
+                                items.append(dict(scene_name=scene_name, prm=prm_item, prm_ref=prm_ref_item, pol=pol,
+                                                  record_dict=record_dict, baseline=baseline, prepared=prepared,
+                                                  chunks=slice(len(chunk_args), len(chunk_args) + len(date_args))))
+                                chunk_args += date_args
+                        # the arguments of the chunks are plain values (no mission object): the pool of the standard
+                        # library's ProcessPoolExecutor, started with spawn, which has no memory guard (a loky worker is
+                        # restarted when its memory grows by 300 MB after its first task, as the chunk tasks make it)
+                        _t0_chunks = time.perf_counter()
+                        with ProcessPoolExecutor(max_workers=n_jobs, mp_context=multiprocessing.get_context('spawn')) as executor:
+                            # whether each chunk holds a valid output cell; the chunks never run in the caller (debug=True too)
+                            chunk_valid = list(executor.map(_process_chunk_nisar_worker, chunk_args))
+                        if debug:
+                            print(f'PROFILE: SLC ProcessPoolExecutor ({len(chunk_args)} chunks, {n_jobs} workers) '
+                                  f'{time.perf_counter() - _t0_chunks:.3f}s')
+                        del chunk_args
+
+                        # the attributes of every item, in group order
+                        for it in items:
+                            valid_dates.append(_nisar_date_finalize(
+                                outdir, it['prm'], it['prm_ref'], it['scene_name'], it['record_dict'], scene_epsg,
+                                it['pol'], self.frequency, it['prepared'], any(chunk_valid[it['chunks']]),
+                                baseline=it['baseline'], remove_topo_phase=remove_topo_phase,
+                                reference_height=reference_height, debug=debug))
+                        del chunk_valid, items, infos
                     except NoOutputGridError:
                         # the bbox meets the footprint but not the output grid (compute_conversion_chunked): nothing is kept
                         print(f'NOTE: {sceneId} skipped: the bbox meets its footprint but not its output grid (no valid output cell).')
@@ -962,7 +1099,7 @@ class Nisar_transform(Nisar_align):
                         return False
                     # Cleanup and consolidate
                     del prm_cache
-                    self.consolidate_metadata(target, record_id=all_dates[-1][-1])
+                    self.consolidate_metadata(target, record_id=all_groups[-1][-1][-1])
                     return True
 
                 n_scenes = len(refreps)

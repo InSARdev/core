@@ -248,7 +248,7 @@ def _process_tile_worker(args):
     """Worker function for processing a single tile in spawned subprocess.
 
     Must be at module level for multiprocessing spawn to pickle it.
-    Each worker processes one tile then exits (max_tasks_per_child=1), releasing memory.
+    The workers are reused across tiles, each processes one tile at a time.
 
     Like S1 burst processing: fully independent, reads DEM from disk, writes zarr chunks.
     No full arrays from main process - computes coordinates locally from grid params.
@@ -630,7 +630,7 @@ def _process_topo_worker(args):
     """Worker function for computing topo (the transform's DEM points gridded in radar coordinates) for a single tile.
 
     Must be at module level for multiprocessing spawn to pickle it.
-    Each worker processes one tile then exits (max_tasks_per_child=1), releasing memory.
+    The workers are reused across tiles, each processes one tile at a time.
 
     As compute_transform_inverse() builds the Sentinel-1 topo (and GMTSAR dem2topo_ra.csh the topo_ra): the DEM
     points of the output grid, mapped to radar coordinates by the transform (azi, rng) and carrying their radius minus
@@ -4721,8 +4721,7 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
                                            dimension_names=['a', 'r'])
 
     # Step 4: Compute transform tile-by-tile using subprocess pool
-    # Each worker processes one tile then exits (max_tasks_per_child=1), releasing memory
-    # This pattern matches S1 processing to prevent memory accumulation
+    # The workers are reused across tiles, each holds one tile at a time
     t0 = time.perf_counter()
     n_tiles = ((n_y + chunk_y - 1) // chunk_y) * ((n_x + chunk_x - 1) // chunk_x)
     row_batch = 512  # Process 512 rows at a time to limit memory
@@ -4778,14 +4777,12 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     if debug:
         print(f'Computing transform: {len(tile_args)} tiles (row_batch={row_batch})...')
 
-    # Process tiles using subprocess pool with memory isolation
-    # Each worker processes one tile then exits, releasing all memory
+    # Process tiles using a subprocess pool: the workers are reused across tiles, each holds one tile at a time
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor
 
     _t0_tiles = time.perf_counter()
-    with ProcessPoolExecutor(max_workers=n_jobs, mp_context=mp.get_context('spawn'),
-                             max_tasks_per_child=1) as executor:
+    with ProcessPoolExecutor(max_workers=n_jobs, mp_context=mp.get_context('spawn')) as executor:
         tile_extents = list(executor.map(_process_tile_worker, tile_args))
     if debug:
         print(f'PROFILE: transform ProcessPoolExecutor ({len(tile_args)} tiles, {n_jobs} workers) {time.perf_counter() - _t0_tiles:.3f}s')
@@ -4842,10 +4839,9 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
         if debug:
             print(f'Computing topo: {len(topo_tile_args)} tiles (margin={margin})...')
 
-        # Process tiles using subprocess pool with memory isolation
+        # Process tiles using a subprocess pool: the workers are reused across tiles, each holds one tile at a time
         _t0_topo = time.perf_counter()
-        with ProcessPoolExecutor(max_workers=n_jobs, mp_context=mp.get_context('spawn'),
-                                 max_tasks_per_child=1) as executor:
+        with ProcessPoolExecutor(max_workers=n_jobs, mp_context=mp.get_context('spawn')) as executor:
             list(executor.map(_process_topo_worker, topo_tile_args))
         if debug:
             print(f'PROFILE: topo ProcessPoolExecutor ({len(topo_tile_args)} tiles, {n_jobs} workers) {time.perf_counter() - _t0_topo:.3f}s')
