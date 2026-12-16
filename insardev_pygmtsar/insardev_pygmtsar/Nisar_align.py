@@ -9,6 +9,7 @@
 # ----------------------------------------------------------------------------
 from .Nisar_slc import Nisar_slc
 from .PRM import PRM
+from insardev_toolkit.utils_pool import loky_pool
 
 
 # re-centring passes after the first measurement of an accepted xcorr patch
@@ -623,10 +624,14 @@ class Nisar_align(Nisar_slc):
         # Parallel xcorr (batch processing, workers reuse file handles)
         import time as _time
         _t0_xcorr = _time.perf_counter()
-        batch_results = Parallel(n_jobs=n_batches)(
-            delayed(_xcorr_batch)(h5_path1, h5_path2, slc_path, batch, patch_size, min_response, cache)
-            for batch in batches
-        )
+        # a loky pool of its own (loky_pool), its workers started for the xcorr and stopped at its end; inside a task of
+        # the transform's alignment pass (joblib's threads in a loky worker) or an outer sequential configuration it
+        # changes nothing
+        with loky_pool():
+            batch_results = Parallel(n_jobs=n_batches)(
+                delayed(_xcorr_batch)(h5_path1, h5_path2, slc_path, batch, patch_size, min_response, cache)
+                for batch in batches
+            )
         results = [r for batch, _ in batch_results for r in batch]
         stops = {k: sum(s[k] for _, s in batch_results) for k in ('gate', 'shift')}
         _t1_xcorr = _time.perf_counter()

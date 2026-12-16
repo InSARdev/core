@@ -245,9 +245,9 @@ def _dem_plus_geoid(dem_h, lat, lon, datum):
 
 
 def _process_tile_worker(args):
-    """Worker function for processing a single tile in spawned subprocess.
+    """Worker function for processing a single tile: a task of the loky pool of compute_conversion_chunked().
 
-    Must be at module level for multiprocessing spawn to pickle it.
+    At module level, so the pool's workers import it by name.
     The workers are reused across tiles, each processes one tile at a time.
 
     Like S1 burst processing: fully independent, reads DEM from disk, writes zarr chunks.
@@ -600,9 +600,10 @@ def _process_tile_worker(args):
         ey = min(by + row_batch, tile_height)
         a, b = iy + by - wy0, iy + ey - wy0
         c, d = ix - wx0, jx - wx0
-        batch_azi = w_azi[a:b, c:d].copy()
-        batch_rng = w_rng[a:b, c:d].copy()
-        batch_ele_out = w_ele[a:b, c:d].copy()
+        # views of the window (zarr takes them as they are)
+        batch_azi = w_azi[a:b, c:d]
+        batch_rng = w_rng[a:b, c:d]
+        batch_ele_out = w_ele[a:b, c:d]
 
         # Write batch to zarr: rounded for the stack, and as computed to the precise transform
         azi_arr[iy + by:iy + ey, ix:jx] = to_int32(batch_azi)
@@ -627,9 +628,10 @@ def _process_tile_worker(args):
 
 
 def _process_topo_worker(args):
-    """Worker function for computing topo (the transform's DEM points gridded in radar coordinates) for a single tile.
+    """Worker function for computing topo (the transform's DEM points gridded in radar coordinates) for a single tile: a
+    task of the loky pool of compute_conversion_chunked().
 
-    Must be at module level for multiprocessing spawn to pickle it.
+    At module level, so the pool's workers import it by name.
     The workers are reused across tiles, each processes one tile at a time.
 
     As compute_transform_inverse() builds the Sentinel-1 topo (and GMTSAR dem2topo_ra.csh the topo_ra): the DEM
@@ -669,7 +671,8 @@ def _process_topo_worker(args):
     # Read the transform window one zarr chunk at a time (each read decompresses only its chunk) and grid it in
     # sub-batches of rows, accumulating the points of the gridding area
     ele_sum = np.zeros(ext_h * ext_w, dtype=np.float64)
-    ele_cnt = np.zeros(ext_h * ext_w, dtype=np.int64)
+    # the point counts per cell, exact in int32 (below 2^31)
+    ele_cnt = np.zeros(ext_h * ext_w, dtype=np.int32)
     batch_y, batch_x = azi_arr.chunks
     for by in range((oy0 // batch_y) * batch_y, oy1, batch_y):
         y0, y1 = max(by, oy0), min(by + batch_y, oy1)
@@ -712,7 +715,8 @@ def _process_topo_worker(args):
     if holes.all():
         return False
     with np.errstate(invalid='ignore', divide='ignore'):
-        topo = (ele_sum / np.maximum(ele_cnt, 1)).reshape(ext_h, ext_w)
+        ele_sum /= np.maximum(ele_cnt, 1)
+    topo = ele_sum.reshape(ext_h, ext_w)
     del ele_sum, ele_cnt
 
     # Fill holes with nearest valid elevation using distance transform (O(n) algorithm)
@@ -794,9 +798,9 @@ def _dem_file_centre(dem_path):
 
 
 def _process_boundary_worker(args):
-    """Worker function for processing a boundary chunk in spawned subprocess.
+    """Worker function for processing a boundary chunk: a task of the loky pool of compute_conversion_chunked().
 
-    Must be at module level for multiprocessing spawn to pickle it.
+    At module level, so the pool's workers import it by name.
 
     Args now contain pre-sliced arrays (chunk_azi, chunk_rng) instead of full arrays.
     Returns the edge's y, x in the output CRS (float32) for the grid bounds, and its precise outline for the
@@ -2731,6 +2735,7 @@ def satellite_llt2rat(lon: np.ndarray, lat: np.ndarray, elevation: np.ndarray,
 
     import os
     from joblib import Parallel, delayed
+    from insardev_toolkit.utils_pool import loky_backend
 
     if n_jobs is None or n_jobs == -1:
         n_jobs = os.cpu_count()
@@ -2744,27 +2749,30 @@ def satellite_llt2rat(lon: np.ndarray, lat: np.ndarray, elevation: np.ndarray,
 
     # Result array: [range_pix, azimuth_pix, range_m, azimuth_time, elevation]
     result = np.zeros((n_points, 5))
-    for i, (azimuth_pix, range_m) in zip(starts, Parallel(n_jobs=n_jobs, return_as='generator')(tasks)):
-        end = i + len(azimuth_pix)
-        azimuth_time = t1 + azimuth_pix / prf
-        range_pix = (range_m - near_range) / range_pixel_size
-        range_pix = range_pix - (rshift + sub_int_r) + chirp_ext
-        azimuth_pix = azimuth_pix - (ashift + sub_int_a)
-        if fd1 != 0.0 and wavelength is not None and vel is not None and num_rng_bins is not None:
-            dr = range_pixel_size
-            dopc = fd1 + fdd1 * (near_range + dr * num_rng_bins / 2.0)
-            rng_abs = np.abs(range_m)
-            rdd = (vel * vel) / rng_abs
-            daa = -0.5 * (wavelength * dopc) / rdd
-            drr = 0.5 * rdd * daa * daa / dr
-            daa_pix = prf * daa
-            range_pix = range_pix + drr
-            azimuth_pix = azimuth_pix + daa_pix
-        result[i:end, 0] = range_pix
-        result[i:end, 1] = azimuth_pix
-        result[i:end, 2] = range_m
-        result[i:end, 3] = azimuth_time
-        result[i:end, 4] = elevation[i:end]
+    # the chunks run on the loky workers of loky_backend (an outer sequential or threading configuration is kept; with
+    # n_jobs=1 joblib runs them in this process); the generator is consumed inside the configuration
+    with loky_backend():
+        for i, (azimuth_pix, range_m) in zip(starts, Parallel(n_jobs=n_jobs, return_as='generator')(tasks)):
+            end = i + len(azimuth_pix)
+            azimuth_time = t1 + azimuth_pix / prf
+            range_pix = (range_m - near_range) / range_pixel_size
+            range_pix = range_pix - (rshift + sub_int_r) + chirp_ext
+            azimuth_pix = azimuth_pix - (ashift + sub_int_a)
+            if fd1 != 0.0 and wavelength is not None and vel is not None and num_rng_bins is not None:
+                dr = range_pixel_size
+                dopc = fd1 + fdd1 * (near_range + dr * num_rng_bins / 2.0)
+                rng_abs = np.abs(range_m)
+                rdd = (vel * vel) / rng_abs
+                daa = -0.5 * (wavelength * dopc) / rdd
+                drr = 0.5 * rdd * daa * daa / dr
+                daa_pix = prf * daa
+                range_pix = range_pix + drr
+                azimuth_pix = azimuth_pix + daa_pix
+            result[i:end, 0] = range_pix
+            result[i:end, 1] = azimuth_pix
+            result[i:end, 2] = range_m
+            result[i:end, 3] = azimuth_time
+            result[i:end, 4] = elevation[i:end]
 
     return result
 
@@ -4514,6 +4522,7 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     import xarray as xr
     import joblib
     import cv2
+    from insardev_toolkit.utils_pool import loky_pool
 
     t0_total = time.perf_counter()
 
@@ -4612,15 +4621,13 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     n_bnd = sum(edge_azi.size for edge_azi, _ in edges[:4])
     del edges
 
-    # Parallel execution - reuse workers (boundary tasks are small)
-    import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor
-
+    # Parallel execution (boundary tasks are small): a loky pool of its own (loky_pool), its workers started for these
+    # tasks and stopped when they end; with n_jobs=1 joblib runs the tasks in this process
     _t0_bnd = time.perf_counter()
-    with ProcessPoolExecutor(max_workers=n_jobs, mp_context=mp.get_context('spawn')) as executor:
-        results = list(executor.map(_process_boundary_worker, worker_args))
+    with loky_pool():
+        results = joblib.Parallel(n_jobs=n_jobs)(joblib.delayed(_process_boundary_worker)(a) for a in worker_args)
     if debug:
-        print(f'PROFILE: boundary ProcessPoolExecutor ({len(worker_args)} tasks, {n_jobs} workers) {time.perf_counter() - _t0_bnd:.3f}s')
+        print(f'PROFILE: boundary pool ({len(worker_args)} tasks, {n_jobs} workers) {time.perf_counter() - _t0_bnd:.3f}s')
     del worker_args
 
     # the grid bounds from the outer lines (the boundary worker's positions); the precise outlines of all the lines, for the
@@ -4777,15 +4784,13 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     if debug:
         print(f'Computing transform: {len(tile_args)} tiles (row_batch={row_batch})...')
 
-    # Process tiles using a subprocess pool: the workers are reused across tiles, each holds one tile at a time
-    import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor
-
+    # Process tiles on a loky pool of its own (loky_pool: its workers start for the tiles and stop when they end; with
+    # n_jobs=1 joblib runs the tasks in this process): the workers are reused across tiles, each holds one tile at a time
     _t0_tiles = time.perf_counter()
-    with ProcessPoolExecutor(max_workers=n_jobs, mp_context=mp.get_context('spawn')) as executor:
-        tile_extents = list(executor.map(_process_tile_worker, tile_args))
+    with loky_pool():
+        tile_extents = joblib.Parallel(n_jobs=n_jobs)(joblib.delayed(_process_tile_worker)(a) for a in tile_args)
     if debug:
-        print(f'PROFILE: transform ProcessPoolExecutor ({len(tile_args)} tiles, {n_jobs} workers) {time.perf_counter() - _t0_tiles:.3f}s')
+        print(f'PROFILE: transform pool ({len(tile_args)} tiles, {n_jobs} workers) {time.perf_counter() - _t0_tiles:.3f}s')
 
     del tile_args
 
@@ -4839,12 +4844,13 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
         if debug:
             print(f'Computing topo: {len(topo_tile_args)} tiles (margin={margin})...')
 
-        # Process tiles using a subprocess pool: the workers are reused across tiles, each holds one tile at a time
+        # Process tiles on a loky pool of its own (loky_pool: its workers start for the topo tiles and stop when they
+        # end; with n_jobs=1 joblib runs the tasks in this process): each worker holds one tile at a time
         _t0_topo = time.perf_counter()
-        with ProcessPoolExecutor(max_workers=n_jobs, mp_context=mp.get_context('spawn')) as executor:
-            list(executor.map(_process_topo_worker, topo_tile_args))
+        with loky_pool():
+            joblib.Parallel(n_jobs=n_jobs)(joblib.delayed(_process_topo_worker)(a) for a in topo_tile_args)
         if debug:
-            print(f'PROFILE: topo ProcessPoolExecutor ({len(topo_tile_args)} tiles, {n_jobs} workers) {time.perf_counter() - _t0_topo:.3f}s')
+            print(f'PROFILE: topo pool ({len(topo_tile_args)} tiles, {n_jobs} workers) {time.perf_counter() - _t0_topo:.3f}s')
 
         del topo_tile_args
 

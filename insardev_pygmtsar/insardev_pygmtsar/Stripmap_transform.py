@@ -58,7 +58,8 @@ def _date_groups(items: list, records) -> list:
 
 def _process_chunk_stripmap_worker(args):
     """
-    Wrapper for the chunk pass of the transform's process pool - unpacks tuple and calls _process_chunk_stripmap.
+    Wrapper for the chunk pass of the transform (a task of the scene's chunk pool, pass B) - unpacks tuple and calls
+    _process_chunk_stripmap.
 
     Parameters
     ----------
@@ -90,9 +91,9 @@ def _process_chunk_stripmap(iy, ix, chunk_y, chunk_x, n_y, n_x,
     """
     Process a single output chunk of every polarization of one date - designed for parallel execution.
 
-    All parameters are serializable (no xarray/PRM objects) for the pool's worker processes. The workers of the chunk pass's pool
-    (the spawned processes of one scene) run the chunks of every date, one chunk at a time each, and keep no data of a chunk
-    after it. The polarizations of the
+    All parameters are serializable (no xarray/PRM objects) for the pool's worker processes. The workers of the chunk pass
+    (a loky pool of its own per scene, started for the pass and stopped at its end) run the chunks of every date, one chunk
+    at a time each, and keep no data of a chunk after it. The polarizations of the
     date share one alignment (the co-pol's): every block reads the box of each polarization from its SLC file and remaps it with the same maps, and the flat-earth, topo and
     tide phase of a block is computed once and applied to every polarization. tide_nodes are the tidal phase nodes of
     tidal_phase_nodes() (None: no tide) of the whole scene, so the chunk's values do not depend on the chunk size.
@@ -190,7 +191,8 @@ def _process_chunk_stripmap(iy, ix, chunk_y, chunk_x, n_y, n_x,
     # Use original azi/rng in both equations (bilinear model requires original coords)
     if alignment_params is not None:
         rshift, ashift, stretch_r, a_stretch_r, stretch_a, a_stretch_a = alignment_params
-        azi_orig, rng_orig = azi_chunk.copy(), rng_chunk.copy()
+        # the original arrays themselves: nothing writes them, and both names are rebound to new arrays below
+        azi_orig, rng_orig = azi_chunk, rng_chunk
         rng_chunk = (rng_orig + rshift + stretch_r * rng_orig + a_stretch_r * azi_orig).astype(np.float32)
         azi_chunk = (azi_orig + ashift + stretch_a * rng_orig + a_stretch_a * azi_orig).astype(np.float32)
         del azi_orig, rng_orig
@@ -368,7 +370,7 @@ def _process_chunk_stripmap(iy, ix, chunk_y, chunk_x, n_y, n_x,
             # Geocode phase to the output block at the reference coordinates (cell k is centred on a[k])
             phase_local_a = (azi_ref[by0:by1, bx0:bx1] - topo_a_coords[0]).astype(np.float32)
             phase_local_r = (rng_ref[by0:by1, bx0:bx1] - topo_r_coords[0]).astype(np.float32)
-            phase_proj = cv2.remap(phase_chunk.values.astype(np.float32),
+            phase_proj = cv2.remap(phase_chunk.values.astype(np.float32, copy=False),
                                    phase_local_r, phase_local_a,
                                    interpolation=cv2.INTER_LINEAR,
                                    borderMode=cv2.BORDER_REPLICATE)
@@ -424,8 +426,8 @@ def _align_group_stripmap(obj, scene_name, scene_ref_name, prm_ref, alignment_sp
     of the date (SAT_baseline of the reference with it, the closest-approach search of half_window: the stripmap repeat record
     by default, the NISAR granule for Nisar_transform). What it prints
     and the warnings it raises are captured and returned: the caller prints and re-issues them in the order of the dates.
-    The task runs in a worker of joblib's loky pool, which pickles its arguments with cloudpickle: the mission object obj
-    may be of a class defined in a function or a notebook.
+    The task runs on one of the loky workers of the scene's alignment pass (loky_pool), which pickle its arguments with
+    cloudpickle: the mission object obj may be of a class defined in a function or a notebook.
 
     Parameters
     ----------
@@ -968,9 +970,9 @@ class Stripmap_transform(Stripmap_align):
         n_jobs : int, optional
             Number of parallel workers of every internal step: the geocoding tiles, the alignment
             (SAT_llt2rat and xcorr) and the SLC chunks. None or -1 (default): all cores.
-            The repeat dates are aligned in parallel, one date per worker (joblib's loky workers, ended when the
-            alignment is done), then a pool of spawned processes, started for the scene's chunk pass and ended with it, runs
-            the SLC chunks of every date, one chunk at a time each: a worker holds one processing chunk of every polarization, 2 x 2 zarr chunks of at most 32 MiB of
+            The repeat dates are aligned in parallel, one date per worker, then the SLC chunks of every date run in
+            parallel, one chunk at a time per worker (each step is a pool of joblib's loky workers of its own, started for
+            the step and stopped at its end): a worker holds one processing chunk of every polarization, 2 x 2 zarr chunks of at most 32 MiB of
             complex64 each (the S1 rule): lower n_jobs to use less RAM.
         scheduler : str, optional
             Not used for stripmap (kept for API compatibility).
@@ -1074,8 +1076,8 @@ class Stripmap_transform(Stripmap_align):
                 def process_scene_sequential(scenes, target, debug=False):
                     """
                     Process a single scene group, one alignment per date: the repeat dates are aligned in parallel, one date
-                    per task, on joblib's loky pool (pass A), then the chunks of every date run in one pass over a pool of
-                    spawned processes (a standard-library ProcessPoolExecutor, closed after the pass: pass B).
+                    per task (pass A), then the chunks of every date run in one pass (pass B), each pass a loky pool of
+                    its own (loky_pool, n_jobs workers), its workers started for the pass and stopped at its end.
 
                     A scene whose reference misses the bbox (NoOutputGridError), a repeat date too little overlapping the
                     reference to align (XcorrAreaError) and a date with no valid output cell are skipped, each with a NOTE;
@@ -1091,9 +1093,8 @@ class Stripmap_transform(Stripmap_align):
                     >>> process_scene_sequential(refreps[0], 'stack')
                     """
                     import joblib
-                    import multiprocessing
-                    from concurrent.futures import ProcessPoolExecutor
                     import pandas as pd
+                    from insardev_toolkit.utils_pool import loky_pool
                     from .utils_satellite import NoOutputGridError
                     scene_refs = scenes[0]
                     scene_reps = scenes[1]
@@ -1163,9 +1164,9 @@ class Stripmap_transform(Stripmap_align):
                             }
 
                         # Phase 2: one alignment per date: a date's co-pol item and its cross-pol item are one group, the
-                        # co-pol first (_date_groups); the group's PRM, xcorr and tide are the co-pol's. Two passes on two
-                        # pools: A aligns the repeat dates, one date per task, on joblib's loky pool; B runs the chunks of
-                        # every date kept, on a pool of spawned processes
+                        # co-pol first (_date_groups); the group's PRM, xcorr and tide are the co-pol's. Two passes, each a
+                        # loky pool of its own: A aligns the repeat dates, one date per task; B runs the chunks of every date
+                        # kept
                         all_dates = self._date_groups(scene_reps, self.df) + self._date_groups(scene_refs, self.df)
                         # the group's defining item, its reference scene, its polarizations and its date, in all_dates order
                         infos = []
@@ -1193,20 +1194,16 @@ class Stripmap_transform(Stripmap_align):
 
                         # Pass A carries the mission object (self), which loky sends with cloudpickle: a mission subclass
                         # defined in a function or a notebook can be sent by value, the standard library's pickle cannot.
-                        # The idle joblib workers of the scene's earlier steps hold memory: stop them, so that the pass
-                        # starts on fresh workers whose first task is an alignment (loky restarts a worker whose memory
-                        # grows by 300 MB after its first task)
-                        release_workers()
+                        # It runs on a loky pool of its own (loky_pool), its workers started for the pass and stopped at its end
                         repeats = [info for info in infos if not info['is_reference']]
                         # the alignment and the baselines of every repeat group, one task each (in the caller with debug=True,
                         # as S1); what a task printed and warned is shown in all_dates order
-                        aligned = joblib.Parallel(n_jobs=n_jobs, backend='sequential' if debug else None)(
-                            joblib.delayed(_align_group_stripmap)(self, info['scene_name'], info['scene_ref_name'],
-                                                                  prm_cache[info['scene_ref_name']], alignment_spacing, xcorr,
-                                                                  n_jobs, debug)
-                            for info in repeats)
-                        # the alignment workers exit before the chunk pool opens, so that their memory is free for it
-                        release_workers()
+                        with loky_pool():
+                            aligned = joblib.Parallel(n_jobs=n_jobs, backend='sequential' if debug else None)(
+                                joblib.delayed(_align_group_stripmap)(self, info['scene_name'], info['scene_ref_name'],
+                                                                      prm_cache[info['scene_ref_name']], alignment_spacing,
+                                                                      xcorr, n_jobs, debug)
+                                for info in repeats)
                         # one registry for the pass: a warning from one location is shown once, as the default filter
                         # showed it when the dates were aligned in this process
                         shown = {}
@@ -1249,12 +1246,12 @@ class Stripmap_transform(Stripmap_align):
                                 native=self._native_geometry(prm))
                             info['chunks'] = slice(len(chunk_args), len(chunk_args) + len(date_args))
                             chunk_args += date_args
-                        # the arguments of the chunks are plain values (no mission object): the pool of the standard
-                        # library's ProcessPoolExecutor, started with spawn, which has no memory guard (a loky worker is
-                        # restarted when its memory grows by 300 MB after its first task, as the chunk tasks make it)
-                        with ProcessPoolExecutor(max_workers=n_jobs, mp_context=multiprocessing.get_context('spawn')) as executor:
-                            # whether each chunk holds a valid output cell; the chunks never run in the caller (debug=True too)
-                            chunk_valid = list(executor.map(_process_chunk_stripmap_worker, chunk_args))
+                        # the chunk tasks run on a loky pool of their own (loky_pool, its workers started for the pass and
+                        # stopped at its end; with n_jobs=1 in this process, joblib's rule; debug=True does not change pass
+                        # B): whether each chunk holds a valid output cell
+                        with loky_pool():
+                            chunk_valid = joblib.Parallel(n_jobs=n_jobs)(
+                                joblib.delayed(_process_chunk_stripmap_worker)(a) for a in chunk_args)
                         del chunk_args
 
                         # (date, the zarr groups of its polarizations, whether they hold a valid output cell) of every group

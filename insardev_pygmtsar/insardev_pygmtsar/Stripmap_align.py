@@ -8,6 +8,7 @@
 # See the LICENSE file in the insardev_pygmtsar directory for license terms.
 # ----------------------------------------------------------------------------
 from .PRM import PRM
+from insardev_toolkit.utils_pool import loky_pool
 # the mission-agnostic xcorr estimator of NISAR, as it is
 from .Nisar_align import _xcorr_pc, _xcorr_recentre, XCORR_RECENTRE_PASSES
 from .Nisar_align import _xcorr_area_error as _nisar_xcorr_area_error
@@ -687,11 +688,15 @@ class Stripmap_align:
         batches = [patches[i:i+batch_size] for i in range(0, len(patches), batch_size)]
 
         _t0_xcorr = _time.perf_counter()
-        batch_results = Parallel(n_jobs=n_batches)(
-            delayed(_xcorr_batch)(img_path1, img_path2, batch, patch_size, self._slc_box, fdc, min_response,
-                                  range_ratio=range_ratio)
-            for batch in batches
-        )
+        # a loky pool of its own (loky_pool), its workers started for the xcorr and stopped at its end; inside a task of
+        # the transform's alignment pass (joblib's threads in a loky worker) or an outer sequential configuration it
+        # changes nothing
+        with loky_pool():
+            batch_results = Parallel(n_jobs=n_batches)(
+                delayed(_xcorr_batch)(img_path1, img_path2, batch, patch_size, self._slc_box, fdc, min_response,
+                                      range_ratio=range_ratio)
+                for batch in batches
+            )
         results = [r for batch, _ in batch_results for r in batch]
         stops = {k: sum(s[k] for _, s in batch_results) for k in ('gate', 'shift')}
         _t1_xcorr = _time.perf_counter()

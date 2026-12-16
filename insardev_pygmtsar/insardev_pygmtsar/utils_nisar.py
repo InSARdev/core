@@ -418,7 +418,8 @@ def nisar_slc(h5_path: str, pol: str = 'HH', frequency: str = 'B',
 
         slc = slc_ds[row_slice, col_slice]
 
-    return slc.astype(np.complex64)
+    # the file's complex64 array itself, a copy only for another stored type
+    return slc.astype(np.complex64, copy=False)
 
 
 def nisar_doppler_centroid(h5_path: str, frequency: str, azi, rng):

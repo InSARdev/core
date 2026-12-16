@@ -1128,7 +1128,9 @@ class ASF(progressbar_joblib):
             Full NISAR granule ID.
         polarizations : list or None
             The requested polarizations. None: the polarizations the product has, read from the metadata of a file
-            of the granule that exists (the listOfPolarizations of the frequencies it holds).
+            of the granule that exists: the attribute granulePolarizations of the listOfPolarizations of each frequency it
+            holds (the dataset's values are the file's own polarization), or, in a file written before that attribute,
+            the dataset's values (then the granule's list).
 
         Returns
         -------
@@ -1148,10 +1150,13 @@ class ASF(progressbar_joblib):
             if first is None:
                 return False
             path = ASF._nisar_path(basedir, granule_id, first)
-            # a file holds the frequencies it was downloaded with, each with the product's list
+            # a file holds the frequencies it was downloaded with, each with the product's list: the attribute
+            # granulePolarizations of its listOfPolarizations (whose values are the file's polarization), or the values of
+            # a file written before that attribute
             with h5open(path) as h5:
                 keys = [f'science/LSAR/RSLC/swaths/{freq}/listOfPolarizations' for freq in ('frequencyA', 'frequencyB')]
-                lists = [h5[key][()] for key in keys if key in h5]
+                lists = [h5[key].attrs['granulePolarizations'] if 'granulePolarizations' in h5[key].attrs else h5[key][()]
+                         for key in keys if key in h5]
             if not lists:
                 print(f'WARNING: {path} has no science/LSAR/RSLC/swaths/frequency*/listOfPolarizations, so the '
                       f'polarizations of the product are unknown here: its metadata is downloaded to find them, and '
@@ -2725,16 +2730,37 @@ class ASF(progressbar_joblib):
         return data, signed[0]
 
     @staticmethod
-    def _cache_answer(proxy, granule_id, offset, length, session, skip=0, plain=False):
+    def _cache_answer(proxy, granule_id, offset, length, session, skip=0, plain=False, coded=True):
         """The open answer of a cache proxy to the single-block request GET <proxy>/<granule_id>/<offset>/<length>.bin,
         and the bytes it serves from offset (HTTP.served: the fewer bytes its uncoded Content-Length announces, else
         length), for HTTP.resumed. An error status raises (HTTP.send), and an upstream answer other than 206 named by the
         proxy (X-Upstream-Status) raises IOError before a byte of the body is read (ASF._cache_range). The proxy is asked
         for an uncoded answer (Accept-Encoding: identity). From a location of plain files of these requests (plain=True,
         ASF.download(origin=...)) the request without skip asks 'Accept-Encoding: gzip' (the answer decoded as it
-        arrives, HTTP.iter_body); with skip the same path is asked from its byte skip on, 'Range: bytes=<skip>-<length -
-        1>' with 'Accept-Encoding: identity', answered 206 with a Content-Range from skip (HTTP.range_served), and n
-        counts the bytes from offset + skip.
+        arrives, HTTP.iter_body), or 'Accept-Encoding: identity' with coded=False; with skip the same path is asked from
+        its byte skip on, 'Range: bytes=<skip>-<length - 1>' with 'Accept-Encoding: identity', answered 206 with a
+        Content-Range from skip (HTTP.range_served), and n counts the bytes from offset + skip.
+
+        Parameters
+        ----------
+        proxy : str
+            Base URL of the cache proxy, or of a location of plain files of its requests (plain=True).
+        granule_id : str
+            The granule ID the proxy knows.
+        offset : int
+            First byte of the range in the granule's file.
+        length : int
+            Number of bytes of the range.
+        session : requests.Session
+            Session of the request.
+        skip : int
+            The bytes of the answer already read (the plain route): the same path is asked from byte skip on by a
+            Range. Default 0.
+        plain : bool
+            proxy is a location of plain files of the proxy's requests (an origin). Default False.
+        coded : bool
+            A plain origin's whole answer is asked as gzip (decoded as it arrives); False asks it uncoded, for data that
+            is compressed already (NISAR). Default True.
 
         Returns
         -------
@@ -2750,8 +2776,8 @@ class ASF(progressbar_joblib):
 
         url = f"{proxy}/{granule_id}/{offset}/{length}.bin"
         # an uncoded answer carries its Content-Length (HTTP.resumed refuses a longer one); a plain file of an origin is
-        # asked whole as gzip (decoded as it arrives, its decoded length checked), a Range of it uncoded
-        headers = {'Accept-Encoding': 'gzip' if plain and not skip else 'identity'}
+        # asked whole as gzip (decoded as it arrives, its decoded length checked) unless coded=False, a Range of it uncoded
+        headers = {'Accept-Encoding': 'gzip' if plain and coded and not skip else 'identity'}
         if skip:
             headers['Range'] = f'bytes={skip}-{length - 1}'
         resp = send(session.get, url, headers=headers, stream=True, timeout=120)
@@ -2777,7 +2803,8 @@ class ASF(progressbar_joblib):
 
     @staticmethod
     def _cache_range(proxy, granule_id, offset, length, min_rate, min_rate_window, session=None, retries=1,
-                     timeout_second=0, what=None, progress=None, check=None, plain=False, store=None, compress=False):
+                     timeout_second=0, what=None, progress=None, check=None, plain=False, store=None, compress=False,
+                     coded=True):
         """Fetch a byte range of a granule from a cache proxy: GET <proxy>/<granule_id>/<offset>/<length>.bin, resumed
         (HTTP.resumed): a retry asks only for the bytes the range does not have yet,
         <proxy>/<granule_id>/<offset + done>/<length - done>.bin.
@@ -2796,8 +2823,9 @@ class ASF(progressbar_joblib):
         these headers keeps the texts without the note. From a location of plain files of these requests (plain=True,
         ASF.download(origin=...)) the first request asks 'Accept-Encoding: gzip' (no Range; its body decoded as it
         arrives, HTTP.iter_body, the lengths checked on the decoded bytes, a Content-Length compared only for an uncoded
-        answer), and a retry asks the same path for the rest by 'Range: bytes=<done>-<length - 1>' with
-        'Accept-Encoding: identity' (the location holds no file of another offset or length).
+        answer), or 'Accept-Encoding: identity' with coded=False, and a retry asks the same path for the rest by
+        'Range: bytes=<done>-<length - 1>' with 'Accept-Encoding: identity' (the location holds no file of another offset
+        or length).
 
         Parameters
         ----------
@@ -2840,6 +2868,9 @@ class ASF(progressbar_joblib):
             <proxy>/<granule_id>/<offset>/<length>.bin.gz, with no Range header and 'Accept-Encoding: identity', and
             its body is decoded as it arrives (HTTP.resumed gz=True: a retry asks the whole file again, the decoded bytes
             already kept skipped). Otherwise unused. Default False.
+        coded : bool
+            A plain origin's whole answer is asked as gzip (decoded as it arrives); False asks it uncoded, for data that
+            is compressed already (NISAR) (ASF._cache_answer). Default True.
 
         Returns
         -------
@@ -2879,7 +2910,8 @@ class ASF(progressbar_joblib):
                             resp.headers.get('cf-cache-status', '').upper() == 'HIT')
                 return resp, length
             if plain:
-                resp, n, _ = ASF._cache_answer(proxy, granule_id, offset, length, sess, skip=done, plain=True)
+                resp, n, _ = ASF._cache_answer(proxy, granule_id, offset, length, sess, skip=done, plain=True,
+                                               coded=coded)
             else:
                 resp, n, _ = ASF._cache_answer(proxy, granule_id, offset + done, length - done, sess)
             # Check both X-Cache (proxy) and cf-cache-status (CDN) headers
@@ -2895,7 +2927,7 @@ class ASF(progressbar_joblib):
 
     @staticmethod
     def _cache_pieces(proxy, granule_id, pieces, min_rate, min_rate_window, minimum, session=None, retries=1,
-                      timeout_second=0, what=None, plain=False, store=None, compress=False):
+                      timeout_second=0, what=None, plain=False, store=None, compress=False, coded=True):
         """The bytes of the pieces [(offset, length), ...] of a granule in order, by the multi-offset request of the
         NISAR cache proxy GET <proxy>/<granule_id>/<off1>_<len1>,.../ranges.bin, resumed (HTTP.resumed): a retry asks
         only for the bytes not read yet, the pieces from byte done of the answer (the cut piece from its next byte); a
@@ -2906,9 +2938,9 @@ class ASF(progressbar_joblib):
         retry cannot change (HTTP.final) raises at once; every failed attempt is printed as HTTP.resumed prints it. From a
         location of plain files of these requests (plain=True, ASF.download(origin=...)) the first request asks
         'Accept-Encoding: gzip' (no Range; its body decoded as it arrives, HTTP.iter_body, the lengths checked on the
-        decoded bytes, a Content-Length compared only for an uncoded answer), and a retry asks the same path for the rest
-        by 'Range: bytes=<done>-<total - 1>' with 'Accept-Encoding: identity' (the location holds no file of another
-        list of pieces).
+        decoded bytes, a Content-Length compared only for an uncoded answer), or 'Accept-Encoding: identity' with
+        coded=False, and a retry asks the same path for the rest by 'Range: bytes=<done>-<total - 1>' with
+        'Accept-Encoding: identity' (the location holds no file of another list of pieces).
 
         Parameters
         ----------
@@ -2942,6 +2974,9 @@ class ASF(progressbar_joblib):
             <proxy>/<granule_id>/<off1>_<len1>,.../ranges.bin.gz, with no Range header and 'Accept-Encoding: identity',
             and its body is decoded as it arrives (HTTP.resumed gz=True: a retry asks the whole file again, the decoded
             bytes already kept skipped). Otherwise unused. Default False.
+        coded : bool
+            A plain origin's whole answer is asked as gzip (decoded as it arrives); False asks it uncoded, for data that
+            is compressed already (NISAR) (ASF._cache_answer). Default True.
 
         Returns
         -------
@@ -2980,9 +3015,9 @@ class ASF(progressbar_joblib):
                 return resp, total
             if plain:
                 # the same path, from byte done of its answer: asked whole as gzip (decoded as it arrives, its decoded
-                # length checked), a Range of it uncoded
+                # length checked) unless coded=False, a Range of it uncoded
                 url = f"{proxy}/{granule_id}/{','.join(f'{o}_{n}' for o, n in pieces)}/ranges.bin"
-                headers = {'Accept-Encoding': 'identity' if done else 'gzip'}
+                headers = {'Accept-Encoding': 'gzip' if coded and not done else 'identity'}
                 if done:
                     headers['Range'] = f'bytes={done}-{total - 1}'
                 resp = send(sess.get, url, headers=headers, stream=True, timeout=120)
@@ -3008,7 +3043,7 @@ class ASF(progressbar_joblib):
                 resp = send(sess.get, url, headers={'Accept-Encoding': 'identity'}, stream=True, timeout=120)
                 count = served(resp, need)
             else:
-                resp, count, _ = ASF._cache_answer(proxy, granule_id, rest[0][0], rest[0][1], sess)
+                resp, count, _ = ASF._cache_answer(proxy, granule_id, rest[0][0], rest[0][1], sess, coded=coded)
             # Check both X-Cache (proxy) and cf-cache-status (CDN) headers
             hits.append(resp.headers.get('X-Cache', '').upper() == 'HIT' or
                         resp.headers.get('cf-cache-status', '').upper() == 'HIT')
@@ -3547,13 +3582,13 @@ class ASF(progressbar_joblib):
             Not used by the NISAR download: each granule opens its own session with the ASF login (_get_asf_session).
             Kept for the signature shared with the Sentinel-1 download.
         n_jobs : int or None
-            Without a username (the cache-proxy path) the number of parallel joblib workers for the blocks and small
-            chunks, at most two per CPU (HTTP.download_jobs; negative values follow joblib: -1 all CPUs); 1 or debug downloads them sequentially. With a username
-            the granules are downloaded one after another whatever the value. None is set to the NISAR default of 4
-            first.
+            Without a username (the cache-proxy path) the number of threads of this process that download the blocks and
+            small chunks, at most two per CPU (HTTP.download_jobs; negative values follow joblib: -1 all CPUs); 1 or debug
+            downloads them sequentially. With a username the granules are downloaded one after another whatever the
+            value. None is set to the NISAR default of 4 first.
         joblib_backend : str
-            Not read by the NISAR download: the cache-proxy path picks its own backend (loky, or sequential for
-            n_jobs 1 or debug), and the credential path starts no joblib pool. Kept for the signature shared with the
+            Not read by the NISAR download: the cache-proxy path downloads in threads of this process (or sequentially
+            for n_jobs 1 or debug), and the credential path starts no joblib pool. Kept for the signature shared with the
             Sentinel-1 download.
         skip_exist : bool
             True skips the polarization files that exist (ASF._nisar_exists), and a granule whose files all exist is
@@ -3587,7 +3622,7 @@ class ASF(progressbar_joblib):
             with store each answer stored as <key>.gz, with origin every request asks <path>.gz; the request paths
             planned with 3 bytes kept free for '.gz'. Used with origin or store only (the cache route). Default False.
         """
-        # NISAR-specific default: 4 parallel jobs (optimal for Colab with decompression)
+        # NISAR-specific default: 4 parallel jobs (optimal for Colab)
         if n_jobs is None:
             n_jobs = 4
 
@@ -3920,17 +3955,19 @@ class ASF(progressbar_joblib):
                                   f"Data: {total_data_b/(1024**3):.2f} GB, "
                                   f"Span: {span_size_b/(1024**3):.2f} GB ({overhead_b:.1f}% overhead)")
 
-                    # the metadata of the polarization: the values of its datasets fetched in one batch of ranges
-                    with metadata_bar():
-                        metadata = self._read_nisar_metadata_direct(pol, remote)
+                    # the metadata of the polarization, read by the writer on its exit: the values of its datasets fetched
+                    # in one batch of ranges, its masks cut to the written window
+                    def read_metadata(window):
+                        with metadata_bar():
+                            return self._read_nisar_metadata_direct(pol, remote, window=window)
 
                     write_debug = debug and (position is None)
                     if write_debug:
                         n_chunks_total = sum(len(ci['chunks']) for ci in (chunk_info_a, chunk_info_b) if ci is not None)
-                        print(f"    Writing {n_chunks_total} chunks + {len(metadata)-1} metadata datasets...")
+                        print(f"    Writing {n_chunks_total} chunks...")
 
                     # frequencyA, then frequencyB: each block read (its own attempts) and its chunks written at once
-                    with self._nisar_stream_writer(out_path, pol, chunk_info_a, chunk_info_b, lambda: metadata,
+                    with self._nisar_stream_writer(out_path, pol, chunk_info_a, chunk_info_b, read_metadata,
                                                    bbox_info) as write:
                         for freq, chunk_info in (('A', chunk_info_a), ('B', chunk_info_b)):
                             if chunk_info is None:
@@ -4010,9 +4047,10 @@ class ASF(progressbar_joblib):
             Bounding box (west, south, east, north) in WGS84.
             If provided, only download blocks covering this area.
         n_jobs : int
-            Number of parallel granule downloads (uses loky backend), at most two per CPU this process may use (a larger
-            number is capped, with a note). Negative values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises
-            ValueError.
+            Number of threads of this process that download the blocks and the single chunks of a polarization, at most
+            two per CPU this process may use (a larger number is capped, with a note). Negative values follow joblib: -1
+            all CPUs, -2 all but one, and so on; 0 raises ValueError. The blocks are written in their order as they are
+            answered, at most 2 * n_jobs of them submitted and not yet written.
         skip_exist : bool
             Skip the polarizations whose files already exist in basedir.
         retries : int
@@ -4048,7 +4086,7 @@ class ASF(progressbar_joblib):
             as <key>.gz (read as without compress), from an origin every request asks <path>.gz, decoded as it arrives
             (ASF._cache_range and ASF._cache_pieces compress). Default False: the plain answers, the paths of today.
         """
-        # NISAR-specific default: 4 parallel jobs (optimal for Colab with decompression)
+        # NISAR-specific default: 4 parallel jobs (optimal for Colab)
         if n_jobs is None:
             n_jobs = 4
 
@@ -4058,7 +4096,6 @@ class ASF(progressbar_joblib):
         import pandas as pd
         from tqdm.auto import tqdm
         import os
-        from joblib import Parallel, delayed
         from .HTTP import MAGIC_HDF5
 
         # Minimum total of a multi-range request (.../ranges.bin), the proxy's own message: "Total size 426567 below min 1048576".
@@ -4271,9 +4308,10 @@ class ASF(progressbar_joblib):
         def multi_range(gid, pieces, what):
             """The bytes of the pieces of granule gid by the multi-offset request, resumed (ASF._cache_pieces, the
             retries of the route)."""
+            # NISAR's HDF5 chunks are compressed already, so the reads ask an uncoded answer (the user, 2026-12-16)
             return ASF._cache_pieces(proxy, gid, pieces, min_rate, min_rate_window, MIN_MULTI_BLOCK,
                                      retries=retries, timeout_second=timeout_second, what=what, plain=plain,
-                                     store=store, compress=compress)
+                                     store=store, compress=compress, coded=False)
 
         # The most bytes of one metadata request to the proxy (single-block or multi-offset): 64 MiB, below the proxy's
         # 128 MB top limit
@@ -4302,10 +4340,11 @@ class ASF(progressbar_joblib):
                     raise IOError(f'Cache returned invalid metadata (not HDF5): {bytes(content[:100])!r}')
 
             def single(offset, length):
+                # NISAR's HDF5 chunks are compressed already, so the reads ask an uncoded answer (the user, 2026-12-16)
                 content, _ = ASF._cache_range(proxy, gid, offset, length, min_rate, min_rate_window,
                                               retries=retries, timeout_second=timeout_second, what='metadata download',
                                               check=hdf5_head if offset == 0 else None, plain=plain, store=store,
-                                              compress=compress)
+                                              compress=compress, coded=False)
                 return content
 
             def multi(pieces):
@@ -4365,41 +4404,90 @@ class ASF(progressbar_joblib):
 
         print(f"Downloading {len(granule_ids)} NISAR granule(s) via cache proxy (aligned blocks)...")
 
-        # Unified download path - only backend differs for debug/sequential mode
-        import joblib
-        backend = 'sequential' if (n_jobs == 1 or debug) else 'loky'
+        # The block downloads run in threads of this process (inline, one after another, for n_jobs 1 or debug)
+        import functools
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
         from .HTTP import download_jobs
-        from .utils_pool import release_workers
-        effective_n_jobs = 1 if backend == 'sequential' else download_jobs(n_jobs)
+        sequential = n_jobs == 1 or debug
+        effective_n_jobs = 1 if sequential else download_jobs(n_jobs)
+
+        def in_order(tasks):
+            """The results of tasks (callables without arguments) in their order. Sequential: each run inline in turn.
+            Otherwise a ThreadPoolExecutor of effective_n_jobs threads with a window of at most 2 * effective_n_jobs
+            tasks submitted and not yet taken: the next task is submitted only when the caller comes back for the next
+            result, so a slow early task holds at most the window behind it (joblib's ordered generator dispatches a
+            task when one completes, not when its result is taken). A task's error is raised where its result is taken,
+            and then the tasks not started are cancelled and the running ones waited for (also when the caller closes
+            the generator)."""
+            if sequential:
+                for task in tasks:
+                    yield task()
+                return
+            window = 2 * effective_n_jobs
+            pending = deque()
+            with ThreadPoolExecutor(max_workers=effective_n_jobs) as pool:
+                try:
+                    for task in tasks:
+                        if len(pending) == window:
+                            yield pending.popleft().result()
+                        pending.append(pool.submit(task))
+                    while pending:
+                        yield pending.popleft().result()
+                except BaseException:
+                    # the with-block's exit does not cancel the tasks not started
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    raise
 
         def download_aligned_block(gid, pieces, total_size):
             """Download aligned 25x25km block via multi-offset API, resumed (multi_range): a transfer slower than
             min_rate or cut keeps its bytes, and the next request asks for the pieces not read yet. pieces: the runs of
             the block's chunks (ASF._cache_runs), in order, split into the requests whose path fits _CACHE_KEY_BYTES
-            and whose list fits _CACHE_NAME_BYTES (ASF._cache_groups); a request below MIN_MULTI_BLOCK is read piece by piece by the single-block request."""
-            parts, cache_hit = [], True
+            and whose list fits _CACHE_NAME_BYTES (ASF._cache_groups); a request below MIN_MULTI_BLOCK is read piece by
+            piece by the single-block request. The requests are read one after another. Returns (answers, cache_hit):
+            the answer of each request in order as its read returned it (the bytearray HTTP.resumed reads into, no
+            copy, no join)."""
+            answers, cache_hit = [], True
             for group in ASF._cache_groups(gid, pieces, _CACHE_KEY_BYTES, _CACHE_NAME_BYTES, compress=compress):
                 if sum(n for _, n in group) >= MIN_MULTI_BLOCK:
-                    content, hit = multi_range(gid, group, 'block download')
-                    parts.append(content)
-                    cache_hit = cache_hit and hit
+                    asked = [(group, multi_range(gid, group, 'block download'))]
                 else:
-                    for o, n in group:
-                        content, hit = ASF._cache_range(proxy, gid, o, n, min_rate, min_rate_window, retries=retries,
-                                                        timeout_second=timeout_second, what='block download',
-                                                        plain=plain, store=store, compress=compress)
-                        parts.append(content)
-                        cache_hit = cache_hit and hit
-            # one request: its buffer itself (a join would copy it)
-            return (pieces, parts[0] if len(parts) == 1 else b''.join(parts), cache_hit)
+                    # NISAR's HDF5 chunks are compressed already, so the reads ask an uncoded answer (the user, 2026-12-16)
+                    asked = [([(o, n)], ASF._cache_range(proxy, gid, o, n, min_rate, min_rate_window, retries=retries,
+                                                         timeout_second=timeout_second, what='block download',
+                                                         plain=plain, store=store, compress=compress, coded=False))
+                             for o, n in group]
+                for request, (content, hit) in asked:
+                    assert len(content) == sum(n for _, n in request), (len(content), request)
+                    answers.append(content)
+                    cache_hit = cache_hit and hit
+            return answers, cache_hit
 
         def download_single_chunk(gid, offset, length):
             """Download single chunk via single-block API (for small blocks), resumed (ASF._cache_range): a retry
-            asks only for the bytes of the chunk not read yet."""
+            asks only for the bytes of the chunk not read yet. Returns (offset, length, content), content the answer as
+            its read returned it (no copy)."""
+            # NISAR's HDF5 chunks are compressed already, so the reads ask an uncoded answer (the user, 2026-12-16)
             content, _ = ASF._cache_range(proxy, gid, offset, length, min_rate, min_rate_window,
                                           retries=retries, timeout_second=timeout_second, what='single chunk download',
-                                          plain=plain, store=store, compress=compress)
+                                          plain=plain, store=store, compress=compress, coded=False)
             return (offset, length, content)
+
+        def block_chunks(chunks, answers):
+            """The (offset, bytes) of a block's chunks, each a memoryview slice of its answer (no copy). Each chunk lies
+            in one answer: ASF._cache_groups keeps every piece whole and a piece is a run of whole chunks, so the block's
+            chunks in order walk through its answers exactly, each walk ending at its answer's end."""
+            pairs, i = [], 0
+            for answer in answers:
+                view, pos = memoryview(answer), 0
+                while pos < len(answer):
+                    chunk_off, chunk_size = chunks[i]
+                    pairs.append((chunk_off, view[pos:pos + chunk_size]))
+                    pos += chunk_size
+                    i += 1
+                assert pos == len(answer), (pos, len(answer))
+            assert i == len(chunks), (i, len(chunks))
+            return pairs
 
         all_downloaded = []
 
@@ -4516,52 +4604,47 @@ class ASF(progressbar_joblib):
                 # (store) writes no product: the fetchers store the answers, the blocks are dropped here.
                 if store is None:
                     writer = self._nisar_stream_writer(out_path, pol, ci_a, ci_b,
-                                                       lambda: self._read_nisar_metadata_direct(pol, remote), bbox_info)
+                                                       lambda window: self._read_nisar_metadata_direct(pol, remote,
+                                                                                                       window=window),
+                                                       bbox_info)
                 else:
                     writer = contextlib.nullcontext()
                 with tqdm(desc=f"NSR_{track:03d}_{frame:03d}_{datetime_str}_{pol}",
                           total=total_size, unit='B', unit_scale=True, unit_divisor=1024,
                           smoothing=0) as pbar, writer as write:
 
-                    # Download blocks via multi-offset API
+                    # Download blocks via multi-offset API: written in their order (the output's chunk addresses
+                    # follow the order of the writes), each block's answers dropped before the next result is taken
                     if blocks_to_download:
-                        results = joblib.Parallel(n_jobs=effective_n_jobs, backend=backend, return_as='generator')(
-                            joblib.delayed(download_aligned_block)(gid, pieces, total_sz)
-                            for pieces, total_sz, _ in blocks_to_download
-                        )
-                        for (pieces, total_sz, chunks), (_, data, cache_hit) in zip(blocks_to_download, results):
-                            if cache_hit:
-                                cache_hits += 1
-                            else:
-                                cache_misses += 1
-                            pbar.update(total_sz)
-                            pbar.set_postfix_str(f"H{cache_hits}M{cache_misses}")
-                            if store is not None:
-                                del data
-                                continue
-                            # Extract chunks - worker returns them concatenated in order
-                            pairs = []
-                            pos = 0
-                            for chunk_off, chunk_size in chunks:
-                                pairs.append((chunk_off, data[pos:pos + chunk_size]))
-                                pos += chunk_size
-                            write(pairs)
-                            del data, pairs
+                        blocks = iter(blocks_to_download)
+                        tasks = (functools.partial(download_aligned_block, gid, pieces, total_sz)
+                                 for pieces, total_sz, _ in blocks_to_download)
+                        with contextlib.closing(in_order(tasks)) as results:
+                            for answers, cache_hit in results:
+                                _, total_sz, chunks = next(blocks)
+                                if cache_hit:
+                                    cache_hits += 1
+                                else:
+                                    cache_misses += 1
+                                pbar.update(total_sz)
+                                pbar.set_postfix_str(f"H{cache_hits}M{cache_misses}")
+                                if store is None:
+                                    pairs = block_chunks(chunks, answers)
+                                    write(pairs)
+                                    del pairs
+                                del answers
 
                     # Download small chunks via single-block API
                     if small_chunks_to_download:
-                        results = joblib.Parallel(n_jobs=effective_n_jobs, backend=backend, return_as='generator')(
-                            joblib.delayed(download_single_chunk)(gid, off, size)
-                            for off, size in small_chunks_to_download
-                        )
-                        for off, size, data in results:
-                            pbar.update(size)
-                            if store is None:
-                                write([(off, data)])
-                            del data
+                        tasks = (functools.partial(download_single_chunk, gid, off, size)
+                                 for off, size in small_chunks_to_download)
+                        with contextlib.closing(in_order(tasks)) as results:
+                            for off, size, data in results:
+                                pbar.update(size)
+                                if store is None:
+                                    write([(off, data)])
+                                del data
 
-                    # the idle joblib workers keep their memory: stop them, the next parallel step starts its own
-                    release_workers()
                     if store is not None:
                         # the metadata values, read as the product writer reads them on its exit (the same requests)
                         self._read_nisar_metadata_direct(pol, remote)
@@ -5719,7 +5802,7 @@ class ASF(progressbar_joblib):
             return pd.DataFrame({'file': written})
         return None
 
-    def _read_nisar_metadata_direct(self, pol, remote):
+    def _read_nisar_metadata_direct(self, pol, remote, window=None):
         """Read the metadata datasets of one polarization of a NISAR granule, to copy into its output file.
 
         The granule is opened by h5py through remote (_NisarRemoteFile): its structure is read from the head and the
@@ -5728,6 +5811,23 @@ class ASF(progressbar_joblib):
         their values (contiguous: its offset and size; chunked: the offset and size of every chunk; compact or not
         allocated: nothing) is fetched by remote.prefetch in one batch, wherever the granule stores it, and the values
         are read. A value that cannot be read raises, with the dataset's path: nothing is dropped silently.
+
+        The mask science/LSAR/RSLC/swaths/frequency{F}/inputDataExceptionMask is read as its stored chunks, never decoded:
+        a whole-frame mask decodes to GBs; it is stored in a few MiB. Its entry holds the stored chunks whose start lies in
+        the window of F (all of them without one), each at its offset in the output raster, to be written as they are,
+        and the source's type and creation property list, with which the output dataset is created: its chunk shape,
+        filter pipeline and fill value are the source's by construction, so the stored chunks match it whatever filters
+        the granule uses.
+
+        Under metadata/geolocationGrid only what the product keeps is read: of a 3-D dataset (height, az, rg) the sea level
+        layer ds[1:2, :, :] (index 1 = 0 m; the 3-D shape (1, az, rg) kept for compatibility, about 162 MB less than its 20
+        layers), of a 1-D dataset whose name contains 'height' its sea level value ds[1:2]; their entry's 'shape' is the
+        read shape.
+
+        The dimension scales (the geolocationGrid datasets' axes: heightAboveEllipsoid, zeroDopplerTime, slantRange) are
+        read as paths, as their attributes DIMENSION_LIST and REFERENCE_LIST hold object references, addresses in the
+        source that do not resolve in the output: the references of each axis of a dataset with DIMENSION_LIST are resolved
+        while the source is open, and the writer rebuilds the scales and attaches them in the output.
 
         The group science/LSAR/RSLC/metadata/RFI and everything below it is not copied (never listed, prefetched or
         read): it holds the RFI detection statistics of the focusing stage in raw-data geometry (the raw slow time and
@@ -5741,17 +5841,30 @@ class ASF(progressbar_joblib):
             Polarization being processed (e.g., 'HH').
         remote : _NisarRemoteFile
             The file object over the granule.
+        window : dict, optional
+            {frequency letter: (az0, az1, rg0, rg1)}, the pixel bounds of that frequency's output SLC raster in the frame;
+            a frequency not in it (or window None) gets its whole mask.
 
         Returns
         -------
         dict
             {dataset path: {'data', 'dtype', 'shape', 'attrs'}}, '_group_attrs' {group path: attributes} and
-            '_root_attrs'.
+            '_root_attrs'. The entry of a mask (inputDataExceptionMask) holds no 'data' but 'chunks', a list of
+            (output_offset, filter_mask, stored bytes) per stored chunk whose start (row, col) lies in [az0, az1) x
+            [rg0, rg1), output_offset = (row - az0, col - rg0); 'shape' (az1 - az0, rg1 - rg0) (the source's without a
+            window); 'dtype' and 'type' (the source's HDF5 type), 'dcpl' (the source's creation property list,
+            ds.id.get_create_plist(): its chunk shape, filter pipeline and fill value) and 'attrs'. Any entry may also
+            hold 'dims', a list with one list per axis of the paths (without the leading '/') of the scales attached to
+            that axis (from DIMENSION_LIST), and 'scale': True for a dimension scale (CLASS DIMENSION_SCALE). 'attrs'
+            never holds DIMENSION_LIST or REFERENCE_LIST, nor a scale's CLASS and NAME: the writer rebuilds them.
 
         Raises
         ------
         OSError
-            When the values of a dataset cannot be read (the text names the dataset).
+            When the values of a dataset cannot be read, or a DIMENSION_LIST reference does not resolve (the text names
+            the dataset).
+        ValueError
+            When a window's start is not a multiple of the mask's chunk shape (the text names the mask).
 
         Examples
         --------
@@ -5815,6 +5928,30 @@ class ASF(progressbar_joblib):
             # compact (the values are in the object header, read with the structure) or virtual
             return []
 
+        # the masks, copied as their stored chunks: path -> frequency letter
+        masks = {f'science/LSAR/RSLC/swaths/frequency{f}/inputDataExceptionMask': f for f in ['A', 'B']}
+
+        def entry(h5, path, ds):
+            """The attributes of ds to copy and its dimension scale fields: 'dims' (the scale paths of each axis, resolved from
+            DIMENSION_LIST while the source is open) and 'scale' (CLASS DIMENSION_SCALE). The raw DIMENSION_LIST and
+            REFERENCE_LIST, and the CLASS and NAME of a scale, hold object references of the source: they are rebuilt by
+            the writer, never copied."""
+            attrs = dict(ds.attrs)
+            out = {}
+            if 'DIMENSION_LIST' in attrs:
+                try:
+                    out['dims'] = [[h5[ref].name.lstrip('/') for ref in refs] for refs in attrs['DIMENSION_LIST']]
+                except Exception as e:
+                    raise OSError(f'NISAR metadata {path}: a DIMENSION_LIST reference does not resolve: {e}') from e
+            if attrs.get('CLASS') == b'DIMENSION_SCALE':
+                out['scale'] = True
+                attrs.pop('CLASS')
+                attrs.pop('NAME', None)
+            attrs.pop('DIMENSION_LIST', None)
+            attrs.pop('REFERENCE_LIST', None)
+            out['attrs'] = attrs
+            return out
+
         metadata = {}
 
         with h5open(remote) as h5:
@@ -5835,15 +5972,47 @@ class ASF(progressbar_joblib):
 
             # Read dataset values: a value that cannot be read raises
             for path, ds in datasets:
+                freq = masks.get(path)
+                if freq is not None:
+                    # the mask: its stored chunks in the window, as they are (never decoded)
+                    az0, az1, rg0, rg1 = (window or {}).get(freq, (0, ds.shape[0], 0, ds.shape[1]))
+                    if az0 % ds.chunks[0] or rg0 % ds.chunks[1]:
+                        raise ValueError(f'NISAR {path}: window start ({az0}, {rg0}) is not on its chunks {ds.chunks}')
+                    chunks = []
+                    try:
+                        for i in range(ds.id.get_num_chunks()):
+                            row, col = ds.id.get_chunk_info(i).chunk_offset
+                            if az0 <= row < az1 and rg0 <= col < rg1:
+                                filter_mask, chunk_bytes = ds.id.read_direct_chunk((row, col))
+                                chunks.append(((row - az0, col - rg0), filter_mask, chunk_bytes))
+                    except Exception as e:
+                        raise OSError(f'NISAR metadata {path}: its values cannot be read: {e}') from e
+                    metadata[path] = {
+                        'chunks': chunks,
+                        'dtype': ds.dtype,
+                        'type': ds.id.get_type(),
+                        'shape': (az1 - az0, rg1 - rg0),
+                        # the source's chunk shape, filter pipeline and fill value: the stored chunks match it as they are
+                        'dcpl': ds.id.get_create_plist(),
+                        **entry(h5, path, ds)
+                    }
+                    continue
                 try:
-                    data = ds[()]
+                    # geolocationGrid: only the sea level height layer (index 1 = 0 m) is copied, the 3-D shape (1, az, rg)
+                    # kept for compatibility (about 162 MB less: 20 layers -> 1); its 1-D height coordinate: the sea level value
+                    if 'geolocationGrid' in path and ds.ndim == 3:
+                        data = ds[1:2, :, :]
+                    elif 'geolocationGrid' in path and ds.ndim == 1 and 'height' in path.split('/')[-1].lower():
+                        data = ds[1:2]
+                    else:
+                        data = ds[()]
                 except Exception as e:
                     raise OSError(f'NISAR metadata {path}: its values cannot be read: {e}') from e
                 metadata[path] = {
                     'data': data,
                     'dtype': ds.dtype,
-                    'shape': ds.shape,
-                    'attrs': dict(ds.attrs)
+                    'shape': getattr(data, 'shape', ds.shape),   # the read shape (a scalar string reads as bytes)
+                    **entry(h5, path, ds)
                 }
 
         return metadata
@@ -5857,6 +6026,23 @@ class ASF(progressbar_joblib):
         The output datasets are created on entry. On a normal exit the metadata is written, the file is validated and renamed to
         out_path (os.replace). On an exception the temporary file is removed and nothing is written under out_path.
 
+        The metadata is written consistent with the output: with a crop, swaths/zeroDopplerTime, frequency{A,B}/slantRange and
+        validSamplesSubSwath{n} are cut to the crop's lines and range samples, and the values of validSamplesSubSwath{n} (the
+        first and last valid sample of each line, read as [start, stop) as ISCE3's SubSwaths does) are shifted to the crop's
+        range start and clipped to [0, its range samples] (a line with no valid sample in the crop gets start == stop);
+        identification/listOfFrequencies lists the frequencies written (A, B in that order), with a crop or without;
+        swaths/frequency{F}/listOfPolarizations holds the file's polarization pol (a 1-element array of the source's dtype),
+        and the source's list (the granule's polarizations) as its attribute granulePolarizations (an array of the same
+        dtype). With a crop smaller than the source SLC raster (its share: the written lines x range samples of frequency
+        A, or B when A is not written, over the source raster's, chunk_info_a/_b['shape']), identification/isFullFrame is
+        b'False' (a fixed-length string of its own length) and its attribute frameCoveragePercentage the source's value
+        times the share, its other attributes kept; without a crop, or with a share of 1, both stay the source's;
+        identification/boundingPolygon stays the frame's. After
+        every dataset is written, the dimension scales are rebuilt: each entry with 'scale' is made a scale (make_scale),
+        then each axis of an entry with 'dims' gets its scales attached (attach_scale), in the metadata's order, so the bytes
+        are reproducible. A scale that is not in the output, not 1-D or not of its axis length raises ValueError naming both:
+        an inconsistent crop is never written.
+
         Parameters
         ----------
         out_path : str
@@ -5866,13 +6052,20 @@ class ASF(progressbar_joblib):
         chunk_info_a, chunk_info_b : dict or None
             Chunk metadata from get_chunk_info() for frequencyA and frequencyB; None when that frequency is not written.
         get_metadata : callable
-            Returns ALL metadata from _read_nisar_metadata_direct(), called on a normal exit (after the chunks, as the
-            metadata is read after the downloads).
+            get_metadata(window) returns ALL metadata from _read_nisar_metadata_direct(..., window=window), called on a
+            normal exit (after the chunks, as the metadata is read after the downloads). window is {frequency letter:
+            (az0, az1, rg0, rg1)}, the bounds in the frame of each written frequency's output SLC raster, with a crop, and
+            None without one; a mask entry (with 'chunks') is written as its stored chunks, never decoded, into a dataset
+            created with the source's type and creation property list (h5py.h5d.create with its 'type' and 'dcpl'); the
+            'dims' and 'scale' fields of an entry (the scale paths of its axes; a dimension scale) are rebuilt as scales
+            in the output.
         crop_info : dict, optional
             The bbox crop: the output is cropped to chunk-aligned bounds, and the identification times to the crop's lines.
         """
         import contextlib
         import os
+        import h5py
+        import numpy as np
         from .utils_files import h5open
 
         def stream():
@@ -6016,8 +6209,25 @@ class ASF(progressbar_joblib):
 
                     # 3. Write metadata datasets (filter by frequency if needed); a crop gets the identification start and
                     # end times of its own first and last lines
-                    metadata = get_metadata()
+                    # the window of each written frequency in the frame: its masks' stored chunks are cut to it
+                    window = None
+                    if crop_info:
+                        window = {}
+                        if has_freq_a:
+                            window['A'] = (crop_az_start, crop_az_start + out_shape[0],
+                                           crop_rg_start_a, crop_rg_start_a + out_shape[1])
+                        if has_freq_b:
+                            window['B'] = (crop_az_start, crop_az_start + out_shape_b[0],
+                                           crop_rg_start_b, crop_rg_start_b + out_shape_b[1])
+                    # the crop's share of the source SLC raster of frequency A (B when A is not written): the written lines x
+                    # range samples over the source raster's lines x samples (chunk_info_a/_b['shape'], from the source dataset)
+                    share = 1.0
+                    if crop_info:
+                        written_shape, source_shape = (out_shape, orig_shape) if has_freq_a else (out_shape_b, orig_shape_b)
+                        share = (written_shape[0] * written_shape[1]) / (source_shape[0] * source_shape[1])
+                    metadata = get_metadata(window)
                     crop_times = ASF._nisar_crop_times(metadata, crop_az_start, crop_az_end) if crop_info else {}
+                    written_meta = []   # the metadata datasets written, in the metadata's order
                     for ds_path, ds_info in metadata.items():
                         if ds_path in ('_root_attrs', '_group_attrs'):
                             continue  # Handle separately
@@ -6032,6 +6242,25 @@ class ASF(progressbar_joblib):
                         parent_path = '/'.join(ds_path.split('/')[:-1])
                         if parent_path and parent_path not in h5_out:
                             h5_out.create_group(parent_path)
+
+                        # a mask: its stored chunks, written as they are (never decoded), into a dataset created with
+                        # the source's type and creation property list (chunk shape, filter pipeline, fill value)
+                        if 'chunks' in ds_info:
+                            space = h5py.h5s.create_simple(tuple(ds_info['shape']))
+                            # no creation time in its header: the product stays byte-reproducible, as its other datasets carry no times
+                            dcpl = ds_info['dcpl'].copy()
+                            dcpl.set_obj_track_times(False)
+                            ds = h5py.Dataset(h5py.h5d.create(h5_out.id, ds_path.encode(), ds_info['type'], space,
+                                                              dcpl=dcpl))
+                            for offset, filter_mask, chunk_bytes in ds_info['chunks']:
+                                ds.id.write_direct_chunk(offset, chunk_bytes, filter_mask)
+                            for attr_key, attr_val in ds_info['attrs'].items():
+                                try:
+                                    ds.attrs[attr_key] = attr_val
+                                except Exception:
+                                    pass
+                            written_meta.append(ds_path)
+                            continue
 
                         # Get data, potentially cropping coordinate arrays
                         data = ds_info['data']
@@ -6048,21 +6277,36 @@ class ASF(progressbar_joblib):
                             elif ds_path == 'science/LSAR/RSLC/swaths/frequencyB/slantRange':
                                 rg_end = min(crop_rg_end_b, len(data)) if crop_rg_end_b else len(data)
                                 data = data[crop_rg_start_b:rg_end]
-                            # Crop validSamplesSubSwath arrays (azimuth dimension)
+                            # Crop validSamplesSubSwath arrays: the azimuth lines, then the values (range sample indices of
+                            # the frame) to the crop's range. ISCE3's SubSwaths reads each line's pair as [start, stop): the
+                            # stop is clipped to the crop's range samples, and a line with no valid sample in the crop gets
+                            # start == stop
                             elif 'validSamplesSubSwath' in ds_path and len(data.shape) == 2:
                                 az_end = min(crop_az_end, data.shape[0]) if crop_az_end else data.shape[0]
                                 data = data[crop_az_start:az_end, :]
+                                if 'frequencyA' in ds_path:
+                                    rg0, n_rg = crop_rg_start_a, out_shape[1]
+                                else:
+                                    rg0, n_rg = crop_rg_start_b, out_shape_b[1]
+                                data = np.clip(data.astype(np.int64) - rg0, 0, n_rg).astype(data.dtype)
                             # identification/zeroDopplerStartTime and zeroDopplerEndTime of the cropped lines
                             elif ds_path in crop_times:
                                 data = crop_times[ds_path]
-
-                        # GeolocationGrid: select sea level height layer (index 1 = 0m)
-                        # Keep 3D shape (1, az, rg) for compatibility - saves ~162MB (20 layers -> 1 layer)
-                        if 'geolocationGrid' in ds_path and len(data.shape) == 3:
-                            data = data[1:2, :, :]
-                        # GeolocationGrid 1D height coordinate: keep only sea level value
-                        elif 'geolocationGrid' in ds_path and len(data.shape) == 1 and 'height' in ds_path.lower():
-                            data = data[1:2]
+                        attrs = dict(ds_info.get('attrs', {}))
+                        # the frequencies written, in the order A, B (with a crop or without)
+                        if ds_path == 'science/LSAR/identification/listOfFrequencies':
+                            data = np.array([f.encode() for f, has in (('A', has_freq_a), ('B', has_freq_b)) if has],
+                                            dtype=data.dtype)
+                        # the file's polarization; the granule's list kept as the attribute granulePolarizations
+                        elif ds_path.endswith('/listOfPolarizations') and '/swaths/frequency' in ds_path:
+                            attrs['granulePolarizations'] = np.asarray(data)
+                            data = np.array([pol.encode()], dtype=data.dtype)
+                        # a crop smaller than the source raster is a partial frame: isFullFrame "False" and the frame
+                        # coverage scaled by the crop's share (boundingPolygon stays the frame's)
+                        elif ds_path == 'science/LSAR/identification/isFullFrame' and share < 1:
+                            data = np.bytes_(b'False')
+                            if 'frameCoveragePercentage' in attrs:
+                                attrs['frameCoveragePercentage'] = np.float64(attrs['frameCoveragePercentage'] * share)
 
                         # Create dataset with compression for metadata (matches source HDF5)
                         try:
@@ -6072,14 +6316,32 @@ class ASF(progressbar_joblib):
                             else:
                                 ds = h5_out.create_dataset(ds_path, data=data)
                             # Copy dataset attributes (description, units, etc.)
-                            if 'attrs' in ds_info:
-                                for attr_key, attr_val in ds_info['attrs'].items():
+                            if attrs:
+                                for attr_key, attr_val in attrs.items():
                                     try:
                                         ds.attrs[attr_key] = attr_val
                                     except Exception:
                                         pass
+                            written_meta.append(ds_path)
                         except Exception as e:
                             print(f"    Warning: could not create {ds_path}: {e}")
+
+                    # the dimension scales, rebuilt in the output (the source's DIMENSION_LIST and REFERENCE_LIST hold
+                    # addresses in the source): each scale made, then attached to the axes of the datasets that use it,
+                    # in the metadata's order; a scale missing, not 1-D or not of its axis length is an inconsistent crop
+                    for ds_path in written_meta:
+                        if metadata[ds_path].get('scale'):
+                            h5_out[ds_path].make_scale()
+                    for ds_path in written_meta:
+                        ds = h5_out[ds_path]
+                        for i, scale_paths in enumerate(metadata[ds_path].get('dims', [])):
+                            for scale_path in scale_paths:
+                                scale = h5_out.get(scale_path)
+                                if not isinstance(scale, h5py.Dataset) or scale.ndim != 1 or scale.shape[0] != ds.shape[i]:
+                                    found = 'absent' if scale is None else f'of shape {getattr(scale, "shape", None)}'
+                                    raise ValueError(f'NISAR {ds_path}: axis {i} of length {ds.shape[i]} has scale {scale_path} '
+                                                     f'{found}')
+                                ds.dims[i].attach_scale(scale)
 
                     # 4. Copy group attributes (filter by frequency if needed)
                     if '_group_attrs' in metadata:

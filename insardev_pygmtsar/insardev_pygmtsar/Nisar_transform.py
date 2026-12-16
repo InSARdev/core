@@ -22,7 +22,8 @@ from insardev_toolkit.utils_pool import release_workers
 
 
 def _process_chunk_nisar_worker(args):
-    """Wrapper for the chunk pass of the transform's process pool - unpacks tuple and calls _process_chunk_nisar."""
+    """Wrapper for the chunk pass of the transform (a task of the scene's chunk pool, pass B) - unpacks tuple and calls
+    _process_chunk_nisar."""
     return _process_chunk_nisar(*args)
 
 
@@ -40,8 +41,8 @@ def _process_chunk_nisar(iy, ix, chunk_y, chunk_x, n_y, n_x,
     Process a single output chunk - designed for parallel execution.
 
     All parameters are serializable (no xarray/PRM objects) for the pool's worker processes. The workers of the chunk
-    pass's pool (the spawned processes of one scene) run the chunks of every date, one chunk at a time each, and keep no
-    data of a chunk after it.
+    pass (a loky pool of its own per scene, started for the pass and stopped at its end) run the chunks of every date, one
+    chunk at a time each, and keep no data of a chunk after it.
 
     IMPORTANT: Uses zarr directly (not xarray) to avoid loading full arrays.
 
@@ -71,7 +72,8 @@ def _process_chunk_nisar(iy, ix, chunk_y, chunk_x, n_y, n_x,
     # Use original azi/rng in both equations (bilinear model requires original coords)
     if alignment_params is not None:
         rshift, ashift, stretch_r, a_stretch_r, stretch_a, a_stretch_a = alignment_params
-        azi_orig, rng_orig = azi_chunk.copy(), rng_chunk.copy()
+        # the original arrays themselves: nothing writes them, and both names are rebound to new arrays below
+        azi_orig, rng_orig = azi_chunk, rng_chunk
         rng_chunk = (rng_orig + rshift + stretch_r * rng_orig + a_stretch_r * azi_orig).astype(np.float32)
         azi_chunk = (azi_orig + ashift + stretch_a * rng_orig + a_stretch_a * azi_orig).astype(np.float32)
         del azi_orig, rng_orig
@@ -233,7 +235,7 @@ def _process_chunk_nisar(iy, ix, chunk_y, chunk_x, n_y, n_x,
             # Geocode phase to the output block at the reference coordinates (cell k is centred on a[k])
             phase_local_a = (azi_ref[by0:by1, bx0:bx1] - topo_a_coords[0]).astype(np.float32)
             phase_local_r = (rng_ref[by0:by1, bx0:bx1] - topo_r_coords[0]).astype(np.float32)
-            phase_proj = cv2.remap(phase_chunk.values.astype(np.float32),
+            phase_proj = cv2.remap(phase_chunk.values.astype(np.float32, copy=False),
                                    phase_local_r, phase_local_a,
                                    interpolation=cv2.INTER_LINEAR,
                                    borderMode=cv2.BORDER_REPLICATE)
@@ -743,9 +745,9 @@ class Nisar_transform(Nisar_align):
         n_jobs : int, optional
             Number of parallel workers of every internal step: the geocoding tiles, the alignment
             (SAT_llt2rat and xcorr) and the SLC chunks. None or -1 (default): all cores.
-            The repeat dates are aligned in parallel, one date per worker (joblib's loky workers, ended when the
-            alignment is done), then a pool of spawned processes, started for the scene's chunk pass and ended with it,
-            runs the SLC chunks of every date, one chunk at a time each: a worker holds one processing chunk, 2 x 2 zarr
+            The repeat dates are aligned in parallel, one date per worker, then the SLC chunks of every date run in
+            parallel, one chunk at a time per worker (each step is a pool of joblib's loky workers of its own, started for
+            the step and stopped at its end): a worker holds one processing chunk, 2 x 2 zarr
             chunks of at most 32 MiB of complex64 (the S1 rule): lower n_jobs to use less RAM.
         scheduler : str, optional
             Not used for NISAR (kept for API compatibility).
@@ -898,13 +900,12 @@ class Nisar_transform(Nisar_align):
 
                 def process_scene_sequential(scenes, target, debug=False):
                     """Process a single scene group, one alignment per date: the repeat dates are aligned in parallel, one
-                    date per task, on joblib's loky pool (pass A), then the chunks of every date run in one pass over a
-                    pool of spawned processes (a standard-library ProcessPoolExecutor, closed after the pass: pass B).
+                    date per task (pass A), then the chunks of every date run in one pass (pass B), each pass a loky pool
+                    of its own (loky_pool, n_jobs workers), its workers started for the pass and stopped at its end.
                     Returns whether the scene is kept (False: skipped with a NOTE, nothing of it is kept), as
                     S1.transform() for a burst."""
                     import time
-                    import multiprocessing
-                    from concurrent.futures import ProcessPoolExecutor
+                    from insardev_toolkit.utils_pool import loky_pool
                     scene_refs = scenes[0]
                     scene_reps = scenes[1]
                     sceneId = self.sceneId(scene_refs[0][-1])
@@ -963,9 +964,9 @@ class Nisar_transform(Nisar_align):
 
                         # Phase 2: one alignment per date: a date's co-pol item and its cross-pol item are one group, the
                         # co-pol first (_date_groups of the stripmap base); the group's PRM, xcorr and baselines are the
-                        # co-pol's, and every item of the group is resampled on them. Two passes on two pools, as the
-                        # stripmap transform: A aligns the repeat dates, one date per task, on joblib's loky pool; B runs the
-                        # chunks of every item of every date, on a pool of spawned processes
+                        # co-pol's, and every item of the group is resampled on them. Two passes, each a loky pool of its
+                        # own, as the stripmap transform: A aligns the repeat dates, one date per task; B runs the
+                        # chunks of every item of every date
                         all_groups = _date_groups(scene_reps, self.df) + _date_groups(scene_refs, self.df)
                         # the group, whether it is the reference date, its defining item and that item's reference scene
                         infos = []
@@ -978,21 +979,17 @@ class Nisar_transform(Nisar_align):
 
                         # Pass A carries the mission object (self), which loky sends with cloudpickle: a mission subclass
                         # defined in a function or a notebook can be sent by value, the standard library's pickle cannot.
-                        # The idle joblib workers of the scene's earlier steps hold memory: stop them, so that the pass
-                        # starts on fresh workers whose first task is an alignment (loky restarts a worker whose memory
-                        # grows by 300 MB after its first task)
-                        release_workers()
+                        # It runs on a loky pool of its own (loky_pool), its workers started for the pass and stopped at its end
                         repeats = [info for info in infos if not info['is_reference']]
                         # the alignment and the baselines of every repeat group, one task each (in the caller with debug=True,
                         # as S1), the baselines with the closest-approach search of the NISAR granule; what a task printed
                         # and warned is shown in all_groups order
-                        aligned = joblib.Parallel(n_jobs=n_jobs, backend='sequential' if debug else None)(
-                            joblib.delayed(_align_group_stripmap)(self, info['scene_name'], info['scene_ref_name'],
-                                                                  prm_cache[info['scene_ref_name']], alignment_spacing, xcorr,
-                                                                  n_jobs, debug, half_window=_granule_half_window)
-                            for info in repeats)
-                        # the alignment workers exit before the chunk pool opens, so that their memory is free for it
-                        release_workers()
+                        with loky_pool():
+                            aligned = joblib.Parallel(n_jobs=n_jobs, backend='sequential' if debug else None)(
+                                joblib.delayed(_align_group_stripmap)(self, info['scene_name'], info['scene_ref_name'],
+                                                                      prm_cache[info['scene_ref_name']], alignment_spacing,
+                                                                      xcorr, n_jobs, debug, half_window=_granule_half_window)
+                                for info in repeats)
                         # one registry for the pass: a warning from one location is shown once, as the default filter
                         # showed it when the dates were aligned in this process
                         shown = {}
@@ -1055,15 +1052,15 @@ class Nisar_transform(Nisar_align):
                                                   record_dict=record_dict, baseline=baseline, prepared=prepared,
                                                   chunks=slice(len(chunk_args), len(chunk_args) + len(date_args))))
                                 chunk_args += date_args
-                        # the arguments of the chunks are plain values (no mission object): the pool of the standard
-                        # library's ProcessPoolExecutor, started with spawn, which has no memory guard (a loky worker is
-                        # restarted when its memory grows by 300 MB after its first task, as the chunk tasks make it)
+                        # the chunk tasks run on a loky pool of their own (loky_pool, its workers started for the pass and
+                        # stopped at its end; with n_jobs=1 in this process, joblib's rule; debug=True does not change pass
+                        # B): whether each chunk holds a valid output cell
                         _t0_chunks = time.perf_counter()
-                        with ProcessPoolExecutor(max_workers=n_jobs, mp_context=multiprocessing.get_context('spawn')) as executor:
-                            # whether each chunk holds a valid output cell; the chunks never run in the caller (debug=True too)
-                            chunk_valid = list(executor.map(_process_chunk_nisar_worker, chunk_args))
+                        with loky_pool():
+                            chunk_valid = joblib.Parallel(n_jobs=n_jobs)(
+                                joblib.delayed(_process_chunk_nisar_worker)(a) for a in chunk_args)
                         if debug:
-                            print(f'PROFILE: SLC ProcessPoolExecutor ({len(chunk_args)} chunks, {n_jobs} workers) '
+                            print(f'PROFILE: SLC pool ({len(chunk_args)} chunks, {n_jobs} workers) '
                                   f'{time.perf_counter() - _t0_chunks:.3f}s')
                         del chunk_args
 

@@ -17,14 +17,14 @@ from .S1_align import S1_align
 from .utils_satellite import remap_radar_to_geo, s1_burst_half_window as _burst_half_window
 from insardev_toolkit.utils_S1 import measurement_path
 from insardev_toolkit.utils_files import exists
-from insardev_toolkit.utils_pool import release_workers
+from insardev_toolkit.utils_pool import release_workers, loky_pool
 
 
 def _process_date_worker(args):
-    """Worker function for processing a single date in spawned subprocess.
+    """Worker function for processing a single date: a task of the transform's date-parallel loky pool.
 
-    Must be at module level for multiprocessing spawn to pickle it.
-    Each worker processes one date then exits (max_tasks_per_child=1), releasing memory.
+    At module level, so the loky workers import it by name. A worker runs several dates in turn and keeps the
+    memory of its largest date between its tasks (the next tasks reuse it; loky's leak limit is raised for it).
 
     This worker does NOT create S1 instance - uses module-level functions only.
     Computes alignment shifts for repeat dates internally (not passed from main).
@@ -89,21 +89,20 @@ def _process_date_worker(args):
             prm_rep_temp.calc_dop_orb(earth_radius, inplace=True, debug=debug)
             tmp1_dat = prm_rep_temp.SAT_llt2rat(coords=topo_llt, precise=1, n_jobs=n_jobs, debug=debug)
 
-            # Compute offset table (vectorized)
-            offset_dat0 = np.hstack([tmpm_dat, tmp1_dat])
+            # Compute offset table (vectorized), from the columns of the two point tables
             offset_dat = np.column_stack([
-                offset_dat0[:, 0],                      # r_ref
-                offset_dat0[:, 5] - offset_dat0[:, 0],  # dr = r_rep - r_ref
-                offset_dat0[:, 1],                      # a_ref
-                offset_dat0[:, 6] - offset_dat0[:, 1],  # da = a_rep - a_ref
-                np.full(len(offset_dat0), 100.0)        # SNR
+                tmpm_dat[:, 0],                     # r_ref
+                tmp1_dat[:, 0] - tmpm_dat[:, 0],    # dr = r_rep - r_ref
+                tmpm_dat[:, 1],                     # a_ref
+                tmp1_dat[:, 1] - tmpm_dat[:, 1],    # da = a_rep - a_ref
+                np.full(len(tmpm_dat), 100.0)       # SNR
             ])
 
-            # Filter valid points for fitoffset
+            # Filter valid points for fitoffset (boolean indexing makes the copy)
             from .utils_satellite import offset_valid_mask
             rmax = prm_rep_temp.get('num_rng_bins')
             amax = prm_rep_temp.get('num_lines')
-            par_tmp = offset_dat[offset_valid_mask(offset_dat, rmax, amax)].copy()
+            par_tmp = offset_dat[offset_valid_mask(offset_dat, rmax, amax)]
             par_tmp[:, 2] += nl
 
             # Load deramped SLC (no shift, no reramp)
@@ -935,9 +934,13 @@ class S1_transform(S1_align):
                             ref_height, n_jobs_date, debug
                         ))
 
-                    valid_dates = joblib.Parallel(n_jobs=n_jobs_inner, backend=scheduler_inner)(
-                        joblib.delayed(_process_date_worker)(args) for args in worker_args
-                    )
+                    # loky_pool: a pool of its own for the dates of this burst (its workers start for them and stop when
+                    # they end) with the raised memory-leak limit; the default None and 'loky' both take it
+                    with loky_pool():
+                        valid_dates = joblib.Parallel(n_jobs=n_jobs_inner,
+                                                      backend=None if scheduler_inner == 'loky' else scheduler_inner)(
+                            joblib.delayed(_process_date_worker)(args) for args in worker_args
+                        )
                     if not any(has_valid for _, has_valid in valid_dates):
                         print(f'NOTE: {fullBurstId} skipped: no valid output cell in the bbox (its radar data is NaN there).')
                         shutil.rmtree(outdir)
@@ -978,9 +981,12 @@ class S1_transform(S1_align):
                     if debug:
                         print(f'NOTE: Using {n_procs} workers for {n_bursts} bursts, {n_dates} dates each (burst-parallel, scheduler={scheduler}).')
                     with self.progressbar_joblib(tqdm(desc='Transforming SLC...'.ljust(25), total=len(refreps))) as progress_bar:
-                        valid_bursts = joblib.Parallel(n_jobs=n_procs, backend=scheduler)(
-                            joblib.delayed(process_burst_sequential)(bursts, target, n_jobs_burst, debug) for bursts in refreps
-                        )
+                        # loky_pool: a pool of its own for the bursts (its workers start for them and stop when they end)
+                        # with the raised memory-leak limit; the default None and 'loky' both take it
+                        with loky_pool():
+                            valid_bursts = joblib.Parallel(n_jobs=n_procs, backend=None if scheduler == 'loky' else scheduler)(
+                                joblib.delayed(process_burst_sequential)(bursts, target, n_jobs_burst, debug) for bursts in refreps
+                            )
                 else:
                     # More repeat dates than bursts: parallelize dates within each burst
                     # e.g., 1 burst × 100 dates → date-parallel

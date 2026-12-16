@@ -998,7 +998,7 @@ def deramped_burst(xml_path: str, tiff_path: str, eof_path: str) -> tuple:
     fnct_arr = fnc[0] + fnc[1] * taus + fnc[2] * taus**2
     etaref = -fnct_arr / ka + fnc[0] / fka[0]
 
-    n_chunks = 8
+    n_chunks = 32
     chunk_size = (lpb + n_chunks - 1) // n_chunks
     # Only the valid region is returned - as complex64 (raw DN values, no scaling). Each chunk is deramped as a
     # whole, as before, and its valid lines go straight into the output: no full-burst deramped array and no copy
