@@ -28,54 +28,54 @@ reflectors that face the sensor and are installed at the date, minus the investi
 
 | Mission | Site (track) | Dates | Number of dates | Preprocessor | Range, samples (median) | Azimuth, lines (median) | RMSE, m (ground) | Published |
 |---|---|---|---|---|---|---|---|---|
-| ALOS-1 FBD | Rosamond (216 asc) | 2007-07-03 – 2007-10-03 | 3 | pygmtsar | −0.13 | +0.23 | 2.17 | JAXA: RMS 9.3 m [1] |
+| ALOS-1 FBD | Rosamond (216 asc) | 2007-07-03 – 2007-10-03 | 3 | pygmtsar | −0.06 | +0.36 | 2.15 | JAXA: RMS 9.3 m [1] |
 | ALOS-2 ScanSAR WBS | Rosamond (167 desc) | 2017-08-27 – 2018-11-04 | 2 | pygmtsar | −0.01 | −0.15 | 6.49 | JAXA: maximum 60.77 m [2] |
-| Envisat ASAR IS2 | Rosamond (120 asc) | 2007-07-25 – 2007-10-03 | 3 | pygmtsar | +0.34 | −0.22 | 7.56 | ESA: below 10 m [3] |
-| ERS-2 SAR | Rosamond (120 asc) | 2007-10-03 – 2007-12-12 | 3 | pygmtsar | +0.33 | +2.56 | 16.48 | ESA: mean 25.5 m [4] |
+| Envisat ASAR IS2 | Rosamond (120 asc) | 2007-07-25 – 2007-10-03 | 3 | pygmtsar | +0.34 | −0.22 | 7.68 | ESA: below 10 m [3] |
+| ERS-2 SAR | Rosamond (120 asc) | 2007-10-03 – 2007-12-12 | 3 | pygmtsar | +0.32 | +2.57 | 16.51 | ESA: mean 25.5 m [4] |
 | NISAR L-band, frequency A | Alaska (15 desc) | 2026-06-27 – 2026-07-21 | 3 | ecef | −0.02 | +0.46 | 4.58 |  |
-|  |  |  |  | pygmtsar | +1.27 | −0.10 | 8.00 |  |
+|  |  |  |  | pygmtsar | +1.26 | −0.15 | 8.17 |  |
 | NISAR L-band, frequency B | Alaska (15 desc) | 2026-06-27 – 2026-07-21 | 3 | ecef | +0.09 | +0.42 | 6.94 |  |
-|  |  | 2026-06-27 – 2026-07-21 | 2 | pygmtsar | +0.12 | +0.88 | 8.14 |  |
+|  |  |  |  | pygmtsar | +0.13 | +0.44 | 7.39 |  |
 | NISAR L-band, frequency A | Oklahoma (142 desc) | 2026-06-24 – 2026-07-18 | 3 | ecef | −0.15 | +0.16 | 1.23 |  |
 |  |  |  |  | pygmtsar | every visible reflector saturated |  |  |  |
 | NISAR L-band, frequency B | Oklahoma (142 desc) | 2026-06-24 – 2026-07-18 | 3 | ecef | +0.01 | +0.12 | 1.29 |  |
-|  |  |  |  | pygmtsar | every visible reflector saturated |  |  |  |
+|  |  | 2026-07-18 | 1 | pygmtsar | +0.33 | +0.11 | 15.35 |  |
 | NISAR L-band, frequency A | Queensland (117 desc) | 2026-06-22 – 2026-07-16 | 3 | ecef | −0.03 | −0.08 | 0.67 |  |
-|  |  |  |  | pygmtsar | +0.68 | −0.07 | 8.97 |  |
+|  |  |  |  | pygmtsar | +0.69 | −0.06 | 8.91 |  |
 | NISAR L-band, frequency B | Queensland (117 desc) | 2026-06-22 – 2026-07-16 | 3 | ecef | −0.02 | −0.09 | 2.57 |  |
-|  |  |  |  | pygmtsar | +0.18 | −0.08 | 8.29 |  |
+|  |  |  |  | pygmtsar | +0.21 | −0.11 | 8.80 |  |
 | NISAR L-band, frequency A | Rosamond (34 asc) | 2026-06-28 – 2026-07-22 | 3 | ecef | −0.33 | −0.03 | 1.73 |  |
-|  |  |  |  | pygmtsar | +0.94 | +0.01 | 5.34 |  |
+|  |  |  |  | pygmtsar | +0.94 | −0.01 | 5.18 |  |
 | NISAR L-band, frequency B | Rosamond (34 asc) | 2026-06-28 – 2026-07-22 | 3 | ecef | 0.00 | −0.05 | 0.74 |  |
-|  |  |  |  | pygmtsar | +0.17 | −0.05 | 7.31 |  |
+|  |  |  |  | pygmtsar | +0.08 | −0.07 | 7.67 |  |
 | Sentinel-1D IW | Oklahoma (107 asc) | 2026-07-25 – 2026-09-23 | 6 | ecef | +0.01 | −0.01 | 0.21 |  |
-|  |  |  |  | pygmtsar | +1.62 | −0.13 | 6.28 |  |
+|  |  |  |  | pygmtsar | +1.63 | −0.10 | 6.45 |  |
 | Sentinel-1D IW | Oklahoma (34 asc) | 2026-07-20 – 2026-09-18 | 6 | ecef | 0.00 | 0.00 | 0.13 |  |
-|  |  |  |  | pygmtsar | +1.42 | −0.17 | 6.22 |  |
+|  |  |  |  | pygmtsar | +1.41 | −0.12 | 6.86 |  |
 | Sentinel-1A IW | Queensland (111 asc) | 2016-05-11 – 2020-01-03 | 4 | ecef | +0.08 | +0.01 | 0.45 |  |
-|  |  |  |  | pygmtsar | +1.39 | −0.18 | 6.65 |  |
+|  |  |  |  | pygmtsar | +1.42 | −0.12 | 6.96 |  |
 | Sentinel-1B IW | Queensland (111 asc) | 2019-12-04 – 2019-12-28 | 3 | ecef | +0.01 | −0.02 | 0.30 | Gisinger et al.: mean +0.01 samples / −0.01 lines [5] |
-|  |  |  |  | pygmtsar | +1.29 | −0.22 | 6.58 |  |
+|  |  |  |  | pygmtsar | +1.31 | −0.14 | 6.59 |  |
 | Sentinel-1A IW | Queensland (9 asc) | 2019-12-15 – 2020-02-13 | 6 | ecef | +0.05 | +0.01 | 0.32 |  |
-|  |  |  |  | pygmtsar | +1.62 | −0.03 | 6.10 |  |
+|  |  |  |  | pygmtsar | +1.57 | −0.02 | 5.71 |  |
 | Sentinel-1A IW | Rosamond (64 asc) | 2022-10-16 | 1 | ecef | +0.04 | 0.00 | 0.35 |  |
-|  |  |  |  | pygmtsar | +1.39 | −0.13 | 6.10 |  |
+|  |  |  |  | pygmtsar | +1.38 | −0.07 | 6.09 |  |
 | Sentinel-1C IW | Rosamond (64 asc) | 2026-07-28 – 2026-08-21 | 2 | ecef | +0.01 | +0.01 | 0.32 |  |
-|  |  |  |  | pygmtsar | +1.42 | −0.08 | 6.11 |  |
+|  |  |  |  | pygmtsar | +1.41 | −0.06 | 6.36 |  |
 | Sentinel-1D IW | Rosamond (64 asc) | 2026-07-22 – 2026-08-27 | 4 | ecef | −0.01 | +0.01 | 0.38 |  |
-|  |  |  |  | pygmtsar | +1.36 | −0.06 | 5.82 |  |
+|  |  |  |  | pygmtsar | +1.37 | −0.07 | 5.99 |  |
 | Sentinel-1C IW | Rosamond (71 desc) | 2026-07-28 – 2026-08-21 | 3 | ecef | 0.00 | −0.01 | 0.14 |  |
-|  |  |  |  | pygmtsar | +1.32 | −0.22 | 6.29 |  |
+|  |  |  |  | pygmtsar | +1.36 | −0.22 | 5.78 |  |
 | Sentinel-1D IW | Rosamond (71 desc) | 2026-07-22 – 2026-08-15 | 3 | ecef | −0.01 | −0.01 | 0.12 |  |
-|  |  |  |  | pygmtsar | +1.31 | −0.22 | 6.18 |  |
+|  |  |  |  | pygmtsar | +1.41 | −0.20 | 5.75 |  |
 
 [1] JAXA, 9.3 m RMS, SCV13 Table 2: 'Geometric 9.3m(RMS): Strip mode', 615 data, specification 100 m, page 4.
 [2] JAXA, 60.77 m maximum, page 2.
 [3] ESA, Miranda et al. 2013: below 10 m, PDF page 13 of 17 (running text of the geolocation section; the file has no printed page numbers on that page).
 [4] ESA (Meadows et al. 2010): 25.5 m mean (1995–1999), PDF page 13 of 15 (section 'Image localisation', Fig. 15).
-[5] Gisinger et al. 2021, Table VIII, row IW (Sentinel-1B), TUM/DLR processing: range +0.03 m, azimuth −0.18 m (means), page 22; the paper's sign convention for this table is not stated by the document. Converted to pixels with 2.330 m per sample (slant range spacing) and 14.071 m per line (spacing source: the S1-TD1A rows of Queensland (quantity text "one radar pixel (m_per_sample .. m)", "(m_per_line .. m)")).
+[5] Gisinger et al. 2021, Table VIII, row IW (Sentinel-1B), TUM/DLR processing: range +0.03 m, azimuth −0.18 m (means), page 22; the paper's sign convention for this table is not stated by the document. Converted to pixels with 2.330 m per sample (slant range spacing) and 14.072 m per line (spacing source: the S1-TD1A rows of Queensland (quantity text "one radar pixel (m_per_sample .. m)", "(m_per_line .. m)"; the mean of [2.33] and [14.071, 14.072] m, which agree within the printed rounding)).
 
 - Envisat and ERS-2 include the ESA geolocation corrections (the transmit-to-receive azimuth term R / c, the measured range constants and,
   for Envisat, the oscillator rate correction). ERS-2 had gyroscope failures, so its azimuth varies from date to date.
 
-Processors: git core 3e859fb80619 / 538f65b88744, modules 0f9644cbdd74 / 303874995195 (dirty). 2026-12-15
+Processors: git core 1893ac8815e7, modules 42f7cdad1c52 (dirty). 2026-12-17

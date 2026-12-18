@@ -657,7 +657,7 @@ class Nisar_transform(Nisar_align):
                   ref: str,
                   frequency: str | None = None,
                   epsg: str | int | None = 'auto',
-                  resolution: tuple[int, int] = (8, 16),
+                  resolution: tuple[int, int] = (8, 8),
                   chunk: tuple[int, int] | None = None,
                   remove_topo_phase: bool = True,
                   remove_tidal_phase: bool = True,
@@ -696,7 +696,7 @@ class Nisar_transform(Nisar_align):
             With None, each scene uses the UTM zone of its own centroid.
             Geocoding is always enabled: epsg=0 (radar coordinates) is not supported and raises ValueError.
         resolution : tuple[int, int], optional
-            The resolution to use in meters per pixel.
+            The resolution to use in meters per pixel. Default (8, 8), changed from (8, 16).
         chunk : None, optional
             Not used, kept for backward compatibility (a WARNING is printed when it is set). The stored chunks
             are those of the S1 rule and a worker processes 2 x 2 of them; rechunk a loaded stack with chunk2d().
