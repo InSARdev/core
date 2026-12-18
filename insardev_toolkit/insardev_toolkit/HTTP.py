@@ -756,6 +756,12 @@ class Kept:
     when bytes are dropped it is cut back to them (cut()). When the read is complete the .tmp is closed (close()) and then
     renamed to keep (finish(), os.replace; never an open file renamed).
 
+    total None is an open-ended answer (ASF._cache_range length -1, <id>/<offset>/-1.bin), whose length is not known before
+    it is read: a complete stored file is the answer whatever its size (its size, with compress the ISIZE of its gzip
+    trailer, an open-ended answer being at most the proxies' 128 MB), and total becomes that length; a .tmp found is
+    removed (its total is not known: the answer is requested again whole), and total stays None (no answer stored, nothing
+    to load; resumed() is then called with the total of the first answer). A stored answer of 0 bytes raises IOError.
+
     With compress=True the stored answer is keep + '.gz' (gzip, level 6, mtime 0 and no file name in its header, so the
     same answer gives the same bytes), and no keep is written. A stored .gz is the complete answer, read with no request:
     its gzip trailer's ISIZE (its last 4 bytes, little-endian) must equal total modulo 2**32, else IOError (the store holds
@@ -770,8 +776,8 @@ class Kept:
     ----------
     keep : str
         The path of the stored answer.
-    total : int
-        The bytes of the answer, at least 1.
+    total : int or None
+        The bytes of the answer, at least 1; None for an open-ended answer, as above.
     what : str
         The name of the read in the errors, such as 'download of <url>'.
     compress : bool, optional
@@ -779,6 +785,8 @@ class Kept:
 
     Attributes
     ----------
+    total : int or None
+        The bytes of the answer: the total given, or for total None the length of the complete stored answer (else None).
     size : int
         The bytes stored: total for the complete answer, the size of the .tmp, or 0.
     complete : bool
@@ -790,7 +798,7 @@ class Kept:
     ------
     IOError
         A stored file of another size than total, a stored .tmp longer than total; with compress, a stored .gz whose ISIZE
-        is not total modulo 2**32, and a plain keep found.
+        is not total modulo 2**32, and a plain keep found; for total None, a stored answer of 0 bytes.
 
     Examples
     --------
@@ -798,6 +806,7 @@ class Kept:
     >>> kept.size, kept.complete
     (0, False)
     >>> kept = Kept('store/G/0/16.bin', 16, 'download of url', compress=True)
+    >>> kept = Kept('store/G/0/-1.bin', None, 'download of url')
     """
 
     def __init__(self, keep, total, what, compress=False):
@@ -822,6 +831,11 @@ class Kept:
                     isize = int.from_bytes(f.read(4), 'little')
             if isize is None:
                 raise IOError(f'{what}: the stored file {self.stored} holds {length} bytes, no gzip member')
+            if total is None:
+                # an open-ended answer: its length is the stored one (at most 128 MB, below 2**32)
+                if isize == 0:
+                    raise IOError(f'{what}: the stored file {self.stored} holds an answer of 0 bytes')
+                total = self.total = isize
             if isize != total % 2**32:
                 raise IOError(f'{what}: the stored file {self.stored} holds an answer of {isize} (mod 2**32) bytes, '
                               f'{total} expected')
@@ -831,9 +845,18 @@ class Kept:
             self.size, self.complete = total, True
         elif os.path.exists(self.stored):
             size = os.path.getsize(keep)
+            if total is None:
+                # an open-ended answer: its length is the stored one
+                if size == 0:
+                    raise IOError(f'{what}: the stored file {keep} holds an answer of 0 bytes')
+                total = self.total = size
             if size != total:
                 raise IOError(f'{what}: the stored file {keep} holds {size} bytes, {total} expected')
             self.size, self.complete = total, True
+        elif os.path.exists(self.tmp) and total is None:
+            # an open-ended answer: the total of its bytes is not known, so it is requested again whole
+            os.remove(self.tmp)
+            self.size = 0
         elif os.path.exists(self.tmp):
             size = os.path.getsize(self.tmp)
             if size > total:

@@ -58,8 +58,8 @@ class Alos1_slc(Satellite):
     """ALOS-1 PALSAR L1.1 (SLC) data manager - scans a directory for the IMG and LED files."""
     import xarray as xr
 
-    # Pattern for subdirectories: path_frame_offnadir (e.g., 216_0680_343, the off-nadir angle in 0.1 degree); the raw
-    # (L1.0) folders end with _raw and do not match
+    # Pattern for subdirectories: path_frame_offnadir (e.g., 216_0680_343, the off-nadir angle in 0.1 degree); raw
+    # (L1.0) products have the same folder names with .raw image files and are downloaded into other base folders
     pattern_prefix: str = '[0-9][0-9][0-9]_[0-9][0-9][0-9][0-9]_[0-9][0-9][0-9]'
     # Pattern for the IMG files: AL1_{path}_{frame}_{offnadir}_{yyyymmdd}_{pol}.img
     pattern_alos1: str = 'AL1_*_[HV][HV].img'

@@ -28,6 +28,10 @@ CDSE, a local SAFE).
 
 The path of an IW burst, `path_number()`, follows from its ESA burst ID. `S1_PLATFORMS` and `platform_names()` read
 the platform names of a catalog search.
+
+The Sentinel-1 RAW (level-0) bursts: their IDs (`raw_parse()`), files (`raw_path()`, `raw_exists()`), catalog rows
+(`raw_rows()`, `raw_catalog()`), echo packets (`raw_packets()`, `raw_window()`, `raw_select()`) and download
+(`download_raw()`).
 """
 import os
 import numpy as np
@@ -589,3 +593,1336 @@ def polarizations(polarization, example="'VV' or ['VV', 'VH']"):
         raise ValueError(f'ERROR: polarization={polarization!r} selects no polarization. Use polarization=None or '
                          f'name them, e.g. {example}.')
     return names
+
+
+# the largest read of the calibration preamble stream of a Sentinel-1 RAW datatake (raw_preamble): stored bytes or
+# compressed bytes of a deflate member, 16 MiB
+_RAW_PREAMBLE_BLOCK = 16 * 1024 * 1024
+
+
+def raw_path(basedir, fullBurstID, burst):
+    """
+    The files of one Sentinel-1 RAW burst (one polarization), in the folder of the SLC burst (its fullBurstID).
+
+    Parameters
+    ----------
+    basedir : str
+        Base directory of the RAW bursts.
+    fullBurstID : str
+        The burst folder, the catalog's fullBurstID such as '095_202699_IW2'.
+    burst : str
+        The RAW burst ID (raw_parse), such as 'S1_202699_IW2_20240703T051908_VV_4680-RAW'.
+
+    Returns
+    -------
+    dict
+        'measurement' <basedir>/<fullBurstID>/measurement/<burst>.dat (the burst's echo packets), 'annotation'
+        <basedir>/<fullBurstID>/annotation/<burst>.dat (their 26-byte annot records) and 'manifest'
+        <basedir>/<fullBurstID>/annotation/<burst>.safe (the RAW product's manifest.safe).
+
+    Examples
+    --------
+    >>> raw_path('raw', '095_202699_IW2', 'S1_202699_IW2_20240703T051908_VV_4680-RAW')['measurement']
+    'raw/095_202699_IW2/measurement/S1_202699_IW2_20240703T051908_VV_4680-RAW.dat'
+    """
+    import os
+    folder = os.path.join(basedir, fullBurstID)
+    return {'measurement': os.path.join(folder, 'measurement', f'{burst}.dat'),
+            'annotation': os.path.join(folder, 'annotation', f'{burst}.dat'),
+            'manifest': os.path.join(folder, 'annotation', f'{burst}.safe')}
+
+
+def raw_datatake_path(basedir, datatake, polarization):
+    """
+    The files of the calibration preamble of one Sentinel-1 datatake (one polarization): the packets at the start of
+    the datatake's first slice, before its first echo packet (raw_preamble), and that slice's manifest.safe.
+
+    Parameters
+    ----------
+    basedir : str
+        Base directory of the RAW bursts.
+    datatake : str
+        The datatake key <S1x>_<DTID>: the satellite and the datatake ID as 6 upper-case hexadecimal characters, such
+        as 'S1A_06A51D' (raw_datatake).
+    polarization : str
+        The polarization, such as 'VV'.
+
+    Returns
+    -------
+    dict
+        'measurement' <basedir>/datatake/measurement/<datatake>_<POL>.dat (the preamble packets) and 'manifest'
+        <basedir>/datatake/annotation/<datatake>_<POL>.safe (the first slice's manifest.safe).
+
+    Examples
+    --------
+    >>> raw_datatake_path('raw', 'S1A_06A51D', 'VV')['measurement']
+    'raw/datatake/measurement/S1A_06A51D_VV.dat'
+    """
+    import os
+    folder = os.path.join(basedir, 'datatake')
+    name = f'{datatake}_{polarization.upper()}'
+    return {'measurement': os.path.join(folder, 'measurement', f'{name}.dat'),
+            'manifest': os.path.join(folder, 'annotation', f'{name}.safe')}
+
+
+def raw_datatake(manifest):
+    """
+    The datatake key of a Sentinel-1 RAW product from its manifest.safe: <S1x>_<DTID>, the satellite from the
+    familyName and number of the platform element (SENTINEL-1 and A -> S1A) and the datatake ID, the decimal
+    missionDataTakeID as 6 upper-case hexadecimal characters (as in the product's fileID).
+
+    The elements as a RAW (level-0) manifest names them (read on the manifest of
+    S1B_IW_RAW__0SSH_20200601T083207_20200601T083239_021837_029732_3492, 2026-12-17): safe:platform with its own
+    safe:familyName and safe:number (its safe:instrument has a familyName too), safe the namespace
+    http://www.esa.int/safe/sentinel-1.0; s1sar:missionDataTakeID in s1sar:standAloneProductInformation, s1sar the
+    namespace http://www.esa.int/safe/sentinel-1.0/sentinel-1/sar (a level-1 manifest names it s1sarl1, another
+    namespace).
+
+    Parameters
+    ----------
+    manifest : bytes or str
+        The content of the manifest.safe.
+
+    Returns
+    -------
+    str
+        The datatake key, such as 'S1A_06A51D'.
+
+    Raises
+    ------
+    ValueError
+        One line: a manifest that is not XML, or one without the element named (safe:platform, its safe:familyName
+        SENTINEL-1 and its safe:number A to D, s1sar:missionDataTakeID as a decimal number).
+
+    Examples
+    --------
+    >>> manifest = ('<xfdu:XFDU xmlns:xfdu="urn:ccsds:schema:xfdu:1"><platform xmlns="http://www.esa.int/safe/sentinel-1.0">'
+    ...             '<familyName>SENTINEL-1</familyName><number>A</number></platform><standAloneProductInformation '
+    ...             'xmlns="http://www.esa.int/safe/sentinel-1.0/sentinel-1/sar"><missionDataTakeID>435485'
+    ...             '</missionDataTakeID></standAloneProductInformation></xfdu:XFDU>')
+    >>> raw_datatake(manifest)
+    'S1A_06A51D'
+    """
+    import xml.etree.ElementTree as ET
+    safe = '{http://www.esa.int/safe/sentinel-1.0}'
+    s1sar = '{http://www.esa.int/safe/sentinel-1.0/sentinel-1/sar}'
+    try:
+        root = ET.fromstring(manifest)
+    except ET.ParseError as e:
+        raise ValueError(f'Sentinel-1 RAW manifest.safe is not an XML document ({e})') from None
+    platform = next(root.iter(f'{safe}platform'), None)
+    if platform is None:
+        raise ValueError('Sentinel-1 RAW manifest.safe has no safe:platform element')
+    # the platform's own familyName and number (its instrument element has a familyName too)
+    family, number = platform.find(f'{safe}familyName'), platform.find(f'{safe}number')
+    family = None if family is None else (family.text or '').strip()
+    number = None if number is None else (number.text or '').strip()
+    if family != 'SENTINEL-1':
+        raise ValueError(f"Sentinel-1 RAW manifest.safe: safe:familyName of safe:platform is {family!r}, "
+                         f"not 'SENTINEL-1'")
+    if number not in ('A', 'B', 'C', 'D'):
+        raise ValueError(f"Sentinel-1 RAW manifest.safe: safe:number of safe:platform is {number!r}, not one of "
+                         f"A, B, C, D")
+    take = next(root.iter(f'{s1sar}missionDataTakeID'), None)
+    take = None if take is None else (take.text or '').strip()
+    if take is None or not take.isdigit():
+        raise ValueError(f'Sentinel-1 RAW manifest.safe: s1sar:missionDataTakeID is {take!r}, not a decimal number')
+    return f'S1{number}_{int(take):06X}'
+
+
+def raw_exists(basedir, burst):
+    """
+    Check if a Sentinel-1 RAW burst is completely downloaded: its burst folder (the glob *_<burst digits>_<IW> under
+    basedir, as ASF._burst_exists) holds the three files of raw_path, and the two files of its datatake's calibration
+    preamble exist (raw_datatake_path of the datatake key read from the burst's stored manifest, raw_datatake, and the
+    burst's polarization).
+
+    Parameters
+    ----------
+    basedir : str
+        Base directory of the RAW bursts.
+    burst : str
+        The RAW burst ID (raw_parse), such as 'S1_202699_IW2_20240703T051908_VV_4680-RAW'.
+
+    Returns
+    -------
+    bool
+        False without a burst folder; True if the three files exist and are regular files and so are the two
+        datatake files. An empty one raises.
+
+    Raises
+    ------
+    ValueError
+        For several burst folders of the burst, or an ID that is not a RAW burst ID; a stored manifest without its
+        datatake key (raw_datatake).
+
+    Examples
+    --------
+    >>> raw_exists('raw', 'S1_202699_IW2_20240703T051908_VV_4680-RAW')
+    False
+    """
+    import os
+    from glob import glob
+    from .utils_files import exists
+
+    info = raw_parse(burst)
+    matching_dirs = glob(f"*_{info['burstID']}_{info['swath']}", root_dir=basedir)
+    if not matching_dirs:
+        return False
+    if len(matching_dirs) > 1:
+        raise ValueError(f'ERROR: Multiple burstId directories found for {burst}: {matching_dirs}. '
+                       f'This indicates inconsistent data that cannot be processed.')
+    files = raw_path(basedir, matching_dirs[0], burst)
+    # every file is checked, so that an empty one raises
+    present = [exists(filepath) and os.path.isfile(filepath) for filepath in files.values()]
+    if not all(present):
+        return False
+    # the datatake's calibration preamble, by the key of the burst's stored manifest
+    with open(files['manifest'], 'rb') as f:
+        datatake = raw_datatake(f.read())
+    preamble = raw_datatake_path(basedir, datatake, info['polarization']).values()
+    present = [exists(filepath) and os.path.isfile(filepath) for filepath in preamble]
+    return all(present)
+
+
+def raw_catalog(ids, retries, timeout_second):
+    """
+    The catalog entries of Sentinel-1 RAW bursts: the RAW product (slice) of each burst and its burst folder, found by
+    catalog searches before any of them is downloaded.
+
+    The IDs are grouped by their hex (the 4 characters of the RAW product's fileID before '-RAW') and acquisition:
+    within one hex, the IDs sorted by their times T, a new group starts at a T more than 40 s after the group's first
+    T (one product's bursts lie within 28 s of its start; products of other dates may share a hex). Per group, one
+    search of the RAW products (IW, no platform: at the RAW level the catalog answers the family name SENTINEL-1 or
+    a list of satellites with the S1A products only) over the times T of its bursts widened by 40 s each side: of the
+    products whose fileID has the group's hex, exactly one must have name start <= T and T + 4 s <= name stop (the
+    rule of ASF.search, raw_rows). Then one search of the bursts (the product's platform, IW) over the times T
+    widened by 10 s each side (the catalog's time filter leaves out a burst named T from a window that ends 2 s after
+    T): the fullBurstID of a burst is the one of the catalog rows whose sceneName starts with
+    S1_<burst digits>_<IW>_<T>_ (any polarization, any hex): the relative orbit is read from the catalog, never
+    derived. Then the first slice of each datatake of the products found, one search per datatake
+    (raw_first_slices).
+
+    Parameters
+    ----------
+    ids : list
+        Sentinel-1 RAW burst IDs (raw_parse), such as 'S1_202699_IW2_20240703T051908_VV_4680-RAW'.
+    retries : int
+        Attempts of each catalog search, the first one included (HTTP.attempts), as ASF._alos1_catalog: passed to
+        both searches (asf_search.search, _asf_query).
+    timeout_second : float
+        Seconds waited between the attempts, passed to both searches as retries.
+
+    Returns
+    -------
+    dict
+        {ID: dict(fileID, url, bytes (int, the catalog size of the product's ZIP, the size ASF serves), fullBurstID,
+        polarizations (the set of the product's catalog polarizations, 'VV+VH' -> {'VV', 'VH'}))}, each with
+        datatake (the key <S1x>_<DTID> of its product's fileID) and first_slice (the dict(fileID, url, bytes) of
+        the datatake's first slice, raw_first_slices).
+
+    Raises
+    ------
+    ValueError
+        One line naming the ID: an ID that is not a RAW burst ID, no RAW product or several that hold the burst, no
+        burst row of the burst, or burst rows that disagree on the fullBurstID; no first slice of a datatake
+        (raw_first_slices, naming the datatake and the product).
+
+    Examples
+    --------
+    >>> raw_catalog(['S1_202699_IW2_20240703T051908_VV_4680-RAW'], 30, 3)
+    """
+    import re
+    from datetime import datetime, timedelta
+    from .ASF import asf_search
+
+    def when(text):
+        return datetime.strptime(text, '%Y%m%dT%H%M%S')
+
+    bursts = {i: raw_parse(i) for i in dict.fromkeys(ids)}
+    # the groups of one hex and one acquisition: within one hex, the bursts sorted by T, a new group starts at a T
+    # more than 40 s after the group's first T (one product's bursts lie within 28 s of its start), so two products
+    # of other dates that share a hex are never searched over the days between them
+    by_hex = {}
+    for burst, info in bursts.items():
+        by_hex.setdefault(info['hex'].upper(), []).append(burst)
+    groups = []
+    for hexid, members in by_hex.items():
+        for burst in sorted(members, key=lambda b: bursts[b]['time']):
+            if not groups or groups[-1][0] != hexid \
+                    or bursts[burst]['time'] - bursts[groups[-1][1][0]]['time'] > timedelta(seconds=40):
+                groups.append((hexid, []))
+            groups[-1][1].append(burst)
+    print("Connecting to ASF...", end='\r', flush=True)
+    catalog, found = {}, set()
+    for hexid, members in groups:
+        times = [bursts[b]['time'] for b in members]
+        # the RAW products of every Sentinel-1 satellite: no platform (IW RAW products are Sentinel-1 only); at the RAW
+        # level the catalog answers a family name (SENTINEL-1) or a list of satellites with the S1A products only
+        raws = [product.geojson() for product in asf_search.search(
+            start=(min(times) - timedelta(seconds=40)).isoformat(),
+            end=(max(times) + timedelta(seconds=40)).isoformat(),
+            processingLevel='RAW', beamMode='IW', platform=None, retries=retries,
+            timeout_second=timeout_second)]
+        # the products of the group's hex: (fileID, name start, name stop, feature), the start and stop of the name in
+        # whole seconds
+        products = []
+        for raw in raws:
+            fileID = raw['properties'].get('fileID') or ''
+            m = re.search(r'_(\d{8}T\d{6})_(\d{8}T\d{6})_', fileID)
+            if m is None or not fileID.endswith('-RAW') or fileID[:-len('-RAW')][-4:].upper() != hexid:
+                continue
+            products.append((fileID, when(m.group(1)), when(m.group(2)), raw))
+        chosen = {}
+        for burst in members:
+            T = bursts[burst]['time']
+            holding = [p for p in products if p[1] <= T and T + timedelta(seconds=4) <= p[2]]
+            if not holding:
+                raise ValueError(f"Sentinel-1 RAW burst {burst}: no RAW product of hex {hexid} holds T .. T + 4 s "
+                                 f"in the catalog")
+            if len(holding) > 1:
+                raise ValueError(f"Sentinel-1 RAW burst {burst}: {len(holding)} RAW products of hex {hexid} hold "
+                                 f"T .. T + 4 s in the catalog ({[p[0] for p in holding]})")
+            chosen[burst] = holding[0]
+            found.add(holding[0][0])
+        # the bursts of the group: their platform is the one of their RAW products (S1A..S1D)
+        platforms = sorted({f'SENTINEL-1{p[0][2]}' for p in chosen.values()})
+        rows = [product.geojson() for product in asf_search.search(
+            start=(min(times) - timedelta(seconds=10)).isoformat(),
+            end=(max(times) + timedelta(seconds=10)).isoformat(),
+            processingLevel=asf_search.PRODUCT_TYPE.BURST, beamMode='IW', platform=','.join(platforms),
+            retries=retries, timeout_second=timeout_second)]
+        for burst in members:
+            info = bursts[burst]
+            prefix = f"S1_{info['burstID']}_{info['swath']}_{info['time']:%Y%m%dT%H%M%S}_"
+            ids_of = {(row['properties'].get('burst') or {}).get('fullBurstID') for row in rows
+                      if (row['properties'].get('sceneName') or '').startswith(prefix)}
+            if not ids_of:
+                raise ValueError(f"Sentinel-1 RAW burst {burst}: no burst row {prefix}* in the catalog")
+            if len(ids_of) > 1:
+                raise ValueError(f"Sentinel-1 RAW burst {burst}: the burst rows {prefix}* disagree on the "
+                                 f"fullBurstID ({sorted(map(str, ids_of))})")
+            fileID, _, _, raw = chosen[burst]
+            props = raw['properties']
+            pols = props.get('polarization') or ''
+            pols = pols.split('+') if isinstance(pols, str) else list(pols)
+            catalog[burst] = dict(fileID=fileID, url=props.get('url'), bytes=int(props['bytes']),
+                                  fullBurstID=ids_of.pop(),
+                                  polarizations={p.strip().upper() for p in pols} - {''})
+    # the first slice of each datatake of the products found: one search per datatake
+    firsts = raw_first_slices(list(dict.fromkeys(entry['fileID'] for entry in catalog.values())), retries,
+                              timeout_second)
+    for entry in catalog.values():
+        key = f"{entry['fileID'][:3]}_{entry['fileID'][:-len('-RAW')].split('_')[-2].upper()}"
+        entry.update(datatake=key, first_slice=dict(firsts[key]))
+    print(f"Searching ASF for {len(bursts)} Sentinel-1 RAW burst(s)... done ({len(found)} RAW product(s) found)")
+    return catalog
+
+
+def raw_first_slices(fileIDs, retries, timeout_second):
+    """
+    The first slice of the datatake of each Sentinel-1 RAW product: the RAW product of the same satellite and
+    datatake with the earliest start, whose packets begin with the datatake's calibration preamble (raw_preamble).
+
+    The datatake key of a fileID `S1A_IW_RAW__0SDV_<start>_<stop>_<orbit>_<DTID>_<hex>-RAW` is <S1x>_<DTID>: the
+    satellite (its first 3 characters) and the datatake field (the one before the last, upper case). Per key ONE
+    catalog search of the RAW products (IW, no platform: at the RAW level the catalog answers a family name or a list
+    of satellites with the S1A products only) from the earliest start of its products minus 60 min to that start plus
+    1 min; of the rows whose fileID starts with the satellite and has the key's DTID as its datatake field, the one
+    with the earliest name start (then the smallest fileID) is the first slice.
+
+    Parameters
+    ----------
+    fileIDs : list
+        The fileIDs of Sentinel-1 RAW products, such as
+        'S1A_IW_RAW__0SDV_20240703T051854_20240703T051926_054592_06A51D_4680-RAW'.
+    retries : int
+        Attempts of each catalog search, the first one included (HTTP.attempts), as raw_catalog.
+    timeout_second : float
+        Seconds waited between the attempts.
+
+    Returns
+    -------
+    dict
+        {key: dict(fileID, url, bytes (int, the catalog size of the first slice's ZIP))}, the keys in the order of
+        the fileIDs.
+
+    Raises
+    ------
+    ValueError
+        One line: a fileID that is not a RAW product fileID, or no RAW product of the datatake found (naming the key
+        and the product).
+
+    Examples
+    --------
+    >>> raw_first_slices(['S1A_IW_RAW__0SDV_20240703T051854_20240703T051926_054592_06A51D_4680-RAW'], 30, 3)
+    """
+    import re
+    from datetime import datetime, timedelta
+    from .ASF import asf_search
+
+    form = re.compile(r'S1[A-D]_IW_RAW__\w{4}_(\d{8}T\d{6})_\d{8}T\d{6}_\d{6}_([0-9A-Fa-f]{6})_[0-9A-Fa-f]{4}-RAW')
+
+    def parse(fileID):
+        # (key, satellite, DTID, start) of a RAW fileID, or None
+        m = form.fullmatch(fileID or '')
+        if m is None:
+            return None
+        return (f'{fileID[:3]}_{m.group(2).upper()}', fileID[:3], m.group(2).upper(),
+                datetime.strptime(m.group(1), '%Y%m%dT%H%M%S'))
+
+    # the products of each key, the earliest start first
+    keys = {}
+    for fileID in dict.fromkeys(fileIDs):
+        parsed = parse(fileID)
+        if parsed is None:
+            raise ValueError(f'Not a Sentinel-1 IW RAW product fileID: {fileID!r} (expected '
+                             f'S1x_IW_RAW__<mode>_<start>_<stop>_<orbit>_<DTID>_<hex>-RAW)')
+        key, _, _, start = parsed
+        if key not in keys or start < keys[key][0]:
+            keys[key] = (start, fileID)
+    firsts = {}
+    for key, (start, fileID) in keys.items():
+        rows = [product.geojson()['properties'] for product in asf_search.search(
+            start=(start - timedelta(minutes=60)).isoformat(), end=(start + timedelta(minutes=1)).isoformat(),
+            processingLevel='RAW', beamMode='IW', platform=None, retries=retries, timeout_second=timeout_second)]
+        same = []
+        for row in rows:
+            parsed = parse(row.get('fileID'))
+            if parsed is not None and parsed[0] == key:
+                same.append((parsed[3], row['fileID'], row))
+        if not same:
+            raise ValueError(f'Sentinel-1 RAW datatake {key}: no RAW product of it in the catalog from 60 min before '
+                             f'{fileID} (its first slice)')
+        _, first, row = min(same, key=lambda s: (s[0], s[1]))
+        firsts[key] = dict(fileID=first, url=row.get('url'), bytes=int(row['bytes']))
+    return firsts
+
+
+def raw_rows(bursts, raws):
+    """
+    The rows of ASF.search for Sentinel-1 RAW: one row per burst, the RAW scene (slice) that holds the burst whole.
+
+    The time T of a burst is the one of its sceneName (`S1_<burstid>_<IW>_<YYYYMMDDTHHMMSS>_<pol>_<hex>-BURST`): the
+    azimuth time of its first line cut to whole seconds (the catalog startTime is rounded, so it is not used). The
+    echo run of a burst starts between T + 1.0 s and T + 2.4 s and lasts 0.82 to 1.07 s (measured on the packet
+    headers of one scene, 2026-12-17), so its RAW packets lie within [T, T + 4 s]. A RAW scene holds the burst when
+    its fileID starts with the burst's mission (`S1` and the last letter of the burst's platform, such as 'S1A_'),
+    its polarization (split on '+') holds the burst's polarization, and the start and stop of its name (whole
+    seconds) span [T, T + 4 s]. The slices of one datatake overlap (32 s long, a new one every 25 s), so a burst may
+    lie in two: the one with the latest name start is taken, where the burst lies earliest (many RAW zips store
+    their packet members deflate-compressed, so a burst is read by decompressing its member from the start). A
+    burst that no RAW scene holds is dropped, with one WARNING for all of them naming the first.
+
+    Parameters
+    ----------
+    bursts : list of dict
+        The GeoJSON features of Sentinel-1 bursts as the catalog returns them (properties with sceneName and
+        platform), in catalog order.
+    raws : list of dict
+        The GeoJSON features of Sentinel-1 RAW scenes as the catalog returns them (properties with fileID,
+        polarization and url).
+
+    Returns
+    -------
+    geopandas.GeoDataFrame
+        One row per kept burst in catalog order: the burst footprint as geometry and its catalog properties, with
+        `sceneName` and `fileID` = `S1_<burstid>_<IW>_<time>_<pol>_<hex>-RAW` (hex: the 4 characters of the RAW
+        fileID before '-RAW'), `processingLevel` 'RAW', `url` the RAW scene's url, `rawScene` the RAW fileID, the
+        column fullBurstID, and without the burst product's own file keys (bytes, fileName, md5sum, s3Urls,
+        additionalUrls, browse); CRS EPSG:4326.
+
+    Examples
+    --------
+    >>> burst = {'type': 'Feature', 'properties': {'sceneName': 'S1_202691_IW2_20240703T051846_VH_4D9A-BURST',
+    ...          'platform': 'Sentinel-1A', 'burst': {'fullBurstID': '095_202691_IW2'}},
+    ...          'geometry': {'type': 'Polygon', 'coordinates': [[[12.5, 47.0], [13.0, 47.0], [13.0, 47.2],
+    ...                       [12.5, 47.2], [12.5, 47.0]]]}}
+    >>> raw = {'type': 'Feature', 'geometry': None, 'properties': {'polarization': 'VV+VH',
+    ...        'fileID': 'S1A_IW_RAW__0SDV_20240703T051829_20240703T051901_054592_06A51D_41EE-RAW'}}
+    >>> raw_rows([burst], [raw])[['sceneName', 'rawScene']].values.tolist()
+    [['S1_202691_IW2_20240703T051846_VH_41EE-RAW', 'S1A_IW_RAW__0SDV_20240703T051829_20240703T051901_054592_06A51D_41EE-RAW']]
+    """
+    import re
+    from datetime import datetime, timedelta
+    import geopandas as gpd
+
+    def when(text):
+        return datetime.strptime(text, '%Y%m%dT%H%M%S')
+
+    def pols_of(value):
+        # the catalog polarization of a RAW scene as a set of polarizations ('VV+VH')
+        value = value or ''
+        value = value.split('+') if isinstance(value, str) else list(value)
+        return {p.strip().upper() for p in value}
+
+    # the RAW scenes: (fileID, start, stop, polarizations, feature); the start and stop of the name in whole seconds
+    scenes = []
+    for raw in raws:
+        fileID = raw['properties'].get('fileID') or ''
+        m = re.search(r'_(\d{8}T\d{6})_(\d{8}T\d{6})_', fileID)
+        if m is None:
+            continue
+        scenes.append((fileID, when(m.group(1)), when(m.group(2)),
+                       pols_of(raw['properties'].get('polarization')), raw))
+
+    rows, dropped = [], []
+    for burst in bursts:
+        props = dict(burst['properties'])
+        name = props['sceneName']
+        parts = name.split('_')
+        T = when(parts[3])
+        pol = parts[4]
+        mission = 'S1' + (props.get('platform') or '')[-1:].upper()
+        candidates = [scene for scene in scenes
+                      if scene[0].startswith(f'{mission}_') and pol in scene[3]
+                      and scene[1] <= T and T + timedelta(seconds=4) <= scene[2]]
+        if not candidates:
+            dropped.append(name)
+            continue
+        # the slice with the latest name start: the burst lies earliest in it (a deflate-compressed member is
+        # decompressed from its start)
+        fileID, _, _, _, raw = max(candidates, key=lambda s: s[1])
+        hexid = fileID[:-len('-RAW')][-4:]
+        rawname = '_'.join(parts[:5] + [f'{hexid}-RAW'])
+        for key in ('bytes', 'fileName', 'md5sum', 's3Urls', 'additionalUrls', 'browse'):
+            props.pop(key, None)
+        props.update(sceneName=rawname, fileID=rawname, processingLevel='RAW',
+                     url=raw['properties'].get('url'), rawScene=fileID)
+        rows.append({'type': 'Feature', 'geometry': burst['geometry'], 'properties': props})
+    if dropped:
+        print(f'WARNING: {len(dropped)} Sentinel-1 bursts are dropped: no RAW scene holds them whole '
+              f'(T .. T + 4 s) ({dropped[0]} ...).')
+    gdf = gpd.GeoDataFrame.from_features(rows, crs='EPSG:4326')
+    if 'burst' in gdf.columns:
+        gdf['fullBurstID'] = gdf['burst'].apply(lambda b: b['fullBurstID'])
+    return gdf
+
+
+def raw_parse(burst):
+    """
+    Parse the ID of one Sentinel-1 RAW burst, as the column sceneName of ASF.search gives it, without network.
+
+    The ID is `S1_<burstid>_<IW1|IW2|IW3>_<YYYYMMDDTHHMMSS>_<VV|VH|HH|HV>_<hex>-RAW`: the burst ID digits, the swath,
+    the time T of the burst (the azimuth time of its first line cut to whole seconds), the polarization and the 4
+    hexadecimal characters of the RAW scene (slice) that holds the burst.
+
+    Parameters
+    ----------
+    burst : str
+        The burst ID, such as 'S1_202699_IW2_20240703T051908_VV_4680-RAW'.
+
+    Returns
+    -------
+    dict
+        'burst' (the ID), 'burstID' (the digits, str), 'swath' ('IW2'), 'time' (datetime.datetime, T),
+        'polarization' ('VV') and 'hex' ('4680').
+
+    Raises
+    ------
+    ValueError
+        One line naming the ID and the expected form, for anything else.
+
+    Examples
+    --------
+    >>> raw_parse('S1_202699_IW2_20240703T051908_VV_4680-RAW')['swath']
+    'IW2'
+    """
+    import re
+    from datetime import datetime
+    form = 'S1_<burstid>_<IW1|IW2|IW3>_<YYYYMMDDTHHMMSS>_<VV|VH|HH|HV>_<4 hex>-RAW'
+    m = re.fullmatch(r'S1_(\d+)_(IW[123])_(\d{8}T\d{6})_(VV|VH|HH|HV)_([0-9A-Fa-f]{4})-RAW',
+                     burst if isinstance(burst, str) else '')
+    time = None
+    if m is not None:
+        try:
+            time = datetime.strptime(m.group(3), '%Y%m%dT%H%M%S')
+        except ValueError:
+            pass
+    if time is None:
+        raise ValueError(f'Not a Sentinel-1 RAW burst ID: {burst!r} (expected {form})')
+    return {'burst': burst, 'burstID': m.group(1), 'swath': m.group(2), 'time': time,
+            'polarization': m.group(4), 'hex': m.group(5)}
+
+
+def raw_packets(annot):
+    """
+    The packets of one polarization of a Sentinel-1 RAW scene and its echo runs, from the bytes of its annot.dat.
+
+    The annot.dat holds one 26-byte big-endian record per packet of the `.dat`: bytes 0-1 the days since
+    2000-01-01, bytes 2-5 the milliseconds of the day, bytes 6-7 the microseconds (the packet's sensing time), and
+    bytes 16-17 the packet length minus 7. The packets lie back to back in the `.dat`, so their offsets are the
+    running sum of the lengths. Calibration packets come in runs of one length (20 packets, of 15188 bytes in the
+    IW scenes measured on 2026-12-17), while echo packets carry FDBAQ lengths that never repeat more than 4 times
+    in a row: the runs of 8 or more consecutive packets of one length are calibration, and the echo runs are the
+    maximal runs of packets between them (one swath each; a run at the start or end of the scene may be cut).
+
+    Parameters
+    ----------
+    annot : bytes
+        The content of the annot.dat.
+
+    Returns
+    -------
+    dict
+        'length' (int64 array of n packet lengths in bytes), 'offset' (int64 array of n + 1 offsets in the `.dat`,
+        from 0; the last one is the `.dat` size), 'time' (float64 array of n sensing times, seconds since
+        2000-01-01T00:00:00) and 'runs' (list of the (first, end) packet indices of the echo runs, end exclusive,
+        in packet order).
+
+    Raises
+    ------
+    ValueError
+        One line, for a size that is not a multiple of 26 bytes or no record.
+
+    Examples
+    --------
+    >>> import struct
+    >>> lengths = [100] * 8 + [90, 91, 92] + [100] * 8
+    >>> annot = b''.join(struct.pack('>HIH8xH8x', 8950, 19149000 + i, 0, n - 7) for i, n in enumerate(lengths))
+    >>> raw_packets(annot)['runs']
+    [(8, 11)]
+    """
+    import numpy as np
+    data = bytes(annot)
+    if len(data) % 26 or len(data) == 0:
+        raise ValueError(f'Sentinel-1 RAW annot.dat of {len(data)} bytes: expected a positive multiple of 26-byte records')
+    records = np.frombuffer(data, dtype=np.uint8).reshape(-1, 26)
+    n = len(records)
+    days = records[:, 0:2].copy().view('>u2')[:, 0].astype(np.int64)
+    millis = records[:, 2:6].copy().view('>u4')[:, 0].astype(np.int64)
+    micros = records[:, 6:8].copy().view('>u2')[:, 0].astype(np.int64)
+    length = records[:, 16:18].copy().view('>u2')[:, 0].astype(np.int64) + 7
+    offset = np.concatenate([[0], np.cumsum(length)]).astype(np.int64)
+    # the sensing time in whole microseconds first, then in seconds
+    time = (days * 86_400_000_000 + millis * 1000 + micros) / 1e6
+    # the maximal runs of one length; those of 8 or more packets are calibration
+    change = np.flatnonzero(np.diff(length) != 0) + 1
+    starts = np.concatenate([[0], change])
+    ends = np.concatenate([change, [n]])
+    calibration = np.repeat((ends - starts) >= 8, ends - starts)
+    # the echo runs: the maximal runs of packets outside the calibration runs
+    edges = np.diff(np.concatenate([[0], (~calibration).astype(np.int8), [0]]))
+    runs = [(int(a), int(b)) for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))]
+    return {'length': length, 'offset': offset, 'time': time, 'runs': runs}
+
+
+def raw_window(packets, burst):
+    """
+    The candidate echo runs of one Sentinel-1 RAW burst (raw_select): the echo runs of its scene whose first
+    packet time t has T + 1.0 s <= t <= T + 2.4 s, T the burst time, compared in whole microseconds since
+    2000-01-01. From the annot records alone, no packet header.
+
+    Parameters
+    ----------
+    packets : dict
+        The packets of the scene's polarization (raw_packets): 'time' and 'runs' are used.
+    burst : dict
+        The burst (raw_parse): 'time' is used.
+
+    Returns
+    -------
+    list of tuple
+        The (first, end) of the candidate runs, end exclusive, in the order of packets['runs'].
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> burst = raw_parse('S1_202699_IW2_20240703T051908_VV_4680-RAW')
+    >>> T = 8950 * 86400 + 5 * 3600 + 19 * 60 + 8
+    >>> raw_window({'time': T + np.array([0.5, 1.2, 1.3, 3.0]), 'runs': [(0, 1), (1, 3), (3, 4)]}, burst)
+    [(1, 3)]
+    """
+    import numpy as np
+    from datetime import datetime, timedelta
+    time = np.asarray(packets['time'])
+    # the burst time and the window of its run start, in whole microseconds since 2000-01-01
+    T = (burst['time'] - datetime(2000, 1, 1)) // timedelta(microseconds=1)
+    low, high = T + 1_000_000, T + 2_400_000
+    return [(first, end) for first, end in packets['runs']
+            if low <= int(np.rint(time[first] * 1e6)) <= high]
+
+
+def raw_select(packets, burst, header):
+    """
+    The echo run of one Sentinel-1 RAW burst among the echo runs of its scene.
+
+    The echo run of a burst named at time T starts between T + 1.0 s and T + 2.4 s (measured per swath on the
+    packet headers of one scene, 2026-12-17: IW1 1.15-2.11 s, IW2 1.19-2.01 s, IW3 1.27-2.21 s); its first packet's
+    time is the SLC annotation's sensingTime of the burst. Runs of other swaths can start in that window too, so
+    the swath number of the packet headers decides. A packet header (its first 68 bytes) has the sync marker
+    `35 2E F8 53` in bytes 12-15, the signal type in byte 63 >> 4 (0 echo, 1 noise, 8-15 calibration) and the swath
+    number in byte 64 (IW1 10, IW2 11, IW3 12).
+
+    The candidates are the echo runs whose first packet time t has T + 1.0 s <= t <= T + 2.4 s (compared in whole
+    microseconds, raw_window). Of them, those whose first packet header has the sync marker, signal type 0
+    and the burst's swath number are kept, and exactly one must be left. That run must not start at the scene's
+    first packet nor end at its last (a run cut by the scene's start or end), its last packet header must have the
+    sync marker, signal type 0 and the swath number, and the packets just outside it must have a signal type other
+    than 0.
+    Only these headers are read: one per candidate and three more.
+
+    Parameters
+    ----------
+    packets : dict
+        The packets of the scene's polarization (raw_packets): 'time' and 'runs' are used.
+    burst : dict
+        The burst (raw_parse): 'burst', 'swath' and 'time' are used.
+    header : callable
+        header(k) returns the first 68 bytes of packet k (bytes).
+
+    Returns
+    -------
+    tuple of int
+        (first, end) of the burst's echo run, end exclusive.
+
+    Raises
+    ------
+    ValueError
+        One line naming the burst and the reason: no candidate, no candidate of the swath, several of it, a run cut
+        by the scene's start or end, or the header of packet k.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> burst = raw_parse('S1_202699_IW2_20240703T051908_VV_4680-RAW')
+    >>> T = 8950 * 86400 + 5 * 3600 + 19 * 60 + 8
+    >>> packets = {'time': T + np.array([0.5, 1.2, 1.3, 1.4, 1.5, 3.0]), 'runs': [(1, 5)]}
+    >>> kinds = [(8, 43), (0, 11), (0, 11), (0, 11), (0, 11), (8, 43)]
+    >>> header = lambda k: bytes(12) + bytes.fromhex('352EF853') + bytes(47) + bytes([kinds[k][0] << 4, kinds[k][1]]) + bytes(3)
+    >>> raw_select(packets, burst, header)
+    (1, 5)
+    """
+    name = burst['burst']
+    swath = burst['swath']
+    number = {'IW1': 10, 'IW2': 11, 'IW3': 12}[swath]
+    n = len(packets['time'])
+    candidates = raw_window(packets, burst)
+    if not candidates:
+        raise ValueError(f'Sentinel-1 RAW burst {name}: no echo run starts between T + 1.0 s and T + 2.4 s '
+                         f'in its scene')
+
+    def read(k):
+        # (sync marker found, signal type, swath number) of packet k; None for a header of fewer than 68 bytes
+        head = bytes(header(k))
+        if len(head) < 68:
+            return None
+        return head[12:16] == b'\x35\x2e\xf8\x53', head[63] >> 4, head[64]
+
+    def echo_of_swath(k):
+        fields = read(k)
+        return fields is not None and fields[0] and fields[1] == 0 and fields[2] == number
+
+    kept = [(first, end) for first, end in candidates if echo_of_swath(first)]
+    if not kept:
+        raise ValueError(f'Sentinel-1 RAW burst {name}: none of the {len(candidates)} echo runs starting between '
+                         f'T + 1.0 s and T + 2.4 s (at packets {[c[0] for c in candidates]}) is of swath {swath}')
+    if len(kept) > 1:
+        raise ValueError(f'Sentinel-1 RAW burst {name}: several echo runs of swath {swath} start between '
+                         f'T + 1.0 s and T + 2.4 s (at packets {[c[0] for c in kept]})')
+    first, end = kept[0]
+    if first == 0:
+        raise ValueError(f'Sentinel-1 RAW burst {name}: its echo run (packets {first}..{end - 1}) is cut by the '
+                         f'start of the scene')
+    if end >= n:
+        raise ValueError(f'Sentinel-1 RAW burst {name}: its echo run (packets {first}..{end - 1}) is cut by the '
+                         f'end of the scene')
+    if not echo_of_swath(end - 1):
+        raise ValueError(f'Sentinel-1 RAW burst {name}: the header of packet {end - 1}, the last of its echo run, '
+                         f'is not an echo packet of swath {swath}')
+    for k in (first - 1, end):
+        fields = read(k)
+        if fields is None or fields[1] == 0:
+            raise ValueError(f'Sentinel-1 RAW burst {name}: the header of packet {k}, next to its echo run '
+                             f'(packets {first}..{end - 1}), is not a non-echo packet')
+    return first, end
+
+
+def raw_preamble(read, member, data_offset, block, label, fileID):
+    """
+    The calibration preamble of a Sentinel-1 RAW datatake, streamed from the `.dat` member of its first slice: the
+    packets from the member's start up to, not including, the first echo packet (the noise packets, signal type 1,
+    and the calibration packets, types 8-15), raw and unchanged.
+
+    The packets are walked by their 6-byte primary header (the packet length is the big-endian uint16 at bytes 4-5
+    plus 7), across the boundaries of the pieces read; the type of each packet is read from its 68-byte header as
+    raw_select reads it: the sync marker `35 2E F8 53` in bytes 12-15 (checked) and the signal type in byte 63 >> 4
+    (0 echo). A stored member is read from its start in reads of `block` bytes; a deflate-compressed one is
+    decompressed from its start as it arrives (ASF._inflate, compressed reads of `block` bytes), consumed lazily and
+    closed as soon as the first echo header is seen. The bytes before it are yielded as they arrive (bounded memory).
+
+    Parameters
+    ----------
+    read : callable
+        read(start, end) the bytes start..end (end exclusive) of the ZIP (the read of ASF._alos_zip).
+    member : zipfile.ZipInfo
+        The `.dat` member: its filename, compress_type, compress_size and file_size are read.
+    data_offset : callable
+        data_offset(member) the offset of the member's data in the ZIP (the data_offset of ASF._alos_zip).
+    block : int
+        The largest read, in bytes (_RAW_PREAMBLE_BLOCK in download_raw).
+    label : str
+        The mission in the errors ('S1 RAW').
+    fileID : str
+        The product in the errors.
+
+    Returns
+    -------
+    generator
+        The pieces of the preamble's bytes, in order, none empty.
+
+    Raises
+    ------
+    ValueError
+        One line naming the member and the product: a compression method other than stored (0) and deflate (8), a
+        packet header without the sync marker (naming its byte offset in the member), a first packet that is an
+        echo (no preamble: not the first slice of its datatake), or a member that ends with no echo packet.
+
+    Examples
+    --------
+    >>> import zipfile
+    >>> def packet(kind, size):
+    ...     head = bytes(4) + (size - 7).to_bytes(2, 'big') + bytes(6) + bytes.fromhex('352EF853') + bytes(47)
+    ...     return head + bytes([kind << 4]) + bytes(size - 64)
+    >>> dat = packet(1, 100) + packet(8, 120) + packet(0, 90)
+    >>> member = zipfile.ZipInfo('s1a-iw-raw-s-vv-20240703t051854-20240703t051926-054592-06a51d.dat')
+    >>> member.file_size = member.compress_size = len(dat)
+    >>> len(b''.join(raw_preamble(lambda a, b: dat[a:b], member, lambda m: 0, 64, 'S1 RAW', 'S1A_FILE-RAW')))
+    220
+    """
+    import os
+    import zipfile
+    from .ASF import ASF
+
+    name = os.path.basename(member.filename)
+    offset = data_offset(member)
+    size = member.file_size
+    if member.compress_type == zipfile.ZIP_STORED:
+        def stored():
+            # the member from its start, in reads of block bytes
+            for a in range(0, size, block):
+                yield read(offset + a, offset + min(size, a + block))
+        pieces = stored()
+    elif member.compress_type == zipfile.ZIP_DEFLATED:
+        pieces = ASF._inflate(read, offset, member, 0, size, block, label, fileID)
+    else:
+        raise ValueError(f"{label} member {name} of {fileID} has the compression method {member.compress_type}, "
+                         f"neither stored (0) nor deflate (8)")
+    try:
+        # buffer: the bytes from `base` on not yielded yet; packet: the offset of the next packet's start
+        buffer, base, packet = bytearray(), 0, 0
+        for piece in pieces:
+            buffer += piece
+            while packet + 68 <= base + len(buffer):
+                head = buffer[packet - base:packet - base + 68]
+                if head[12:16] != b'\x35\x2e\xf8\x53':
+                    raise ValueError(f"{label} member {name} of {fileID}: no sync marker 35 2E F8 53 in the packet "
+                                     f"header at byte {packet}")
+                if head[63] >> 4 == 0:
+                    # the first echo packet: the preamble ends before it
+                    if packet == 0:
+                        raise ValueError(f"{label} member {name} of {fileID}: its first packet is an echo packet, "
+                                         f"no calibration preamble (not the first slice of its datatake)")
+                    if packet > base:
+                        yield bytes(buffer[:packet - base])
+                    return
+                packet += int.from_bytes(head[4:6], 'big') + 7
+            # the bytes of the walked (non-echo) packets that arrived
+            done = min(packet, base + len(buffer)) - base
+            if done > 0:
+                yield bytes(buffer[:done])
+                del buffer[:done]
+                base += done
+        raise ValueError(f"{label} member {name} of {fileID} ends at byte {size} with no echo packet")
+    finally:
+        pieces.close()
+
+
+def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second, min_rate, min_rate_window, debug,
+                 catalog, origin=None, joblib_backend='loky', store=None, compress=False):
+    """Internal: download Sentinel-1 RAW (level-0) bursts from ASF: per burst and polarization the burst's own echo
+    packets, their annot records and the RAW product's manifest, read by byte ranges from the product's ZIP.
+
+    A RAW burst ID (raw_parse, the column sceneName of ASF.search(..., processingLevel='RAW')) names one burst
+    of one polarization and the RAW product (slice) that holds it (raw_catalog: its fileID, url, catalog size
+    and the burst folder, the catalog's fullBurstID). A RAW product at ASF is one ZIP: in <product>.SAFE/, per
+    polarization, s1<a-d>-iw-raw-s-<pol>-<start>-<stop>-<orbit>-<datatake>.dat (the packets back to back),
+    ...-annot.dat (one 26-byte record per packet: its sensing time and length) and ...-index.dat, with the product's
+    manifest.safe. A burst's echoes are one echo run of its swath (raw_select, from the annot records and the
+    68-byte headers of a few packets), so only that run is stored, with its own annot records and the manifest (the
+    product's description, which the packets do not carry): the three files of raw_path in the folder of the
+    SLC burst, <basedir>/<fullBurstID>/measurement/<ID>.dat, annotation/<ID>.dat and annotation/<ID>.safe.
+
+    The ZIP is read as for ALOS-1 (ASF._alos_zip, label 'S1 RAW'): with an account every read is a byte range of
+    ASF._byte_range, the first following the login redirect and the next ones going to its signed URL over one kept
+    connection per product; without one every read is ASF._cache_range of the product's
+    fileID on the cache proxy _S1RAW_CACHE_PROXY (s1raw-cache-asf.insar.dev), the request paths
+    <fileID>/<offset>/<length>.bin; given an origin, the same paths from it. The ZIP size is read from its ZIP end
+    on every route (ASF._alos_zip tail=True): the open-ended read from the 64 KiB block before the one of the
+    catalog size (through the proxy, an origin or a store the key <fileID>/<offset>/-1.bin), the size its offset
+    plus its bytes, with no size request (the catalog size equals the served size, 3 of 3 products measured
+    2026-12-17; the ZIP end is read first either way). The members are found by their names (in a folder or not):
+    s1[a-d]-iw-raw-s-(vv|vh|hh|hv)-<start>-<stop>-<orbit>-<datatake>(-annot).dat and manifest.safe. The manifest and
+    the polarization's annot member are read whole, stored (method 0) by one read, deflate-compressed (8) decompressed
+    as they arrive (ASF._inflate). A stored `.dat` member is read by byte ranges, per burst: the headers of the
+    candidate packets (68 bytes each), then the run's bytes in consecutive blocks of _ALOS2_BLOCK_BYTES (64 MiB, the
+    last one shorter), written as they arrive. The files are written each to <file>.tmp and renamed: the manifest,
+    the annotation, the measurement last; the folders are created only then, and a failed write removes its .tmp.
+
+    A deflate-compressed `.dat` member (the S1A products of 2015-2022, S1B and S1C measured 2026-12-17; S1A 2024-2025
+    stored) can be read only from its start, so all the bursts of one polarization share ONE decompression pass
+    (ASF._inflate, compressed reads of _ALOS2_BLOCK_BYTES from the member's start): before it, from the annot
+    records alone, the candidate runs of each burst (raw_window) and the headers raw_select can ask
+    for; the pass reads to the last byte any of them needs and no further, so its cost is the member from its start
+    to that byte (a burst late in the slice costs most of the member, about 0.9 GB). As the bytes arrive, those
+    headers are kept, and a candidate run whose first header is an echo of a burst's swath is written to that
+    burst's measurement .tmp (its folders created then; never a run held whole in memory); after the pass, per
+    burst, raw_select on the kept headers, the run written checked against it, then the manifest and the
+    annotation written and the measurement .tmp renamed, as for a stored member. Every other .tmp is removed, also
+    on a refusal or an error, with the folders it created when they are left empty. The product's byte bar counts
+    the decompressed bytes.
+
+    The focusing needs the instrument's internal delay of each datatake, measured from the calibration packets
+    recorded only at the start of the datatake's first slice, which is often not the slice holding the burst. So
+    once per datatake and polarization of the IDs (the datatake key of raw_catalog, its first slice from
+    raw_first_slices) the packets at the start of the first slice's `.dat` member up to its first echo packet are
+    stored raw (raw_preamble: noise and calibration packets, read in blocks of _RAW_PREAMBLE_BLOCK from the member's
+    start, decompressed as they arrive for a deflate member, and no further), with the first slice's manifest:
+    the two files of raw_datatake_path, <basedir>/datatake/measurement/<S1x>_<DTID>_<POL>.dat and
+    annotation/<S1x>_<DTID>_<POL>.safe, written as the burst files (the manifest, the measurement last; the folders
+    created when the preamble's first packet is read). The work is one task per ZIP, one reader each (ASF._alos_zip,
+    its manifest read once): a product of the IDs reads its bursts, then the preambles of the datatakes whose first
+    slice it is; a first slice that is no product of the IDs is a task of its own, its polarizations one after
+    another. A polarization the first slice lacks is skipped with a WARNING line. The manifest of the first slice and
+    that of every product read must give the catalog's datatake key (raw_datatake) before anything of them is written.
+
+    Parameters
+    ----------
+    asf : ASF
+        The ASF instance of the download (ASF.download passes itself): its account decides the route of the reads
+        (ASF._alos_zip), its progress bars the parallel product downloads.
+    basedir : str
+        Output directory; the files of a burst go into its burst folder <fullBurstID> under it.
+    ids : list
+        Sentinel-1 RAW burst IDs (raw_parse), one per polarization (ASF.download expands them), such as
+        'S1_202699_IW2_20240703T051908_VV_4680-RAW'.
+    n_jobs : int or None
+        Parallel ZIP downloads (products and first slices), at most two per CPU this process may use
+        (HTTP.download_jobs); None uses 4 (_ALOS_JOBS); 1 or debug=True downloads them one after another in this
+        process. Each ZIP is read by one reader, its polarizations, bursts and preambles one after another.
+    skip_exist : bool
+        True skips, with no read, the bursts whose three burst files exist (raw_path) and the datatakes whose two
+        files exist (raw_datatake_path): a burst stored without its datatake files (raw_exists False) has only its
+        preamble read; False downloads them again.
+    retries : int
+        Attempts without a byte of each byte-range read (the ZIP directory, the manifest, the annot member, the
+        packet headers, each block of a run), the first one included (HTTP.attempts, HTTP.resumed), as
+        ASF._download_alos1.
+    timeout_second : float
+        Seconds waited between the attempts.
+    min_rate : str or float
+        Bytes per second each byte-range request must keep (HTTP.read_body).
+    min_rate_window : float
+        Seconds over which the rate is averaged.
+    debug : bool
+        Print the URLs and the packets of every run.
+    catalog : dict
+        The catalog entries of the bursts as raw_catalog gives them (ASF.download looks them up before the
+        download of any mission): fileID, url, bytes, fullBurstID, datatake and first_slice are read.
+    origin : str or None
+        The base URL of ASF.download(origin=...) read in place of the cache proxy (ASF._alos_zip), the ZIP size from
+        its ZIP end as above. Default None.
+    joblib_backend : str
+        The joblib backend of the parallel product downloads. Default 'loky'.
+    store : str or None
+        A directory every answer of the reads above is stored in as it is (ASF.upload; ASF._alos_zip with this
+        store, the proxy route or the origin whatever the account, the ZIP end stored under <fileID>/<offset>/-1.bin):
+        the same reads in the same order as the download, every burst read whatever skip_exist is, the run bytes read
+        and dropped, no folder or file written. Default None: the download.
+    compress : bool
+        The gzip files of the answers (ASF._alos_zip compress): with store every answer stored as <key>.gz, from an
+        origin every read asks <path>.gz. Default False.
+
+    Returns
+    -------
+    pandas.DataFrame or None
+        The column 'burst': the IDs stored (with store: whose answers are stored), or None when none is. The
+        datatake files are not rows.
+
+    Raises
+    ------
+    ValueError
+        One line naming the product: no manifest.safe member, a member of a compression method other than stored
+        (0) and deflate (8), an annot member whose packets do not end at the size of the `.dat` member, a
+        deflate-compressed `.dat` that ends before the bytes needed (ASF._inflate) or whose packets written are not
+        the run selected (naming the burst); and the refusal of raw_select naming the burst (no echo run of
+        its swath, a run cut by the start or end of the product). A manifest whose datatake key is not the
+        catalog's, and the refusals of raw_preamble (a first slice whose first packet is an echo, no echo packet).
+        Raised out of the call as a ValueError of a product of ASF._download_alos1; the bursts stored before it
+        stay.
+
+    Examples
+    --------
+    >>> asf = ASF()
+    >>> catalog = raw_catalog(['S1_202699_IW2_20240703T051908_VV_4680-RAW'], 30, 3)
+    >>> download_raw(asf, 'raw', ['S1_202699_IW2_20240703T051908_VV_4680-RAW'], None, True, 30, 3, '100KB', 60, False, catalog)
+    """
+    import itertools
+    import os
+    import re
+    import zipfile
+    import pandas as pd
+    from tqdm.auto import tqdm
+    from .ASF import ASF, _ALOS2_BLOCK_BYTES, _ALOS_JOBS
+    from .utils_files import exists
+
+    bursts = {i: raw_parse(i) for i in dict.fromkeys(ids)}
+    # the datatakes of the IDs: (key, polarization) -> the first slice, in the order of the IDs
+    datatakes = {}
+    for i, info in bursts.items():
+        datatakes.setdefault((catalog[i]['datatake'], info['polarization']), catalog[i]['first_slice'])
+    # the bursts to read: with skip_exist those whose three burst files exist are skipped, before any read (their
+    # datatake files are the datatake's own), and the datatakes whose two files exist; an upload (store) reads every one
+    if skip_exist and store is None:
+        bursts = {i: b for i, b in bursts.items()
+                  if not all([exists(path) and os.path.isfile(path)
+                              for path in raw_path(basedir, catalog[i]['fullBurstID'], i).values()])}
+        datatakes = {k: first for k, first in datatakes.items()
+                     if not all([exists(path) and os.path.isfile(path)
+                                 for path in raw_datatake_path(basedir, *k).values()])}
+    # the bursts of each RAW product (its fileID), in the order of the IDs
+    products = {}
+    for i in bursts:
+        products.setdefault(catalog[i]['fileID'], []).append(i)
+    names = re.compile(r'^s1[a-d]-iw-raw-s-(vv|vh|hh|hv)-\d{8}t\d{6}-\d{8}t\d{6}-\d{6}-[0-9a-f]{6}(-annot)?\.dat$')
+
+    def put(path, pieces):
+        # one file written to <path>.tmp and renamed; a failed write removes its .tmp
+        try:
+            with open(path + '.tmp', 'wb') as f:
+                for piece in pieces:
+                    f.write(piece)
+            os.replace(path + '.tmp', path)
+        except BaseException:
+            if os.path.exists(path + '.tmp'):
+                os.remove(path + '.tmp')
+            raise
+
+    def download_zip(fileID, entry, members_ids, takes, written, position=None):
+        """One ZIP, read by one reader with no retry of its own: every network operation is a byte-range read with
+        its own attempts (as ASF._download_alos1). The bursts members_ids of the product (none: a first slice that
+        is no product of the IDs), then the calibration preambles takes [(datatake key, polarization), ...] of the
+        datatakes whose first slice it is (none: a product that is no first slice); entry its fileID, url and bytes
+        (a catalog entry or a first slice of raw_first_slices). A read that fails after its attempts, or a refusal,
+        raises; the IDs stored are appended to written; position is the line of the ZIP's byte bar (None: no
+        position)."""
+        # the reads with their attempts, the ZIP directory (its size from its ZIP end, read first on every route,
+        # placed by the catalog size), the members' data (shared with ALOS-1 and ALOS-2)
+        read, infos, data_offset = asf._alos_zip(fileID, entry['url'], entry['bytes'], 'S1 RAW', retries,
+                                                 timeout_second, min_rate, min_rate_window, debug, origin=origin,
+                                                 store=store, compress=compress, tail=True)
+        # the members by their names (in a folder or not): the .dat and the annot of each polarization, the manifest
+        dats, annots, manifest = {}, {}, None
+        for member in infos:
+            base = os.path.basename(member.filename)
+            if base == 'manifest.safe' and manifest is None:
+                manifest = member
+            m = names.match(base)
+            if m is not None:
+                (annots if m.group(2) else dats)[m.group(1).upper()] = member
+        if manifest is None:
+            raise ValueError(f"S1 RAW product {fileID} has no manifest.safe member")
+
+        def method(member):
+            # stored (0) or deflate-compressed (8); another method raises
+            if member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise ValueError(f"S1 RAW member {os.path.basename(member.filename)} of {fileID} has the compression "
+                                 f"method {member.compress_type}, neither stored (0) nor deflate (8)")
+            return member.compress_type
+
+        def whole(member):
+            # the whole member: one read of a stored one, the decompression of a deflated one
+            offset = data_offset(member)
+            if member.file_size == 0:
+                return b''
+            if method(member) == zipfile.ZIP_STORED:
+                return read(offset, offset + member.file_size)
+            return b''.join(ASF._inflate(read, offset, member, 0, member.file_size, _ALOS2_BLOCK_BYTES, 'S1 RAW',
+                                         fileID))
+
+        def burst_files(i, first, end, annot, blocks=None):
+            # the three files of ID i, its run first..end: the manifest, the annotation, the measurement last, from
+            # blocks (written to its .tmp and renamed) or, blocks None, its .tmp written already (renamed)
+            paths = raw_path(basedir, catalog[i]['fullBurstID'], i)
+            # the folders are created only now, after the run is found
+            os.makedirs(os.path.dirname(paths['measurement']), exist_ok=True)
+            os.makedirs(os.path.dirname(paths['annotation']), exist_ok=True)
+            put(paths['manifest'], [safe])
+            put(paths['annotation'], [annot[26 * first:26 * end]])
+            if blocks is None:
+                os.replace(paths['measurement'] + '.tmp', paths['measurement'])
+            else:
+                put(paths['measurement'], blocks)
+
+        def deflated(pol_ids, dat, d, packets, annot, pbar):
+            """The IDs pol_ids of one polarization whose .dat member is deflate-compressed, from ONE decompression
+            pass of the member from its start (ASF._inflate) up to the last byte any of them needs: per ID its
+            candidate runs (raw_window) and the headers raw_select can ask for, kept as they arrive;
+            a candidate whose first header is an echo of an ID's swath is written as it arrives to the ID's
+            measurement .tmp (an upload: nothing written); then per ID the selection on the kept headers, and the
+            files of the run selected (the .tmp of every other candidate removed)."""
+            offsets = packets['offset']
+            n = len(offsets) - 1
+            size = int(offsets[n])
+            dat_name = os.path.basename(dat.filename)
+            number = {'IW1': 10, 'IW2': 11, 'IW3': 12}
+            # before the stream, from the annot records alone: the candidate runs of each ID, the header indices
+            # raw_select can ask for (first, end - 1, first - 1, end of each candidate, within the scene) and
+            # the end of the last byte needed
+            candidates = {i: raw_window(packets, bursts[i]) for i in pol_ids}
+            runs = sorted({run for runs_of in candidates.values() for run in runs_of})
+            indices = sorted({k for first, end in runs for k in (first, end - 1, first - 1, end) if 0 <= k < n})
+            stop = max([min(int(offsets[k]) + 68, size) for k in indices] + [int(offsets[end]) for _, end in runs]
+                       + [0])
+            # the header ranges, in order; the bytes of each kept as they arrive (a header can straddle two pieces)
+            wanted = [(int(offsets[k]), min(int(offsets[k]) + 68, size), k) for k in indices]
+            heads = {k: bytearray() for k in indices}
+            # per candidate run: None until its first header arrived, then the IDs it is written for
+            owners = {run: None for run in runs}
+            # per ID the run written to its measurement .tmp (None: none; False: several, nothing more written)
+            chosen = {i: None for i in pol_ids}
+            handles, tmps, new_dirs = {}, {}, []
+
+            def echo_of(head):
+                # (sync marker found, signal type 0) and the swath number of a 68-byte header, else None
+                if len(head) < 68 or head[12:16] != b'\x35\x2e\xf8\x53' or head[63] >> 4 != 0:
+                    return None
+                return head[64]
+
+            def open_tmp(i):
+                # the measurement .tmp of ID i, its folders created (and recorded, to be removed when left empty)
+                path = raw_path(basedir, catalog[i]['fullBurstID'], i)['measurement'] + '.tmp'
+                folder, made = os.path.dirname(path), []
+                while folder and not os.path.isdir(folder):
+                    made.append(folder)
+                    parent = os.path.dirname(folder)
+                    if parent == folder:
+                        break
+                    folder = parent
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                new_dirs.extend(made)
+                tmps[i] = path
+                handles[i] = open(path, 'wb')
+
+            def clean():
+                # every .tmp closed, those not renamed removed; then the folders this call created, the deepest
+                # first, each only when empty
+                for f in handles.values():
+                    f.close()
+                for path in tmps.values():
+                    if os.path.exists(path):
+                        os.remove(path)
+                for folder in sorted(set(new_dirs), key=len, reverse=True):
+                    try:
+                        os.rmdir(folder)
+                    except OSError:
+                        pass
+
+            try:
+                if stop > 0:
+                    pbar.total += stop
+                    pbar.refresh()
+                at = 0
+                pieces = ASF._inflate(read, d, dat, 0, stop, _ALOS2_BLOCK_BYTES, 'S1 RAW', fileID) if stop > 0 else ()
+                for piece in pieces:
+                    a, b, piece = at, at + len(piece), memoryview(piece)
+                    # the header bytes in this piece
+                    for lo, hi, k in wanted:
+                        if lo < b and hi > a:
+                            heads[k] += piece[max(lo, a) - a:min(hi, b) - a]
+                    for run in runs:
+                        lo, hi = int(offsets[run[0]]), int(offsets[run[1]])
+                        if not (lo < b and hi > a):
+                            continue
+                        head = heads[run[0]]
+                        if owners[run] is None and len(head) == min(lo + 68, size) - lo:
+                            # the run's first header arrived: the IDs whose candidate it is and whose swath it has
+                            swath = echo_of(bytes(head))
+                            owners[run] = [i for i in pol_ids if run in candidates[i]
+                                           and swath == number[bursts[i]['swath']]]
+                            for i in owners[run]:
+                                if chosen[i] is None:
+                                    chosen[i] = run
+                                    if store is None:
+                                        open_tmp(i)
+                                        # the run's bytes before this piece: within its first header
+                                        handles[i].write(bytes(head[:max(lo, a) - lo]))
+                                else:
+                                    # several runs for the ID: raw_select refuses it below
+                                    chosen[i] = False
+                        if owners[run] is not None and store is None:
+                            for i in owners[run]:
+                                if chosen[i] == run:
+                                    handles[i].write(piece[max(lo, a) - a:min(hi, b) - a])
+                    at = b
+                    pbar.update(len(piece))
+                for f in handles.values():
+                    f.close()
+
+                def header(k):
+                    if k not in heads:
+                        raise RuntimeError(f"S1 RAW product {fileID}: internal error, the header of packet {k} "
+                                           f"of {dat_name} was not kept")
+                    return bytes(heads[k])
+
+                # per ID, in order: the selection on the kept headers, the files of its run
+                for i in pol_ids:
+                    first, end = raw_select(packets, bursts[i], header)
+                    if debug:
+                        print(f"{i}: packets {first}..{end - 1} of {n}, bytes {int(offsets[first])}.."
+                              f"{int(offsets[end])} of {dat_name} (deflated, read to byte {stop})")
+                    if chosen[i] != (first, end):
+                        raise ValueError(f"S1 RAW burst {i}: the packets written ({chosen[i]}) are not its "
+                                         f"echo run ({first}, {end})")
+                    if store is None:
+                        burst_files(i, first, end, annot)
+                        del tmps[i]
+                    written.append(i)
+            except BaseException:
+                clean()
+                raise
+            clean()
+
+        # the polarizations of the product's bursts, in the order of the IDs, one after another (one reader)
+        pols = {}
+        for i in members_ids:
+            pols.setdefault(bursts[i]['polarization'], []).append(i)
+        safe = None
+        stamp = re.search(r'_(\d{8}T\d{6})_', fileID)
+        desc = f"{fileID[:3]} {stamp.group(1) if stamp else ''} {fileID[:-len('-RAW')][-4:]}"
+        with tqdm(total=0, unit='B', unit_scale=True, desc=desc, position=position, leave=True,
+                  dynamic_ncols=False, ncols=80, mininterval=0.3, smoothing=0) as pbar:
+            for pol, pol_ids in pols.items():
+                if pol not in dats or pol not in annots:
+                    print(f"WARNING: S1 RAW product {fileID} has no {pol} packet and annot members: "
+                          f"{len(pol_ids)} burst(s) of {pol} skipped")
+                    continue
+                dat, annot_member = dats[pol], annots[pol]
+                dat_name = os.path.basename(dat.filename)
+                method(dat)
+                method(annot_member)
+                if safe is None:
+                    safe = whole(manifest)
+                    # the product's datatake must be the catalog's: its preamble is found by this key (raw_exists)
+                    found = raw_datatake(safe)
+                    wrong = [i for i in members_ids if catalog[i]['datatake'] != found]
+                    if wrong:
+                        raise ValueError(f"S1 RAW product {fileID}: its manifest.safe gives the datatake {found}, the "
+                                         f"catalog {catalog[wrong[0]]['datatake']} (burst {wrong[0]})")
+                annot = whole(annot_member)
+                packets = raw_packets(annot)
+                offsets = packets['offset']
+                if int(offsets[-1]) != dat.file_size:
+                    raise ValueError(f"S1 RAW product {fileID}: the {len(offsets) - 1} packets of "
+                                     f"{os.path.basename(annot_member.filename)} end at byte {int(offsets[-1])}, "
+                                     f"the member {dat_name} has {dat.file_size} bytes")
+                d = data_offset(dat)
+                if dat.compress_type == zipfile.ZIP_DEFLATED:
+                    # one decompression pass for all the IDs of the polarization
+                    deflated(pol_ids, dat, d, packets, annot, pbar)
+                    continue
+                for i in pol_ids:
+                    first, end = raw_select(
+                        packets, bursts[i], lambda k: read(d + int(offsets[k]), d + int(offsets[k]) + 68))
+                    start, stop = d + int(offsets[first]), d + int(offsets[end])
+                    if debug:
+                        print(f"{i}: packets {first}..{end - 1} of {len(offsets) - 1}, bytes {start - d}..{stop - d} "
+                              f"of {dat_name}")
+                    pbar.total += stop - start
+                    pbar.refresh()
+                    # the run's bytes in consecutive blocks, as they arrive
+                    blocks = (read(a, min(stop, a + _ALOS2_BLOCK_BYTES), pbar)
+                              for a in range(start, stop, _ALOS2_BLOCK_BYTES))
+                    if store is None:
+                        burst_files(i, first, end, annot, blocks)
+                    else:
+                        # an upload: each block read (and stored by the read), its bytes dropped
+                        for _ in blocks:
+                            pass
+                    written.append(i)
+
+            # after the bursts, the calibration preambles of the datatakes whose first slice this ZIP is, by the same
+            # reader, the polarizations one after another
+            for key, pol in takes:
+                if pol not in dats:
+                    print(f"WARNING: S1 RAW product {fileID} (the first slice of datatake {key}) has no {pol} packet "
+                          f"member: its calibration preamble of {pol} skipped")
+                    continue
+                if safe is None:
+                    safe = whole(manifest)
+                found = raw_datatake(safe)
+                if found != key:
+                    raise ValueError(f"S1 RAW product {fileID}: its manifest.safe gives the datatake {found}, the "
+                                     f"catalog {key}")
+
+                def counted(pieces):
+                    for piece in pieces:
+                        pbar.total += len(piece)
+                        pbar.update(len(piece))
+                        yield piece
+                pieces = counted(raw_preamble(read, dats[pol], data_offset, _RAW_PREAMBLE_BLOCK, 'S1 RAW', fileID))
+                if store is not None:
+                    # an upload: every read stored by the read, the bytes dropped
+                    for _ in pieces:
+                        pass
+                    continue
+                # the preamble's first piece before any folder or file: a refusal of its first packet leaves nothing
+                head = next(pieces)
+                paths = raw_datatake_path(basedir, key, pol)
+                os.makedirs(os.path.dirname(paths['manifest']), exist_ok=True)
+                os.makedirs(os.path.dirname(paths['measurement']), exist_ok=True)
+                put(paths['manifest'], [safe])
+                put(paths['measurement'], itertools.chain([head], pieces))
+                if debug:
+                    print(f"{key} {pol}: {os.path.getsize(paths['measurement'])} bytes of calibration preamble from "
+                          f"{os.path.basename(dats[pol].filename)} of {fileID}")
+
+    def zip_bursts(task, position):
+        # the IDs stored of one ZIP task (fileID, entry, IDs, preambles), in the order they are stored
+        stored = []
+        download_zip(*task, stored, position)
+        return stored
+
+    # one task per ZIP, each read by one reader (each read with its own attempts), in parallel across the ZIPs: a
+    # product of the IDs with its bursts and the preambles of the datatakes whose first slice it is, then each first
+    # slice that is no product of the IDs with its preambles only; one worker reads them one after another in this
+    # process
+    from .HTTP import download_jobs
+    takes, firsts = {}, {}
+    for (key, pol), first in datatakes.items():
+        takes.setdefault(first['fileID'], []).append((key, pol))
+        firsts.setdefault(first['fileID'], first)
+    tasks = ([(fileID, catalog[members_ids[0]], members_ids, takes.get(fileID, []))
+              for fileID, members_ids in products.items()]
+             + [(fileID, firsts[fileID], [], keys) for fileID, keys in takes.items() if fileID not in products])
+    jobs = download_jobs(_ALOS_JOBS if n_jobs is None else n_jobs)
+    if jobs is None or jobs < 1 or debug:
+        jobs = 1
+    workers = min(jobs, len(tasks))
+    if workers <= 1:
+        stored = [zip_bursts(task, None) for task in tasks]
+    else:
+        import joblib
+        from .utils_pool import release_workers
+        # each task's byte bar below the call's bar (position 0), at its index modulo the workers
+        with asf.progressbar_joblib(tqdm(desc='Downloading S1 RAW'.ljust(25), total=len(tasks))):
+            stored = joblib.Parallel(n_jobs=workers, backend=joblib_backend)(
+                joblib.delayed(zip_bursts)(task, k % workers + 1)
+                for k, task in enumerate(tasks))
+        if joblib_backend == 'loky':
+            # the idle joblib workers keep their memory: stop them
+            release_workers()
+    written = [i for product in stored for i in product]
+    if written:
+        return pd.DataFrame({'burst': written})
+    return None
