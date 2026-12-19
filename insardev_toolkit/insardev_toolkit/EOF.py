@@ -24,274 +24,31 @@ class EOF(progressbar_joblib):
     # ESA orbits doe not follow the specification and some orbits are missed
     # example scene: S1A_IW_SLC__1SDV_20240505T002709_20240505T002733_053728_06870F_8D20
     #orbit_offset_start = timedelta(seconds=(12 * 86400.0) // 175.0 + 60)
-    # less strict rule allows to find the required orbits.
-    # The Sentinel-1 scanners of the preprocessors take the same margins, read at the scan (utils_eof.margins)
+    # less strict rule allows to find the required orbits (utils_eof.margins, read when a burst's orbit file is selected)
     orbit_offset_start = timedelta(seconds=3600)
     orbit_offset_end = timedelta(seconds=300)
 
     @staticmethod
-    def download(basedir: str, scenes: list | pd.DataFrame,
-                        n_jobs: int = 8, joblib_backend='loky', skip_exist: bool = True,
-                        retries: int = 30, timeout_second: float = 3,
-                        min_rate='100KB', min_rate_window: float = 60):
+    def download(basedir: str = None, scenes: list | pd.DataFrame = None, *args, **kwargs):
         """
-        Downloads orbit files corresponding to the specified Sentinel-1 scenes.
+        Does nothing: separate Sentinel-1 orbit files are not used.
 
-        Each scene time takes the orbit file of its mission that covers it (orbit_offset_start after the validity
-        start, orbit_offset_end before the stop), a precise orbit (POEORB) first, then the newest production
-        (utils_eof.select); the Sentinel-1 scan of the data directory selects the same way. An orbit file is
-        checked in memory and written under a temporary name, renamed only when it is complete, so a failed
-        download leaves no orbit file behind.
+        The Sentinel-1 downloads store each burst's orbit in the burst itself (ASF.download, CDSE.download: the SLC
+        burst's annotation, the RAW burst's manifest), and the processing reads only that stored orbit.
+        ASF().update(datadir) or CDSE().update(datadir) replaces it with the precise orbit (POEORB) once published,
+        about 20 days after the acquisition. The call prints a WARNING saying so and returns None; its arguments are
+        accepted and ignored.
 
-        Parameters
-        ----------
-        basedir : str
-            The directory where the downloaded orbit files will be saved.
-        scenes : list or pandas.DataFrame
-            List of scene identifiers, a DataFrame containing scenes, or the table of ASF.search (platform, startTime)
-            for which the orbits are to be downloaded.
-        n_jobs : int, optional
-            The number of concurrent download jobs, at most two per CPU this process may use (a larger number is
-            capped, with a note). Negative values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises
-            ValueError. Default is 8.
-        joblib_backend : str, optional
-            The backend for parallel processing. Default is 'loky'.
-        skip_exist : bool, optional
-            If True, downloads the orbits of the scenes without one, and the precise orbit (POEORB) of the scenes
-            that have a restituted orbit (RESORB) once the POEORB is published, about 20 days after the acquisition;
-            a RESORB is kept, with a note, while no POEORB is published. When the orbit server is unreachable (no
-            connection, DNS failure, a proxy that is not reached, timeout) and every scene has an orbit, the check
-            for POEORB is skipped with a warning; an HTTP error, also from a proxy, raises. The files already in
-            basedir are kept, and an empty one raises. If False, deletes every *.EOF file in basedir and downloads
-            the orbits of all the scenes. Default is True.
-        retries : int, optional
-            The number of attempts of each orbit index and orbit file request, the first one included; 0 makes one
-            attempt and no retry, as 1 does (HTTP.attempts). Retried are an orbit server that is not reached
-            (connection error, DNS failure, a proxy that is not reached, timeout), the HTTP statuses 408, 429 and
-            5xx (also from a proxy), and every other failure (another HTTP status, a response that is not a valid
-            orbit index or orbit file, which may be a truncated transfer). A failure that a retry cannot change
-            fails at its first attempt, logged as not retried (HTTP.final): the HTTP statuses 400, 401, 403, 404,
-            405, 407, 409, 410 and 422, also from a proxy, a URL that cannot be requested, a redirect loop, and an
-            orbit index that lists no orbit file covering a scene. Default is 30.
-        timeout_second : float, optional
-            Seconds between the attempts. Default is 3.
-        min_rate : str or float, optional
-            Bytes per second an orbit index or orbit file download must keep, a size string such as '100KB' or a
-            number, averaged over min_rate_window seconds from its first byte, or it is retried on a new connection
-            (HTTP.read_body); the rate every one of the n_jobs parallel downloads must reach. Default '100KB'.
-        min_rate_window : float, optional
-            Seconds over which the rate is averaged. Default is 60.
-
-        Returns
-        -------
-        pandas.Series
-            A Series containing the names of the downloaded orbit files, also after the warning for an orbit
-            server that is unreachable while the orbit files download.
-    
-        Raises
-        ------
-        Every date is requested before the errors are judged. An error keeps its exception type and names the
-        mission, the date and the URL.
-
-        ValueError
-            If an invalid scenes argument or a negative retries is provided or no suitable orbit files are found
-            (utils_eof.OrbitNotFound, a ValueError, when an orbit index lists no orbit file covering a scene).
-        requests.HTTPError
-            If the orbit server has no orbit index or orbit file for a mission and date, or refuses it (an HTTP
-            error status), for every date, including the dates that only seek the POEORB of a RESORB.
-        HTTP.ProxyStatusError (a requests.exceptions.ProxyError)
-            If a proxy answers with an HTTP error status (such as 407), for every date, as an HTTP error.
-        requests.ConnectionError, requests.Timeout
-            If the orbit server is unreachable and a scene is still without an orbit.
+        Examples
+        --------
+        >>> EOF().download(DATADIR, bursts)
         """
-        import pandas as pd
-        import os
-        import glob
-        from datetime import datetime
-        import joblib
-        from io import BytesIO
-        import xmltodict
-        from tqdm.auto import tqdm
-        from . import utils_eof
-        from .HTTP import attempts
-        from .utils_S1 import _write_buffer
-        from .utils_files import exists
+        print('WARNING: EOF().download() does nothing: separate Sentinel-1 orbit files are not used. ASF().download and '
+              'CDSE().download store each burst\'s orbit in the burst, and ASF().update(datadir) or CDSE().update(datadir) '
+              'replaces it with the precise orbit once published.')
+        return None
 
-        # a negative retries raises before any file is deleted
-        attempts(retries)
-
-        # create the directory if needed
-        os.makedirs(basedir, exist_ok=True)
-
-        if skip_exist:
-            # the orbit files kept in basedir; an empty one raises before any download
-            for orbit in glob.glob('*.EOF', root_dir=basedir):
-                exists(os.path.join(basedir, orbit))
-        else:
-            orbits = glob.glob('*.EOF', root_dir=basedir)
-            #print ('orbits', orbits)
-            for orbit in orbits:
-                os.remove(os.path.join(basedir, orbit))
-    
-        # an S1 or Nisar object holds its records in .df, accept it as the records themselves.
-        # Checked on .df rather than on a to_dataframe() method, which Xarray objects have too.
-        if not isinstance(scenes, pd.DataFrame) and isinstance(getattr(scenes, 'df', None), pd.DataFrame):
-            scenes = scenes.df
-
-        # the ASF search table (ASF.search): the mission from its platform (SENTINEL-1A is S1A), the start time in UTC; its orbit column is
-        # the absolute orbit number, not an orbit file, so with skip_exist each scene takes the held orbit file that covers it
-        if isinstance(scenes, pd.DataFrame) and 'mission' not in scenes.columns and {'platform', 'startTime'} <= set(scenes.columns):
-            platform = scenes['platform'].astype(str).str.upper()
-            if not platform.str.match(r'^SENTINEL-1[A-D]$').all():
-                raise ValueError(f'ERROR: not a Sentinel-1 platform: {sorted(set(platform[~platform.str.match(r"^SENTINEL-1[A-D]$")]))}')
-            times = pd.to_datetime(scenes['startTime'], utc=True).dt.tz_localize(None)
-            scenes = pd.DataFrame({'mission': ('S1' + platform.str[-1]).values, 'startTime': times.values})
-            if skip_exist:
-                found = utils_eof.parse_files(glob.glob('*.EOF', root_dir=basedir))
-                scenes['orbit'] = [utils_eof.select(found, mission, when) for mission, when in zip(scenes['mission'], scenes['startTime'])]
-
-        # a list of scene names is the records of its scenes; with skip_exist each takes the orbit file of basedir that
-        # covers it (the scan of the data directory, utils_eof.select), as the orbit column of a DataFrame does
-        if isinstance(scenes, list):
-            scenes = pd.DataFrame([(scene.split('_')[0], datetime.strptime(scene.split('_')[5], '%Y%m%dT%H%M%S'))
-                                   for scene in scenes], columns=['mission', 'startTime'])
-            if skip_exist:
-                found = utils_eof.parse_files(glob.glob('*.EOF', root_dir=basedir))
-                scenes['orbit'] = [utils_eof.select(found, mission, when)
-                                   for mission, when in zip(scenes['mission'], scenes['startTime'])]
-
-        if isinstance(scenes, pd.DataFrame):
-            if skip_exist:
-                # scenes without orbits, and scenes with a restituted orbit, which a precise orbit replaces
-                # when it is published; the precise flag marks the scenes that take a precise orbit only
-                # a boolean array also for no scene (the map of an empty column is not boolean)
-                precise = scenes.orbit.map(lambda name: isinstance(name, str)
-                                           and utils_eof.parse(name).product == 'RESORB').astype(bool).values
-                selected = scenes.orbit.isnull().values | precise
-                df_data = scenes[['mission', 'startTime']].assign(precise=precise)[selected].values
-            else:
-                # process all the scenes
-                df_data = scenes[['mission', 'startTime']].assign(precise=False).values
-        else:
-            raise ValueError(f'Expected secenes argument is list or Pandas DataFrame')
-        # nothing to do
-        if len(df_data) == 0:
-            return
-        df = pd.DataFrame(df_data, columns=['mission', 'startTime', 'precise'])
-        df['date'] = df['startTime'].dt.date
-        # every distinct scene time of a date takes the file that covers it, as the scan of the data directory
-        # selects per scene (utils_eof.select), so that the scan finds a covering orbit for each of them;
-        # a date takes any orbit when one of its scenes has none
-        df = df.groupby(['date', 'mission']).agg(times=('startTime', lambda times: sorted(set(times))),
-                                                 precise=('precise', 'all')).reset_index()
-
-        def download_index(mission, date, times, orbit_offset_start, orbit_offset_end, precise):
-            url, orbits = EOF._index(mission, date, min_rate, min_rate_window)
-            index = url + 'index.csv'
-            if precise:
-                # a restituted orbit is replaced by a precise one only, and is kept while none is published
-                orbits = [orbit for orbit in orbits if orbit.product == 'POEORB']
-            # the file covering each time: a precise orbit first, then the most recent production;
-            # None keeps the restituted orbit of the time
-            names = []
-            for time in times:
-                name = utils_eof.select(orbits, mission, time, orbit_offset_start, orbit_offset_end)
-                if name is None and not precise:
-                    # downloading is not possible: the index was read and does not list it, which a retry cannot change
-                    raise utils_eof.OrbitNotFound(f'Orbit product not found for mission {mission} and timestamp '
-                                                  f'{time} in {index}')
-                names.append(name)
-            return [(name, url) for name in dict.fromkeys(names)]
-    
-        # TODO: unzip files
-        def download_orbit(basedir, url, request):
-            filename = os.path.join(basedir, os.path.basename(os.path.splitext(url)[0]))
-            #print ('url', url, 'filename', filename)
-            def write(body):
-                # checked in memory, then written through a temporary file that is renamed when complete, so that
-                # a response that is not a valid orbit file, or a failed write, leaves no file for the scan to take
-                orbit_content = EOF._unzip(body)
-                # check XML validity
-                xmltodict.parse(orbit_content)
-                _write_buffer(BytesIO(orbit_content), filename)
-            EOF._get(url, request, write, min_rate, min_rate_window)
-
-        def skip_unreachable(outcomes, rows, lacking, skipped):
-            # an error other than an unreachable server raises, the first in date order, and names its date.
-            # Otherwise an unreachable server raises when a date is still without an orbit (lacking), and skips
-            # the stage for the dates (rows) with a warning when every scene has an orbit. True when skipped
-            errors = [error for _, error in outcomes if error is not None]
-            for error in errors:
-                if not EOF._unreachable(error):
-                    raise error
-            if not errors:
-                return False
-            e = errors[0]
-            failure = f'{type(e).__name__}: {e}'
-            def names(rows):
-                return ', '.join(dict.fromkeys(f'{row.mission} on {row.date}' for row in rows.itertuples()))
-            if len(lacking):
-                raise type(e)(f'The orbit server is unreachable, the orbits for {names(lacking)} '
-                              f'cannot be downloaded ({failure})') from e
-            print(f'WARNING: The orbit server is unreachable ({failure}), {skipped} for {names(rows)} is skipped, '
-                  f'their restituted orbits (RESORB) are kept.')
-            return True
-
-        from .HTTP import download_jobs
-        from .utils_pool import release_workers
-        n_jobs = download_jobs(n_jobs)
-        # download orbits index files and detect the orbits.
-        # joblib reads the class file from disk,
-        # and to allow modification of orbit_offset_* on the fly, add them to the arguments
-        with EOF.progressbar_joblib(tqdm(desc='Downloading Orbits List'.ljust(25), total=len(df))) as progress_bar:
-            outcomes = joblib.Parallel(n_jobs=n_jobs, backend=joblib_backend)(joblib.delayed(EOF._with_retry)\
-                                    (download_index, retries, timeout_second,
-                                    mission=scene.mission,
-                                    date=scene.date,
-                                    times=scene.times,
-                                    orbit_offset_start=EOF.orbit_offset_start,
-                                    orbit_offset_end=EOF.orbit_offset_end,
-                                    precise=scene.precise) for scene in df.itertuples())
-        # the idle joblib workers keep their memory: stop them, the next parallel step starts its own
-        release_workers()
-        # nothing is downloaded yet: the dates with a scene without an orbit lack it
-        if skip_unreachable(outcomes, df, df[~df.precise], 'the check for the precise orbits (POEORB)'):
-            return None
-        selected = [files for files, _ in outcomes]
-        for scene, files in zip(df.itertuples(), selected):
-            if any(name is None for name, _ in files):
-                print(f'NOTE: No precise orbit (POEORB) covering the scenes is published yet for {scene.mission} '
-                      f'on {scene.date}, its restituted orbit (RESORB) is kept.')
-        # convert to dataframe for processing, with the dates that select each file
-        dates = pd.DataFrame([(name, url, scene.mission, scene.date, scene.precise)
-                              for scene, files in zip(df.itertuples(), selected)
-                              for name, url in files if name is not None],
-                             columns=['orbit', 'url', 'mission', 'date', 'precise'])
-        # a file selected for several dates is downloaded once
-        orbits = dates.drop_duplicates('orbit').reset_index(drop=True)
-        # nothing to do
-        if len(orbits) == 0:
-            return
-        
-        # download orbits index files and detect the orbits
-        with EOF.progressbar_joblib(tqdm(desc='Downloading Orbit Files'.ljust(25), total=len(orbits))) as progress_bar:
-            outcomes = joblib.Parallel(n_jobs=n_jobs, backend=joblib_backend)(joblib.delayed(EOF._with_retry)\
-                                    (download_orbit, retries, timeout_second,
-                                    basedir=basedir,
-                                    url=orbit.url + orbit.orbit,
-                                    request=f'The orbit file {orbit.orbit} for {orbit.mission} on {orbit.date}')
-                                    for orbit in orbits.itertuples())
-        # the idle joblib workers keep their memory: stop them, the next parallel step starts its own
-        release_workers()
-        # the dates whose files are not on disk now; those with a scene without an orbit lack it
-        missing = dates[[not exists(os.path.join(basedir, os.path.splitext(name)[0])) for name in dates.orbit]]
-        if skip_unreachable(outcomes, missing, missing[~missing.precise],
-                            'the download of the precise orbits (POEORB)'):
-            # the files downloaded
-            return orbits['orbit'][[error is None for _, error in outcomes]].reset_index(drop=True)
-        return orbits['orbit']
-
-    # the requests of the orbit server, shared by EOF.download and the Sentinel-1 burst downloaders
+    # the requests of the orbit server, shared by the Sentinel-1 burst downloaders and ASF.update, CDSE.update
 
     @staticmethod
     def _unreachable(error):
@@ -503,7 +260,7 @@ class EOF(progressbar_joblib):
             One row per burst, with the columns burst (a name for the messages), mission (S1A, ...) and startTime
             (naive UTC).
         n_jobs, joblib_backend, retries, timeout_second, min_rate, min_rate_window
-            As EOF.download.
+            As ASF.update.
 
         Returns
         -------
@@ -592,7 +349,7 @@ class EOF(progressbar_joblib):
         urls : list, optional
             The orbit file URL of every row, or None; default EOF._orbit_names(scenes).
         n_jobs, joblib_backend, retries, timeout_second, min_rate, min_rate_window
-            As EOF.download.
+            As ASF.update.
 
         Returns
         -------
@@ -659,14 +416,16 @@ class EOF(progressbar_joblib):
         """
         Private helper of ASF.update and CDSE.update: rewrite the orbit stored in the stored Sentinel-1 bursts.
 
-        The bursts are the annotations basedir/*/annotation/S1_*-BURST.xml whose subswath is the one of their folder
-        (the IW2 annotation stored in an IW1 or IW3 folder is never changed). Each burst takes the orbit file of its
-        mission that covers its start, a precise orbit first, then the newest production (EOF._orbit_names). With
-        skip_exist=True only the bursts whose stored source differs from the selected file are rewritten, with
-        skip_exist=False every burst with a selected file. The new annotation is utils_eof.set_orbit() of the stored
-        bytes, written to a temporary file renamed when complete (utils_files.write_file). A burst without an orbit
-        (no published file, a failed download, or records that do not cover it) keeps its file, with a WARNING. The
-        .EOF files in basedir are neither read nor deleted; only the orbit server is asked.
+        The bursts are the SLC annotations basedir/*/annotation/S1_*-BURST.xml and the RAW manifests
+        basedir/*/annotation/S1_*-RAW.safe whose subswath is the one of their folder (the IW2 annotation stored in an
+        IW1 or IW3 folder is never changed). Each burst takes the orbit file of its mission that covers its start (a
+        RAW burst: the unit of its manifest's datatake and the time of its ID), a precise orbit first, then the newest
+        production (EOF._orbit_names). With skip_exist=True only the bursts whose stored source differs from the
+        selected file are rewritten, with skip_exist=False every burst with a selected file. The new annotation is
+        utils_eof.set_orbit() of the stored bytes (a RAW manifest: utils_S1.raw_orbit, around the packets of its annot
+        records), written to a temporary file renamed when complete (utils_files.write_file). A burst without an orbit
+        (no published file, a failed download, or records that do not cover it) keeps its file, with a WARNING. Only
+        the orbit server is asked.
 
         Parameters
         ----------
@@ -675,12 +434,12 @@ class EOF(progressbar_joblib):
         skip_exist : bool, optional
             True rewrites only the bursts whose stored orbit differs from the selected one, False all. Default True.
         n_jobs, joblib_backend, retries, timeout_second, min_rate, min_rate_window
-            As EOF.download.
+            As ASF.update.
 
         Returns
         -------
         pandas.DataFrame or None
-            The rewritten bursts (column burst, the annotation file name without .xml) and their new orbit (column
+            The rewritten bursts (column burst, the annotation file name without .xml or .safe) and their new orbit (column
             orbit, the orbit file name), or None when no burst is rewritten.
 
         Examples
@@ -693,9 +452,11 @@ class EOF(progressbar_joblib):
         import xml.etree.ElementTree as ET
         from . import utils_eof
         from .utils_files import write_file
+        from .utils_S1 import raw_datatake, raw_orbit, raw_parse, raw_path
 
         paths = []
-        for rel in sorted(glob('*/annotation/S1_*-BURST.xml', root_dir=basedir)):
+        for rel in sorted(glob('*/annotation/S1_*-BURST.xml', root_dir=basedir)) + sorted(glob('*/annotation/S1_*-RAW.safe',
+                                                                                                 root_dir=basedir)):
             folder = rel.split(os.sep)[0]
             name = os.path.basename(rel)
             # the IW2 annotation of an IW1 or IW3 burst is auxiliary and never changed
@@ -709,11 +470,17 @@ class EOF(progressbar_joblib):
         for path in paths:
             with open(path, 'rb') as f:
                 content = f.read()
-            root = ET.fromstring(content)
             contents.append(content)
-            bursts.append(os.path.basename(path).removesuffix('.xml'))
-            missions.append(root.findtext('adsHeader/missionId'))
-            starts.append(pd.Timestamp(root.findtext('swathTiming/burstList/burst/azimuthTime')))
+            if path.endswith('.safe'):
+                # a RAW burst: the unit of its datatake, the time of its ID
+                bursts.append(os.path.basename(path).removesuffix('.safe'))
+                missions.append(raw_datatake(content)[:3])
+                starts.append(pd.Timestamp(raw_parse(bursts[-1])['time']))
+            else:
+                root = ET.fromstring(content)
+                bursts.append(os.path.basename(path).removesuffix('.xml'))
+                missions.append(root.findtext('adsHeader/missionId'))
+                starts.append(pd.Timestamp(root.findtext('swathTiming/burstList/burst/azimuthTime')))
             orbit = utils_eof.stored_orbit(path)
             stored.append(None if orbit is None else orbit[0])
         scenes = pd.DataFrame({'burst': bursts, 'mission': missions, 'startTime': starts})
@@ -737,7 +504,13 @@ class EOF(progressbar_joblib):
                 continue
             source, osvs = orbit
             try:
-                new = utils_eof.set_orbit(contents[row], source, osvs)
+                if paths[row].endswith('.safe'):
+                    # a RAW burst's manifest: the orbit around the packets of its annot records
+                    folder = os.path.basename(os.path.dirname(os.path.dirname(paths[row])))
+                    with open(raw_path(basedir, folder, bursts[row])['annotation'], 'rb') as f:
+                        new = raw_orbit(contents[row], f.read(), source, osvs)
+                else:
+                    new = utils_eof.set_orbit(contents[row], source, osvs)
             except utils_eof.OrbitNotFound as e:
                 print(f'WARNING: {bursts[row]} keeps its orbit: {e}')
                 continue

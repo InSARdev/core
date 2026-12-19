@@ -982,7 +982,7 @@ from insardev_toolkit.utils_grid import get_utm_epsg, proj, BBOX_EDGE_POINTS, bb
 def orbit_defect(orbit_df, start=None, stop=None):
     """
     The defect that makes orbit state vectors unusable, or None: the check of every orbit the processing reads
-    (Sentinel-1 EOF files, the orbit inside a NISAR scene).
+    (the orbit stored in a Sentinel-1 burst, the orbit inside a NISAR scene).
 
     Parameters
     ----------

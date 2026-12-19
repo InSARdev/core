@@ -1701,9 +1701,10 @@ class ASF(progressbar_joblib):
         polarization and the 4 hexadecimal characters of the RAW product that holds it); another form raises a one-line
         ValueError before anything is downloaded. Its polarizations are expanded as those of the Sentinel-1 bursts. Per
         burst and polarization the burst's own echo packets (one echo run of its swath in the RAW product's packet
-        file), their 26-byte annot records and the RAW product's manifest.safe are stored, in the folder of the SLC burst
-        (the catalog's fullBurstID): <basedir>/095_202699_IW2/measurement/<ID>.dat, annotation/<ID>.dat and
-        annotation/<ID>.safe (utils_S1.raw_path, utils_S1.download_raw). Once per datatake and polarization of the
+        file), their 26-byte annot records and the RAW product's manifest.safe, with the burst's orbit stored in it as an
+        SLC burst's annotation holds it (utils_S1.raw_orbit; a burst whose orbit is not published is not downloaded), are
+        stored, in the folder of the SLC burst (the catalog's fullBurstID): <basedir>/095_202699_IW2/measurement/<ID>.dat,
+        annotation/<ID>.dat and annotation/<ID>.safe (utils_S1.raw_path, utils_S1.download_raw). Once per datatake and polarization of the
         bursts, the calibration preamble of the datatake (the noise and calibration packets at the start of its first
         slice, before the first echo packet, which the focusing needs for the instrument's internal delay of the
         datatake) and that slice's manifest.safe are stored raw: <basedir>/datatake/measurement/<S1x>_<DTID>_<POL>.dat
@@ -6647,15 +6648,15 @@ class ASF(progressbar_joblib):
         """
         Update the orbit stored in the Sentinel-1 bursts of a data directory.
 
-        The orbit stored in the annotation of every Sentinel-1 burst in basedir (generalAnnotation/orbitList, with the
-        attribute source = the orbit file name) is replaced by the most precise, most recent published orbit: the
-        orbit file of the burst's mission that covers the burst, a precise orbit (POEORB) first, then the newest
-        production. With skip_exist=True only the bursts whose stored orbit (source) differs from the selected file
+        The orbit stored in every Sentinel-1 burst in basedir, the SLC burst's annotation (generalAnnotation/orbitList)
+        and the RAW burst's manifest (its last element orbitList), with the attribute source = the orbit file name, is
+        replaced by the most precise, most recent published orbit: the orbit file of the burst's mission that covers
+        the burst, a precise orbit (POEORB) first, then the newest production. With skip_exist=True only the bursts whose stored orbit (source) differs from the selected file
         are rewritten, such as a restituted orbit (RESORB) once the POEORB is published (about 20 days after the
         acquisition), a reprocessed POEORB, or a burst downloaded before the orbit was stored in it; with
-        skip_exist=False the orbit of every stored burst is rewritten. Only the annotation files change, each written
-        to a temporary file and renamed when complete; the measurement, noise and calibration files and the IW2
-        annotation of IW1 and IW3 bursts are not changed. The orbit files are read from the orbit server: the call
+        skip_exist=False the orbit of every stored burst is rewritten. Only the annotation files (of a RAW burst its
+        manifest) change, each written to a temporary file and renamed when complete; the measurement, noise,
+        calibration and annot files and the IW2 annotation of IW1 and IW3 bursts are not changed. The orbit files are read from the orbit server: the call
         needs internet and no account. A burst with no published orbit keeps its own, with a WARNING.
 
         Parameters
@@ -6666,15 +6667,15 @@ class ASF(progressbar_joblib):
             True rewrites only the bursts whose stored orbit differs from the selected one; False rewrites the orbit
             of every stored burst. Default True.
         n_jobs : int, optional
-            The number of concurrent orbit downloads, as EOF.download. Default 8.
+            The number of concurrent orbit downloads (HTTP.download_jobs). Default 8.
         joblib_backend : str, optional
             The backend for parallel processing. Default 'loky'.
         retries : int, optional
-            The number of attempts of each orbit index and orbit file request, as EOF.download. Default 30.
+            The number of attempts of each orbit index and orbit file request (HTTP.attempts). Default 30.
         timeout_second : float, optional
             Seconds between the attempts. Default 3.
         min_rate : str or float, optional
-            Bytes per second an orbit download must keep, as EOF.download. Default '100KB'.
+            Bytes per second an orbit download must keep (HTTP.read_body). Default '100KB'.
         min_rate_window : float, optional
             Seconds over which the rate is averaged. Default 60.
 

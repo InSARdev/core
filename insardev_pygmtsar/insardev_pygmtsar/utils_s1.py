@@ -86,16 +86,15 @@ def _orbit_for(burst: tuple, t1: float, t2: float) -> str:
 
 def satellite_orbit(xml_path: str, t1: float, t2: float, burst: tuple = None) -> pd.DataFrame:
     """
-    Extract orbit state vectors from a Sentinel-1 EOF XML file, or from the orbit stored in a burst annotation.
+    Extract orbit state vectors from the orbit stored in a Sentinel-1 burst annotation.
 
     Replaces GMTSAR ext_orb_s1a binary.
 
     Parameters
     ----------
     xml_path : str
-        Path to an orbit EOF XML file (e.g., S1A_OPER_AUX_POEORB_*.EOF), or to a burst annotation with an orbit
-        stored by the download (utils_eof.stored_orbit; any path that does not end with .EOF): the state vectors
-        of its orbit file around the burst, which give the same values as that file
+        Path to a burst annotation with the orbit the download stored in it (utils_eof.stored_orbit): the state
+        vectors of its orbit file around the burst, which give the same values as that file
     t1 : float
         Start time as an SC_clock value: year * 1000 + 0-based day + day fraction (e.g., 2015020.5 is 2015, day 20
         counted from 0, 12:00)
@@ -110,10 +109,10 @@ def satellite_orbit(xml_path: str, t1: float, t2: float, burst: tuple = None) ->
     Raises
     ------
     FileNotFoundError
-        There is no orbit file at xml_path, or the burst annotation holds no stored orbit.
+        There is no file at xml_path, or the burst annotation holds no stored orbit.
     ValueError
-        The orbit file (or stored orbit) cannot be used: it has no state vectors over the time (the burst when
-        given), a gap between them, or a state vector that is not finite (utils_satellite.orbit_defect).
+        The stored orbit cannot be used: it has no state vectors over the time (the burst when given), a gap
+        between them, or a state vector that is not finite (utils_satellite.orbit_defect).
 
     Returns
     -------
@@ -136,11 +135,11 @@ def satellite_orbit(xml_path: str, t1: float, t2: float, burst: tuple = None) ->
     --------
     >>> # Get orbit for a burst (extend time range by ~23 minutes on each side)
     >>> t1, t2 = orbit_window(prm.get('SC_clock_start'), prm.get('SC_clock_stop'))
-    >>> orbit_df = satellite_orbit(eof_path, t1, t2)
+    >>> orbit_df = satellite_orbit(annotation_path, t1, t2)
     """
-    df, _ = _eof_state_vectors(xml_path, t1, t2, burst)
-    # an orbit file that cannot be used raises: the state vectors must cover the burst, without a gap, and be finite
-    error = _eof_error(xml_path, df, t1, t2, burst)
+    df, _ = _stored_state_vectors(xml_path, t1, t2, burst)
+    # a stored orbit that cannot be used raises: the state vectors must cover the burst, without a gap, and be finite
+    error = _orbit_error(xml_path, df, t1, t2, burst)
     if error is not None:
         raise error
 
@@ -165,15 +164,14 @@ def satellite_orbit(xml_path: str, t1: float, t2: float, burst: tuple = None) ->
 
 def check_orbit_file(xml_path: str, bursts: list) -> None:
     """
-    Check an EOF file, or the orbit stored in a burst annotation, for every burst that uses it with one read of
-    the file: the state vectors of each burst (those satellite_orbit reads for it, over orbit_window) are checked as
-    satellite_orbit checks them.
+    Check the orbit stored in a burst annotation for every burst that uses it with one read of the file: the state
+    vectors of each burst (those satellite_orbit reads for it, over orbit_window) are checked as satellite_orbit
+    checks them.
 
     Parameters
     ----------
     xml_path : str
-        Path to an orbit EOF XML file, or to a burst annotation with an orbit stored by the download
-        (utils_eof.stored_orbit; any path that does not end with .EOF).
+        Path to a burst annotation with the orbit the download stored in it (utils_eof.stored_orbit).
     bursts : list
         (name, start, stop) of each burst, start and stop as SC_clock values (SC_clock_start, SC_clock_stop).
 
@@ -187,39 +185,35 @@ def check_orbit_file(xml_path: str, bursts: list) -> None:
     years = [int(np.floor(t1 / 1000.0 + 0.5)) for t1, _ in windows]
     for year in dict.fromkeys(years):
         group = [i for i, y in enumerate(years) if y == year]
-        df, ydf = _eof_state_vectors(xml_path, min(windows[i][0] for i in group),
+        df, ydf = _stored_state_vectors(xml_path, min(windows[i][0] for i in group),
                                      max(windows[i][1] for i in group), bursts[group[0]])
         for i in group:
             t1, t2 = windows[i]
             # whole milliseconds: a state vector exactly on the window edge is kept, as <= and >= mean
             ms = np.round(ydf * 86400000.0)
-            error = _eof_error(xml_path, df[(ms >= round(t1 * 86400000.0)) & (ms <= round(t2 * 86400000.0))], t1, t2, bursts[i])
+            error = _orbit_error(xml_path, df[(ms >= round(t1 * 86400000.0)) & (ms <= round(t2 * 86400000.0))], t1, t2, bursts[i])
             if error is not None:
                 raise error
 
 
-def _eof_error(xml_path: str, df: pd.DataFrame, t1: float, t2: float, burst: tuple):
-    """The error of the state vectors df of an EOF file, or of the orbit stored in a burst annotation, read from t1
-    to t2 for the burst (name, start, stop) when they cannot be used (utils_satellite.orbit_defect), None when they
-    can."""
+def _orbit_error(xml_path: str, df: pd.DataFrame, t1: float, t2: float, burst: tuple):
+    """The error of the state vectors df of the orbit stored in a burst annotation, read from t1 to t2 for the burst
+    (name, start, stop) when they cannot be used (utils_satellite.orbit_defect), None when they can."""
     from .utils_satellite import orbit_defect
     year0 = int(np.floor(t1 / 1000.0 + 0.5))
     span = ((burst[1] - year0 * 1000) * 86400.0, (burst[2] - year0 * 1000) * 86400.0) if burst is not None else ()
     defect = orbit_defect(df, *span)
     if defect is None:
         return None
-    if not xml_path.endswith('.EOF'):
-        return ValueError(f'ERROR: Orbit stored in {xml_path} {defect} {_orbit_for(burst, t1, t2)}. '
-                          f'Download the burst again.')
-    return ValueError(f'ERROR: Orbit file {xml_path} {defect} {_orbit_for(burst, t1, t2)}. '
-                      f'Delete it and download the orbits again.')
+    return ValueError(f'ERROR: Orbit stored in {xml_path} {defect} {_orbit_for(burst, t1, t2)}. '
+                      f'Download the burst again.')
 
 
-def _eof_state_vectors(xml_path: str, t1: float, t2: float, burst: tuple = None) -> tuple:
+def _stored_state_vectors(xml_path: str, t1: float, t2: float, burst: tuple = None) -> tuple:
     """
-    The state vectors of an EOF file, or of the orbit stored in a burst annotation (a path that does not end with
-    .EOF, utils_eof.stored_orbit), from t1 to t2 (year.day_fraction), in file order, without a check. Both give
-    their texts to one conversion, so a stored state vector has the values of the same one read from the EOF file.
+    The state vectors of the orbit stored in a burst annotation (utils_eof.stored_orbit), from t1 to t2
+    (year.day_fraction), in file order, without a check. Their texts are those of the orbit file they were taken
+    from, so a stored state vector has the values of the same one read from that file.
 
     Returns
     -------
@@ -234,60 +228,19 @@ def _eof_state_vectors(xml_path: str, t1: float, t2: float, burst: tuple = None)
         There is no file at xml_path, or the annotation holds no stored orbit; the error names the burst
         (name, start, stop) when given.
     """
-    import xml.etree.ElementTree as ET
     from insardev_toolkit.utils_files import exists
     from insardev_toolkit import utils_eof
 
     if not exists(xml_path):
-        raise FileNotFoundError(f'ERROR: Orbit file {xml_path} not found for {_orbit_for(burst, t1, t2)}. '
-                                f'Download the orbits again.')
+        raise FileNotFoundError(f'ERROR: Burst annotation {xml_path} not found for {_orbit_for(burst, t1, t2)}. '
+                                f'Download the burst again.')
 
-    if not xml_path.endswith('.EOF'):
-        # a burst annotation: the orbit the download stored in it, the texts of its orbit file's state vectors
-        stored = utils_eof.stored_orbit(xml_path)
-        if stored is None:
-            raise FileNotFoundError(f'ERROR: No orbit stored in {xml_path} for {_orbit_for(burst, t1, t2)}. '
-                                    f'Download the burst again.')
-        texts = [('UTC=' + record[0],) + tuple(record[1:]) for record in stored[1]]
-    else:
-        # ONLY THE WINDOW IS PARSED. A precise-orbit file covers 26 hours at 10 s --
-        # 9,361 state vectors -- and a burst asks for about 47 minutes of it, so
-        # building the whole DOM and converting every timestamp throws away 97% of
-        # the work, once per burst. ISO-8601 timestamps sort lexicographically in
-        # chronological order, so the blocks can be selected as TEXT first and only
-        # the survivors handed to the XML parser. The string window is widened by a
-        # margin and the exact numeric test below still decides, so the result is
-        # what parsing the whole file would have given.
-        _margin = 60.0 / 86400.0
-        root = None
-        try:
-            with open(xml_path, 'r', encoding='utf-8', errors='replace') as f:
-                _text = f.read()
-            _blocks = _text.split('<OSV>')
-            if len(_blocks) > 1:
-                _lo = _ydf_to_iso(t1 - _margin)
-                _hi = _ydf_to_iso(t2 + _margin)
-                _kept = []
-                for _b in _blocks[1:]:
-                    _i = _b.find('<UTC>UTC=')
-                    _j = _b.find('</OSV>')
-                    if _i < 0 or _j < 0:
-                        _kept = None
-                        break
-                    _ts = _b[_i + 9:_i + 35]
-                    if _lo <= _ts <= _hi:
-                        _kept.append('<OSV>' + _b[:_j + 6])
-                if _kept:
-                    root = ET.fromstring('<List_of_OSVs>' + ''.join(_kept) + '</List_of_OSVs>')
-        except (OSError, UnicodeError, ET.ParseError):
-            root = None
-        if root is None:
-            # anything unexpected about the file -- read it whole, as before
-            root = ET.parse(xml_path).getroot()
-
-        # Find all OSV (Orbit State Vector) elements: their UTC, X, Y, Z, VX, VY and VZ texts
-        texts = ((osv.find('UTC').text,) + tuple(osv.find(key).text for key in ('X', 'Y', 'Z', 'VX', 'VY', 'VZ'))
-                 for osv in root.findall('.//OSV'))
+    # the orbit the download stored in the annotation, the texts of its orbit file's state vectors
+    stored = utils_eof.stored_orbit(xml_path)
+    if stored is None:
+        raise FileNotFoundError(f'ERROR: No orbit stored in {xml_path} for {_orbit_for(burst, t1, t2)}. '
+                                f'Store the orbits in the bursts with ASF().update(datadir) or CDSE().update(datadir).')
+    texts = [('UTC=' + record[0],) + tuple(record[1:]) for record in stored[1]]
 
     # t1/t2 count the days of the scene year (year * 1000 + day), running below day 0 or past Dec 31 when the
     # window crosses Jan 1: the vectors of the other year are put on that count too, and so is 'clock'
@@ -728,7 +681,7 @@ def satellite_prm(xml_path: str, tiff_path: str) -> dict:
     return prm
 
 
-def reference_burst(xml_path: str, tiff_path: str, eof_path: str) -> tuple:
+def reference_burst(xml_path: str, tiff_path: str, orbit_path: str) -> tuple:
     """
     Extract reference burst PRM and orbit data (mode=0).
 
@@ -740,15 +693,15 @@ def reference_burst(xml_path: str, tiff_path: str, eof_path: str) -> tuple:
         Path to burst annotation XML file
     tiff_path : str
         Path to burst GeoTIFF file
-    eof_path : str
-        Path to precise orbit EOF file
+    orbit_path : str
+        Path to the burst annotation holding its stored orbit (utils_eof.stored_orbit)
 
     Returns
     -------
     prm_dict : dict
         Dictionary of PRM parameters
     orbit_df : pd.DataFrame
-        Orbit state vectors from EOF file
+        Orbit state vectors of the stored orbit
 
     Notes
     -----
@@ -764,9 +717,9 @@ def reference_burst(xml_path: str, tiff_path: str, eof_path: str) -> tuple:
     # Compute time range for orbit extraction (extend by ~23 minutes on each side)
     t1, t2 = orbit_window(prm_dict['SC_clock_start'], prm_dict['SC_clock_stop'])
 
-    # Extract orbit from EOF file; it must cover the burst (named after its annotation file)
+    # Extract the stored orbit; it must cover the burst (named after its annotation file)
     burst = (os.path.splitext(os.path.basename(xml_path))[0], prm_dict['SC_clock_start'], prm_dict['SC_clock_stop'])
-    orbit_df = satellite_orbit(eof_path, t1, t2, burst=burst)
+    orbit_df = satellite_orbit(orbit_path, t1, t2, burst=burst)
 
     return prm_dict, orbit_df
 
@@ -848,7 +801,7 @@ def dc_polynomial(dc_estimate, xml_path: str) -> tuple:
     return [float(x) for x in text(name).split()[:3]], float(text('t0'))
 
 
-def deramped_burst(xml_path: str, tiff_path: str, eof_path: str) -> tuple:
+def deramped_burst(xml_path: str, tiff_path: str, orbit_path: str) -> tuple:
     """
     Extract deramped burst SLC data without alignment shift or reramp.
 
@@ -862,15 +815,15 @@ def deramped_burst(xml_path: str, tiff_path: str, eof_path: str) -> tuple:
         Path to burst annotation XML file
     tiff_path : str
         Path to burst GeoTIFF file
-    eof_path : str
-        Path to precise orbit EOF file
+    orbit_path : str
+        Path to the burst annotation holding its stored orbit (utils_eof.stored_orbit)
 
     Returns
     -------
     prm_dict : dict
         Dictionary of PRM parameters
     orbit_df : pd.DataFrame
-        Orbit state vectors from EOF file
+        Orbit state vectors of the stored orbit
     slc_data : np.ndarray
         Deramped SLC as complex64 array with shape (n_valid, num_rng_bins).
         Values are raw DN (digital numbers) without any scaling.
@@ -887,7 +840,7 @@ def deramped_burst(xml_path: str, tiff_path: str, eof_path: str) -> tuple:
     SOL = constants.speed_of_light
 
     # Get PRM parameters and orbit
-    prm_dict, orbit_df = reference_burst(xml_path, tiff_path, eof_path)
+    prm_dict, orbit_df = reference_burst(xml_path, tiff_path, orbit_path)
 
     # Read SLC data
     slc_da = satellite_slc(tiff_path)
@@ -1065,7 +1018,7 @@ def make_burst(xml_file: str, tiff_file: str, orbit_file: str,
     tiff_file : str
         Path to burst GeoTIFF file
     orbit_file : str
-        Path to precise orbit EOF file
+        Path to the burst annotation holding its stored orbit (utils_eof.stored_orbit)
     debug : bool, optional
         Enable debug output. Defaults to False.
 

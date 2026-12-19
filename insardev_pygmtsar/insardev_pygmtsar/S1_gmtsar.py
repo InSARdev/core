@@ -16,9 +16,8 @@ class S1_gmtsar(S1_slc):
 
     def _orbit_file(self, burst: str, record) -> str:
         """
-        Return the orbit file path of a burst: its annotation when the download stored the orbit in it
-        (utils_eof.stored_orbit), even when an EOF file is in the folder; else the EOF file of its record,
-        FileNotFoundError when it has none.
+        Return the file holding the orbit of a burst: its annotation, with the orbit the download stored in it
+        (utils_eof.stored_orbit); FileNotFoundError when it holds none. Separate orbit files are not read.
         """
         import os
         from insardev_toolkit import utils_eof
@@ -27,12 +26,8 @@ class S1_gmtsar(S1_slc):
         # an annotation emptied after the scan raises (utils_files.exists), as in _burst_files
         if exists(annotation) and utils_eof.stored_orbit(annotation) is not None:
             return annotation
-        orbit_val = record['orbit'].iloc[0]
-        if not isinstance(orbit_val, str):
-            raise FileNotFoundError(f'ERROR: No orbit for burst {burst} ({record["startTime"].iloc[0].date()}): its annotation '
-                                    f'holds no stored orbit and no orbit file covers it. Store the orbits in the bursts with '
-                                    f'ASF().update(datadir), or download the orbit files with EOF().download.')
-        return os.path.join(self.datadir, orbit_val)
+        raise FileNotFoundError(f'ERROR: No orbit stored in burst {burst} ({record["startTime"].iloc[0].date()}). '
+                                f'Store the orbits in the bursts with ASF().update(datadir) or CDSE().update(datadir).')
 
     def _burst_files(self, burst: str) -> tuple:
         """

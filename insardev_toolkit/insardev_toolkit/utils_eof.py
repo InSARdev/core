@@ -16,8 +16,11 @@ holds the mission, the product (POEORB precise, RESORB restituted), the producti
 and stop. One mission and day can have several orbit files: a RESORB is produced every orbit and the validity
 windows overlap, and a POEORB can be produced again for the same window (reprocessed). A scene takes, among the
 files of its own mission whose validity covers its time with the downloader's margins, a precise orbit first,
-then the newest production. The orbit downloader (EOF.download) and the Sentinel-1 scanners of the preprocessors
-choose the same way, so the scan finds the file that the download selected.
+then the newest production. The Sentinel-1 burst downloaders (ASF.download, CDSE.download, PyGMTSAR.safeload)
+and ASF.update, CDSE.update choose the file of each burst this way from the orbit server's index and store its
+records around the burst in the burst itself (set_orbit: the SLC burst's annotation, the RAW burst's manifest);
+the processing reads only that stored orbit (stored_orbit), never a separate orbit file. PyGMTSAR.safeload selects the
+same way among the orbit files next to local SAFE archives (parse_files) and stores the orbit in each burst it translates.
 """
 import os
 import re
@@ -244,42 +247,57 @@ def _bracket(records, start, stop):
     return list(records[before[-1]:after[0] + 1])
 
 
-def set_orbit(annotation, source, records) -> bytes:
+def set_orbit(annotation, source, records, span=None) -> bytes:
     """
     Store the orbit of a burst in its annotation: the orbit list of the annotation is replaced by the records of
     an orbit file around the burst, ORBIT_MARGIN seconds before its start and after its stop, tagged by the file.
 
+    The annotation of an SLC burst holds its orbit list (generalAnnotation/orbitList), and the burst start and
+    stop are read from it. A RAW burst's manifest (the RAW product's manifest.safe, an XFDU document) has none:
+    the list is put as the last element of its root, at the indentation of the root's last element, and the burst
+    start and stop are given (span); a list stored before is replaced.
+
     Parameters
     ----------
     annotation : bytes
-        A stored burst annotation: a <product> with exactly one swathTiming/burstList/burst.
+        A stored burst annotation: a <product> with exactly one swathTiming/burstList/burst, or a RAW burst's
+        manifest (an <xfdu:XFDU>).
     source : str
         The orbit file name (.EOF, without .zip).
     records : list of tuple
         The records of the orbit file as osv_records() returns them, sorted by time.
+    span : tuple of datetime.datetime, optional
+        (start, stop) of a RAW burst (naive UTC), required for a manifest; None for an SLC annotation.
 
     Returns
     -------
     bytes
-        The annotation with its <orbitList> replaced by <orbitList count="N" source="SOURCE"> and one <orbit> per
-        kept record, in the layout of the file; every byte before and after the list is kept.
+        The annotation with its <orbitList> replaced by (a manifest: given) <orbitList count="N" source="SOURCE">
+        and one <orbit> per kept record, in the layout of the file; every other byte is kept.
 
     Raises
     ------
     utils_eof.OrbitNotFound
         If the records do not cover the burst with the margins (final for HTTP.final, not retried).
     ValueError
-        If the source is not an orbit file name, or the annotation has not exactly one orbit list.
+        If the source is not an orbit file name, the annotation of an SLC burst has not exactly one orbit list,
+        a manifest has several or no span is given for it, or a span is given for an SLC annotation.
     """
     import xml.etree.ElementTree as ET
 
     parse(source)
     root = ET.fromstring(annotation)
-    start = datetime.strptime(root.findtext('swathTiming/burstList/burst/azimuthTime'), _OSV_TIME)
-    lines_per_burst = int(root.findtext('swathTiming/linesPerBurst'))
-    interval = float(root.findtext('imageAnnotation/imageInformation/azimuthTimeInterval'))
-    # the burst stop as utils_S1.burst_xmls computes it
-    stop = start + timedelta(seconds=(lines_per_burst - 1) * interval)
+    manifest = root.tag.endswith('}XFDU')
+    if manifest != (span is not None):
+        raise ValueError('Expected the span of a RAW burst for its manifest, and no span for an SLC annotation')
+    if manifest:
+        start, stop = span
+    else:
+        start = datetime.strptime(root.findtext('swathTiming/burstList/burst/azimuthTime'), _OSV_TIME)
+        lines_per_burst = int(root.findtext('swathTiming/linesPerBurst'))
+        interval = float(root.findtext('imageAnnotation/imageInformation/azimuthTimeInterval'))
+        # the burst stop as utils_S1.burst_xmls computes it
+        stop = start + timedelta(seconds=(lines_per_burst - 1) * interval)
     low = start - timedelta(seconds=ORBIT_MARGIN)
     high = stop + timedelta(seconds=ORBIT_MARGIN)
     kept = _bracket(records, low, high)
@@ -287,18 +305,57 @@ def set_orbit(annotation, source, records) -> bytes:
         raise OrbitNotFound(f'ERROR: the orbit {source} does not cover the burst from {low} to {high}.')
 
     matches = list(re.finditer(rb'<orbitList\b[^>]*>.*?</orbitList>', annotation, re.S))
+    if manifest:
+        if len(matches) > 1:
+            raise ValueError(f'Expected at most one orbitList in the manifest, found {len(matches)}')
+        if matches:
+            # the list stored before is removed with the line it was put on
+            match = matches[0]
+            begin = _line_start(annotation, match.start())
+            if begin is not None:
+                annotation = annotation[:begin] + annotation[match.end() + 1:]
+            else:
+                annotation = annotation[:match.start()] + annotation[match.end():]
+        # before the closing tag of the root, at the indentation of the root's last element
+        close = annotation.rindex(b'</')
+        begin = _line_start(annotation, close)
+        if begin is None:
+            return annotation[:close] + _orbit_list(kept, source, '', '', '') + annotation[close:]
+        last = annotation.rfind(b'\n', 0, begin - 1) + 1
+        line = annotation[last:begin]
+        pad = line[:len(line) - len(line.lstrip(b' \t'))].decode()
+        unit = pad[len(annotation[begin:close].decode()):] or '  '
+        return (annotation[:begin] + pad.encode() + _orbit_list(kept, source, '\n', pad, unit) + b'\n'
+                + annotation[begin:])
+
     if len(matches) != 1:
         raise ValueError(f'Expected one orbitList in the annotation, found {len(matches)}')
     match = matches[0]
     # the indentation of the list when its tag starts a line (pretty xmltodict layout), two levels deep
-    begin = match.start()
-    while begin > 0 and annotation[begin - 1:begin] in (b' ', b'\t'):
-        begin -= 1
-    if begin > 0 and annotation[begin - 1:begin] == b'\n':
+    begin = _line_start(annotation, match.start())
+    if begin is not None:
         newline, pad = '\n', annotation[begin:match.start()].decode()
     else:
         newline, pad = '', ''
-    unit = pad[:len(pad) // 2]
+    element = _orbit_list(kept, source, newline, pad, pad[:len(pad) // 2])
+    return annotation[:match.start()] + element + annotation[match.end():]
+
+
+def _line_start(text, position):
+    """The start of the line of position when only spaces and tabs are before it on its line (the tag starts the
+    line), else None."""
+    begin = position
+    while begin > 0 and text[begin - 1:begin] in (b' ', b'\t'):
+        begin -= 1
+    if begin > 0 and text[begin - 1:begin] == b'\n':
+        return begin
+    return None
+
+
+def _orbit_list(kept, source, newline, pad, unit) -> bytes:
+    """The <orbitList count="N" source="SOURCE"> element of the records kept, one <orbit> each: its lines joined by
+    newline, the list at the indentation pad (its first line not indented: it follows the text before it) and each
+    level within it one unit deeper."""
     one, two, three = pad + unit, pad + unit * 2, pad + unit * 3
     parts = [f'<orbitList count="{len(kept)}" source="{source}">']
     for time, x, y, z, vx, vy, vz in kept:
@@ -317,24 +374,23 @@ def set_orbit(annotation, source, records) -> bytes:
                   f'{two}</velocity>',
                   f'{one}</orbit>']
     parts.append(f'{pad}</orbitList>')
-    element = newline.join(parts).encode()
-    return annotation[:match.start()] + element + annotation[match.end():]
+    return newline.join(parts).encode()
 
 
 def stored_orbit(path):
     """
-    The orbit stored in a burst annotation by set_orbit().
+    The orbit stored in a burst annotation, or in a RAW burst's manifest, by set_orbit().
 
     Parameters
     ----------
     path : str
-        The annotation file.
+        The annotation file, or the RAW burst's manifest (.safe).
 
     Returns
     -------
     tuple or None
         (source, records): the orbit file name and the records (time, x, y, z, vx, vy, vz), all str, the texts
-        as stored; None for an annotation as ESA wrote it (its orbit list has no source attribute).
+        as stored; None for an annotation or a manifest as ESA wrote it (no orbit list with a source attribute).
 
     Raises
     ------
@@ -343,8 +399,12 @@ def stored_orbit(path):
     """
     import xml.etree.ElementTree as ET
 
-    orbits = ET.parse(path).getroot().find('generalAnnotation/orbitList')
-    source = orbits.get('source')
+    root = ET.parse(path).getroot()
+    # the orbit list of an SLC annotation, or the one set_orbit put in a RAW burst's manifest
+    orbits = root.find('generalAnnotation/orbitList')
+    if orbits is None:
+        orbits = root.find('orbitList')
+    source = None if orbits is None else orbits.get('source')
     if source is None:
         return None
     keys = ('time', 'position/x', 'position/y', 'position/z', 'velocity/x', 'velocity/y', 'velocity/z')

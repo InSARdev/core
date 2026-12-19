@@ -40,6 +40,12 @@ finds each burst and names its directory as ASF.download does. It auto-detects
 whether each subswath TIFF holds 1 or N bursts and either converts it (1) or
 extracts a strip (N); the XMLs are filtered to the burst as the downloads write
 them (utils_S1.burst_xmls), so both give the files of ASF.download.
+
+It is also the converter of an InSARdev burst stack in the legacy GeoTIFF layout
+(SAFEDIR/{path:03d}_{burstId}_{IW}/measurement/<burst>.tiff with its annotation,
+calibration and noise XMLs): each burst's GeoTIFF becomes its NetCDF4 file in the
+same layout under DATADIR and its XMLs are copied unchanged (the orbit stored in the
+annotation included), offline.
 """
 import os
 from glob import glob
@@ -59,39 +65,55 @@ class PyGMTSAR:
     SAFE (ESA SLC scenes downloaded directly). For multi-burst TIFFs, each
     requested burst's pixel strip is sliced out; the annotation/noise/calibration
     XMLs are filtered to the single burst's entries with line numbers re-zeroed,
-    as the downloads write them (utils_S1.burst_xmls).
+    as the downloads write them (utils_S1.burst_xmls). An InSARdev burst stack in
+    the legacy GeoTIFF layout is converted to the NetCDF4 layout, its XMLs copied.
     """
 
-    def safeload(self, safedir, datadir, bursts, skip_errors=False, skip_exist=True, debug=False):
-        """Translate SAFE-format bursts in ``safedir`` into InSARdev layout under ``datadir``.
+    def safeload(self, safedir, datadir, bursts=None, skip_errors=False, skip_exist=True, debug=False):
+        """Translate SAFE-format bursts, or the bursts of a legacy GeoTIFF InSARdev stack, in ``safedir`` into
+        InSARdev layout under ``datadir``.
 
-        A one-time translation: the measurement is converted into the burst's compressed NetCDF4 file, the XMLs
-        are written as ASF.download writes them (utils_S1.burst_xmls), and the orbits are copied.
+        A one-time translation: the measurement is converted into the burst's compressed NetCDF4 file, and the XMLs
+        are written as ASF.download writes them (utils_S1.burst_xmls), with the burst's orbit stored in its
+        annotation from the orbit files at the root of ``safedir``, the ones the data was processed with (for
+        reproducibility): among the files of the burst's mission that cover its time, a precise orbit first,
+        then the newest production (utils_eof.select), its records around the burst (utils_eof.set_orbit). A
+        burst that no orbit file covers is translated with its annotation's orbit as ESA wrote it, with a
+        WARNING: the processing reads only a stored orbit, so store one with ASF().update(datadir), which also
+        renews the stored orbits when a more precise one is published. No orbit file is copied.
 
-        Every requested burst is looked up by its name in the ASF catalog, in one batched search as
+        Every requested burst of a SAFE is looked up by its name in the ASF catalog, in one batched search as
         ASF.download does, so this needs the network. The burst directory is the catalog's fullBurstID,
         the directory ASF.download writes; the files keep the requested name. A name the catalog does not
         return is an error, and so is a SAFE annotation without a burst at the second of the name.
 
+        A burst of an InSARdev stack in the legacy GeoTIFF layout, ``safedir/<fullBurstID>/measurement/
+        <burst>.tiff`` with ``annotation/``, ``calibration/`` and ``noise/<burst>.xml``, is converted offline:
+        its GeoTIFF becomes ``datadir/<fullBurstID>/measurement/<burst>.nc`` (utils_S1.write_slc, verified to
+        decode to the GeoTIFF values) and its three XMLs, with the IW2 annotation an IW1 or IW3 folder holds for
+        it, are copied unchanged: the orbit stored in the annotation stays as it is (ASF().update(datadir)
+        stores or renews it). Such a burst takes precedence over a SAFE holding the same burst name.
+
         Parameters
         ----------
         safedir : str
-            Source directory containing ``*.SAFE/`` archives and (optionally)
-            orbit ``*.EOF`` files at its root.
+            Source directory containing ``*.SAFE/`` archives and (optionally) the orbit ``*.EOF`` files at its
+            root.
         datadir : str
             Target directory for InSARdev per-burst layout. Created if missing.
-        bursts : str, list, or geopandas.GeoDataFrame
+        bursts : str, list, or geopandas.GeoDataFrame, optional
             ASF-format burst identifiers, e.g.
             ``'S1_262885_IW2_20190702T032452_VV_69C5-BURST'``. Accepts a single
             string, newline-separated string, list of strings, or a GeoDataFrame
-            with a ``sceneName`` column (as ``ASF.search`` returns).
+            with a ``sceneName`` column (as ``ASF.search`` returns). None (default):
+            every burst of the legacy GeoTIFF stack in ``safedir``.
         skip_errors : bool, optional
             If False (default), raise on a burst missing from the catalog or on
             missing/ambiguous source files. If True, log a warning and continue
             with the next burst. An empty source or target file always raises.
         skip_exist : bool, optional
-            Skip bursts already present in ``datadir`` (all four files exist).
-            Default True.
+            Skip bursts already present in ``datadir`` (the ``.nc`` measurement and
+            the three XMLs exist). Default True.
         debug : bool, optional
             Print per-burst progress. Default False.
 
@@ -111,6 +133,8 @@ class PyGMTSAR:
         ... ]
         >>> # the SAFEs hold the bursts; one ASF catalog search names the directories 123_262885_IW2, 123_262886_IW2
         >>> PyGMTSAR().safeload('pygmtsar_data/', 'insardev_data/', bursts)
+        >>> # every burst of a stack downloaded in the legacy GeoTIFF layout, converted to NetCDF4 offline
+        >>> PyGMTSAR().safeload('insardev_data_tiff/', 'insardev_data/')
         """
         import pandas as pd
         from .ASF import _asf_burst_records
@@ -120,29 +144,46 @@ class PyGMTSAR:
             is_gdf = isinstance(bursts, gpd.GeoDataFrame)
         except ImportError:
             is_gdf = False
-        if is_gdf:
+        # the bursts of a legacy GeoTIFF stack in safedir: {burst: its <fullBurstID> folder}
+        stack = self._index_stack(safedir)
+        if bursts is None:
+            bursts = sorted(stack)
+            if not bursts:
+                raise FileNotFoundError(f'no burst of a GeoTIFF stack in {safedir}: name the bursts of its SAFEs')
+        elif is_gdf:
             bursts = bursts['sceneName'].tolist()
         elif isinstance(bursts, str):
             bursts = list(filter(None, map(str.strip, bursts.split('\n'))))
 
         os.makedirs(datadir, exist_ok=True)
 
-        # find every burst in the ASF catalog, in one batched search, as ASF.download finds the bursts it downloads
+        # find every burst of a SAFE in the ASF catalog, in one batched search, as ASF.download finds the bursts it
+        # downloads; the bursts of the stack need no catalog
+        from_safes = [burst for burst in bursts if burst not in stack]
         catalog = {record.geojson()['properties']['fileID']: record.geojson()['properties']
-                   for record in _asf_burst_records(bursts)}
+                   for record in _asf_burst_records(from_safes)} if from_safes else {}
+        catalog.update({burst: {'burst': {'fullBurstID': stack[burst]}} for burst in bursts if burst in stack})
 
         safe_index = self._index_safes(safedir)
         if debug:
             print(f'safeload: found {len(safe_index)} SAFE dir(s) in {safedir}')
 
-        # an empty file among the translated bursts and the orbits raises before any burst is translated
-        self._check_existing(safedir, datadir, bursts, catalog)
+        # the orbit files at the root of safedir (mission, product, production and validity from their names); an
+        # empty one raises before any burst is translated, as an empty file among the translated bursts does
+        from . import utils_eof
+        orbits = utils_eof.parse_files(glob('*.EOF', root_dir=safedir), root_dir=safedir)
+        self._check_existing(datadir, bursts, catalog)
 
         records = []
+        contents = {}
         for burst in bursts:
             try:
-                rec = self._process_burst(burst, catalog.get(burst), datadir, safe_index,
-                                          skip_exist=skip_exist, debug=debug)
+                if burst in stack:
+                    rec = self._convert_stack_burst(burst, stack[burst], safedir, datadir, skip_exist=skip_exist,
+                                                    debug=debug)
+                else:
+                    rec = self._process_burst(burst, catalog.get(burst), datadir, safe_index, safedir, orbits,
+                                              contents, skip_exist=skip_exist, debug=debug)
             except Exception as e:
                 if not skip_errors or isinstance(e, EmptyFileError):
                     raise
@@ -151,26 +192,72 @@ class PyGMTSAR:
                 print(f'WARNING: {burst}: {e}')
             records.append(rec)
 
-        self._transfer_orbits(safedir, datadir, debug=debug)
-
         return pd.DataFrame.from_records(records)
 
     @staticmethod
-    def _check_existing(safedir, datadir, bursts, catalog):
-        """Raise for an empty file (utils_files.exists) among the files of the bursts already in ``datadir`` and
-        the orbit files in ``safedir`` and ``datadir``."""
-        from .utils_S1 import measurement_path
+    def _check_existing(datadir, bursts, catalog):
+        """Raise for an empty file (utils_files.exists) among the files of the bursts already in ``datadir``."""
         for burst in bursts:
             full_burst_id = ((catalog.get(burst) or {}).get('burst') or {}).get('fullBurstID')
             if not full_burst_id:
                 continue
             target_dir = os.path.join(datadir, full_burst_id)
-            measurement_path(os.path.join(target_dir, 'measurement'), burst)
+            exists(os.path.join(target_dir, 'measurement', f'{burst}.nc'))
             for sub in ('annotation', 'calibration', 'noise'):
                 exists(os.path.join(target_dir, sub, f'{burst}.xml'))
-        for eof in glob(os.path.join(safedir, '*.EOF')):
-            exists(eof)
-            exists(os.path.join(datadir, os.path.basename(eof)))
+
+    # ---- a legacy GeoTIFF InSARdev stack ----
+
+    @staticmethod
+    def _index_stack(safedir):
+        """The bursts of an InSARdev stack in the legacy GeoTIFF layout: {burst: its folder name}, for every
+        ``<folder>/measurement/<burst>.tiff`` of ``safedir`` whose ``<folder>/annotation/<burst>.xml`` exists."""
+        stack = {}
+        for tiff in glob(os.path.join(safedir, '*', 'measurement', 'S1_*-BURST.tiff')):
+            folder = os.path.basename(os.path.dirname(os.path.dirname(tiff)))
+            burst = os.path.basename(tiff)[:-len('.tiff')]
+            if os.path.isfile(os.path.join(safedir, folder, 'annotation', f'{burst}.xml')):
+                stack[burst] = folder
+        return stack
+
+    @classmethod
+    def _convert_stack_burst(cls, burst, folder, safedir, datadir, skip_exist, debug):
+        """Convert one burst of a legacy GeoTIFF stack: its GeoTIFF into the NetCDF4 file, its XMLs (and the IW2
+        annotation its folder holds for it) copied unchanged."""
+        from .utils_S1 import write_slc
+        from .utils_files import write_file
+        burst_id_num, subswath, _, _, _ = cls._parse_burst_id(burst)
+        source_dir, target_dir = os.path.join(safedir, folder), os.path.join(datadir, folder)
+        row = {'burst': burst, 'path': int(folder.split('_')[0]), 'burstId': int(burst_id_num),
+               'subswath': subswath, 'target_dir': target_dir}
+        xmls = [os.path.join(sub, f'{burst}.xml') for sub in ('annotation', 'calibration', 'noise')]
+        # the IW2 annotation the download stores in an IW1 or IW3 folder for the burst
+        parts = burst.split('_')
+        iw2 = os.path.join('annotation', '_'.join(parts[:2] + ['IW2'] + parts[3:]) + '.xml')
+        if subswath != 'IW2' and os.path.isfile(os.path.join(source_dir, iw2)):
+            xmls.append(iw2)
+        tgt_meas = os.path.join(target_dir, 'measurement', f'{burst}.nc')
+
+        if skip_exist and all(cls._is_present(p) for p in [tgt_meas] + [os.path.join(target_dir, x) for x in xmls]):
+            if debug:
+                print(f'  skip {burst} (already present)')
+            return {**row, 'status': 'skipped'}
+
+        for sub in ('measurement', 'annotation', 'calibration', 'noise'):
+            os.makedirs(os.path.join(target_dir, sub), exist_ok=True)
+        src_meas = os.path.join(source_dir, 'measurement', f'{burst}.tiff')
+        exists(src_meas)
+        with open(src_meas, 'rb') as f:
+            write_slc(f.read(), tgt_meas)
+        for xml in xmls:
+            src, tgt = os.path.join(source_dir, xml), os.path.join(target_dir, xml)
+            exists(src)
+            if os.path.abspath(src) != os.path.abspath(tgt):
+                with open(src, 'rb') as f:
+                    write_file(tgt, f.read())
+        if debug:
+            print(f'  converted {burst} -> {target_dir}')
+        return {**row, 'status': 'created'}
 
     # ---- SAFE indexing ----
 
@@ -193,7 +280,7 @@ class PyGMTSAR:
     # ---- main per-burst worker ----
 
     @classmethod
-    def _process_burst(cls, burst, properties, datadir, safe_index, skip_exist, debug):
+    def _process_burst(cls, burst, properties, datadir, safe_index, safedir, orbits, contents, skip_exist, debug):
         import xmltodict
 
         # the ASF catalog record of the burst, None for a name the catalog does not return
@@ -246,18 +333,15 @@ class PyGMTSAR:
         )
 
         # the burst directory is the catalog's fullBurstID, as ASF.download names it; its first field is the path
-        from .utils_S1 import measurement_path
         path = int(full_burst_id.split('_')[0])
 
-        # Plan target paths. The burst is stored as <burst>.nc; bursts translated before keep their <burst>.tiff.
+        # Plan target paths. The burst is stored as <burst>.nc.
         target_dir = os.path.join(datadir, full_burst_id)
         tgt_meas  = os.path.join(target_dir, 'measurement', f'{burst}.nc')
         tgt_ann   = os.path.join(target_dir, 'annotation',  f'{burst}.xml')
         tgt_cal   = os.path.join(target_dir, 'calibration', f'{burst}.xml')
         tgt_noise = os.path.join(target_dir, 'noise',       f'{burst}.xml')
-        present_meas = measurement_path(os.path.join(target_dir, 'measurement'), burst)
-
-        if skip_exist and all(cls._is_present(p) for p in (present_meas, tgt_ann, tgt_cal, tgt_noise)):
+        if skip_exist and all(cls._is_present(p) for p in (tgt_meas, tgt_ann, tgt_cal, tgt_noise)):
             if debug:
                 print(f'  skip {burst} (already present)')
             return {'burst': burst, 'status': 'skipped', 'path': path,
@@ -282,7 +366,8 @@ class PyGMTSAR:
             noise = xmltodict.parse(f.read())['noise']
         with open(src_cal, 'rb') as f:
             calibration = xmltodict.parse(f.read())['calibration']
-        xmls = burst_xmls(annotation, noise, calibration, burst_index, PAIRS_TIFF_OFFSET)
+        xmls = burst_xmls(annotation, noise, calibration, burst_index, PAIRS_TIFF_OFFSET,
+                          orbit=cls._orbit_of(burst, mission, datetime_str, safedir, orbits, contents))
 
         if n_bursts_in_safe == 1:
             with open(src_meas, 'rb') as f:
@@ -449,26 +534,27 @@ class PyGMTSAR:
         )
 
     @staticmethod
+    def _orbit_of(burst, mission, datetime_str, safedir, orbits, contents):
+        """The orbit stored in the burst's annotation (utils_S1.burst_xmls orbit=): (the orbit file name, its records
+        around the burst) from the orbit file of safedir that covers the burst time (utils_eof.select), each file read
+        once (contents: name -> bytes); None, with a WARNING, when no file covers it."""
+        from datetime import datetime, timedelta
+        from . import utils_eof
+        time = datetime.strptime(datetime_str, '%Y%m%dT%H%M%S')
+        name = utils_eof.select(orbits, mission, time)
+        if name is None:
+            print(f'WARNING: no orbit file in {safedir} covers {burst}: it is stored without an orbit. Store the orbits '
+                  f'in the bursts with ASF().update(datadir).')
+            return None
+        if name not in contents:
+            with open(os.path.join(safedir, name), 'rb') as f:
+                contents[name] = f.read()
+        # the records around the burst start, as the burst downloaders crop them (EOF._orbit_records); set_orbit
+        # makes the exact cut
+        margin = timedelta(seconds=utils_eof.ORBIT_MARGIN + 60)
+        return name, utils_eof.osv_records(contents[name], [(time - margin, time + margin)])
+
+    @staticmethod
     def _is_present(path):
         # an empty file raises
         return exists(path) and os.path.isfile(path)
-
-    @staticmethod
-    def _transfer(src, tgt):
-        # copied with its modification time (shutil.copy2) to a temporary file renamed when complete
-        # (utils_files.write_atomic), so an interrupted copy leaves no target file that would pass as data; the
-        # rename replaces a previous file or link
-        import shutil
-        from .utils_files import write_atomic
-        write_atomic(tgt, lambda tmp: shutil.copy2(src, tmp))
-
-    @classmethod
-    def _transfer_orbits(cls, safedir, datadir, debug):
-        for eof in glob(os.path.join(safedir, '*.EOF')):
-            tgt = os.path.join(datadir, os.path.basename(eof))
-            if cls._is_present(tgt):
-                continue
-            exists(eof)
-            cls._transfer(eof, tgt)
-            if debug:
-                print(f'  orbit copied: {os.path.basename(eof)}')

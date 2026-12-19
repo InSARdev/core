@@ -98,10 +98,9 @@ class Satellite(progressbar_joblib, datagrid):
         reported as an error rather than worked around by choosing another origin.
 
         Sentinel-1 reads the orbit the download stored in each burst (ASF.download, CDSE.download,
-        ASF.update, CDSE.update), or, for a burst without it, the orbit files of the data
-        directory (EOF().download). When a date of a burst ID has neither, the baselines of all
-        the dates of that burst ID are undefined until its orbit is there and the data directory
-        is scanned again. Nisar carries the orbit inside the scene.
+        ASF.update, CDSE.update); separate orbit files are not read. When a date of a burst ID has
+        none, the baselines of all the dates of that burst ID are undefined until its orbit is
+        stored and the data directory is scanned again. Nisar carries the orbit inside the scene.
 
         Parameters
         ----------
@@ -129,7 +128,7 @@ class Satellite(progressbar_joblib, datagrid):
             PRF, stripmap_record_half_window); Nisar: half the duration of the repeat granule (granule_duration of
             its PRM).
         ValueError
-            An orbit that cannot be used: a Sentinel-1 orbit file that does not cover its burst or
+            An orbit that cannot be used: a Sentinel-1 stored orbit that does not cover its burst or
             holds a state vector that is not finite, or a baseline that is not finite.
         """
         import numpy as np
@@ -140,7 +139,7 @@ class Satellite(progressbar_joblib, datagrid):
         BPRs = pd.Series(np.nan, index=self.df.index, name='BPR')
         if 'orbit' in self.df.columns and self.df.orbit.isnull().all():
             print('NOTE: Orbits are not found, baselines are undefined. Store the orbits in the bursts with '
-                  'ASF().update(datadir), or download the orbit files with EOF().download, and scan the data directory again.')
+                  'ASF().update(datadir) or CDSE().update(datadir), and scan the data directory again.')
             return BPRs
 
         # bursts are keyed by fullBurstID and burst, scenes by sceneId and scene
@@ -161,7 +160,8 @@ class Satellite(progressbar_joblib, datagrid):
                 continue
             names = list(firsts.index.get_level_values(record_level))
             name_dates = list(dates[~dates.duplicated()])
-            # the file holding the orbit of each record: the orbit file (Sentinel-1) or the scene (Nisar)
+            # the source of the orbit of each record: the orbit file its stored orbit was taken from (Sentinel-1) or
+            # the scene (Nisar)
             sources = dict(zip(names, firsts['orbit' if 'orbit' in firsts.columns else 'path']))
             todo.append((group, records, dates, names, name_dates, sources))
         if missing:
@@ -248,7 +248,7 @@ class Satellite(progressbar_joblib, datagrid):
         Raises
         ------
         FileNotFoundError
-            A record without its orbit file (Sentinel-1).
+            A record without its stored orbit (Sentinel-1).
         ValueError
             An orbit that does not cover its record, has a gap or a state vector that is not finite
             (utils_satellite.orbit_defect).

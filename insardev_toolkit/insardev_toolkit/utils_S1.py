@@ -1209,6 +1209,45 @@ def raw_packets(annot):
     return {'length': length, 'offset': offset, 'time': time, 'runs': runs}
 
 
+def raw_orbit(manifest, annot, source, records):
+    """
+    A RAW burst's manifest with the burst's orbit stored in it (utils_eof.set_orbit), as an SLC burst's annotation
+    holds it: the records of an orbit file from ORBIT_MARGIN seconds before the sensing time of the burst's first
+    echo packet to as long after its last one (the burst's annot records, raw_packets).
+
+    Parameters
+    ----------
+    manifest : bytes
+        The manifest of the burst (the RAW product's manifest.safe), with or without a stored orbit.
+    annot : bytes
+        The annot records of the burst's echo packets (its annotation/<ID>.dat).
+    source : str
+        The orbit file name (.EOF, without .zip).
+    records : list of tuple
+        The records of the orbit file (utils_eof.osv_records), sorted by time.
+
+    Returns
+    -------
+    bytes
+        The manifest with the orbit list as its root's last element (utils_eof.set_orbit).
+
+    Raises
+    ------
+    utils_eof.OrbitNotFound
+        If the records do not cover the burst with the margins.
+
+    Examples
+    --------
+    >>> manifest = raw_orbit(manifest, annot, 'S1A_OPER_AUX_POEORB_OPOD_20240723T070811_V20240702T225942_20240704T005942.EOF', records)
+    """
+    from datetime import datetime, timedelta
+    from .utils_eof import set_orbit
+    time = raw_packets(annot)['time']
+    # the sensing times of the first and the last packet, in whole microseconds since 2000-01-01 (raw_packets)
+    span = tuple(datetime(2000, 1, 1) + timedelta(microseconds=int(round(float(t) * 1e6))) for t in (time[0], time[-1]))
+    return set_orbit(manifest, source, records, span)
+
+
 def raw_window(packets, burst):
     """
     The candidate echo runs of one Sentinel-1 RAW burst (raw_select): the echo runs of its scene whose first
@@ -1443,7 +1482,8 @@ def raw_preamble(read, member, data_offset, block, label, fileID):
 def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second, min_rate, min_rate_window, debug,
                  catalog, origin=None, joblib_backend='loky', store=None, compress=False):
     """Internal: download Sentinel-1 RAW (level-0) bursts from ASF: per burst and polarization the burst's own echo
-    packets, their annot records and the RAW product's manifest, read by byte ranges from the product's ZIP.
+    packets, their annot records and the RAW product's manifest with the burst's orbit stored in it, read by byte ranges
+    from the product's ZIP.
 
     A RAW burst ID (raw_parse, the column sceneName of ASF.search(..., processingLevel='RAW')) names one burst
     of one polarization and the RAW product (slice) that holds it (raw_catalog: its fileID, url, catalog size
@@ -1454,6 +1494,13 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
     68-byte headers of a few packets), so only that run is stored, with its own annot records and the manifest (the
     product's description, which the packets do not carry): the three files of raw_path in the folder of the
     SLC burst, <basedir>/<fullBurstID>/measurement/<ID>.dat, annotation/<ID>.dat and annotation/<ID>.safe.
+
+    The orbit of every burst to read is requested before any ZIP is read, as for the SLC bursts (EOF._orbit_records,
+    the precise orbit first, then the newest production, of the burst's unit around its time), kept in memory and
+    stored in the burst's manifest (raw_orbit: the orbit list as the manifest's last element, around the burst's
+    packets); no orbit file is written. A burst whose orbit is not published is not downloaded (the WARNING is
+    printed by EOF._orbit_records), nor is a datatake preamble that only it needs. An upload (store) requests no
+    orbit. ASF().update(basedir) stores the precise orbit, once published, in the bursts stored with another one.
 
     The ZIP is read as for ALOS-1 (ASF._alos_zip, label 'S1 RAW'): with an account every read is a byte range of
     ASF._byte_range, the first following the login redirect and the next ones going to its signed URL over one kept
@@ -1580,6 +1627,24 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
     from .utils_files import exists
 
     bursts = {i: raw_parse(i) for i in dict.fromkeys(ids)}
+    # the orbit of every burst to read (those whose three burst files exist are skipped with skip_exist, with no request),
+    # kept in memory and stored in its manifest; a burst without one is not read, and its datatake preamble is read only
+    # when another burst needs it. An upload requests no orbit
+    orbits = {}
+    if store is None:
+        reading = [i for i in bursts
+                   if not (skip_exist and all([exists(path) and os.path.isfile(path)
+                                               for path in raw_path(basedir, catalog[i]['fullBurstID'], i).values()]))]
+        if reading:
+            from .EOF import EOF
+            from .HTTP import download_jobs
+            scenes = pd.DataFrame({'burst': reading, 'mission': [catalog[i]['fileID'][:3] for i in reading],
+                                   'startTime': [bursts[i]['time'] for i in reading]})
+            found = EOF._orbit_records(scenes, n_jobs=download_jobs(_ALOS_JOBS if n_jobs is None else n_jobs),
+                                       joblib_backend=joblib_backend, retries=retries, timeout_second=timeout_second,
+                                       min_rate=min_rate, min_rate_window=min_rate_window)
+            orbits = {i: orbit for i, orbit in zip(reading, found) if orbit is not None}
+            bursts = {i: b for i, b in bursts.items() if i not in reading or i in orbits}
     # the datatakes of the IDs: (key, polarization) -> the first slice, in the order of the IDs; a cross-pol ID needs its
     # co-pol channel's too: copol_for (key, co-pol) -> the cross-pols it is read for, when no ID of the co-pol asks for it
     datatakes, copol_for = {}, {}
@@ -1661,13 +1726,15 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
                                          fileID))
 
         def burst_files(i, first, end, annot, blocks=None):
-            # the three files of ID i, its run first..end: the manifest, the annotation, the measurement last, from
+            # the three files of ID i, its run first..end: the manifest with the burst's orbit (raw_orbit; an orbit that
+            # does not cover the run raises before anything is written), the annotation, the measurement last, from
             # blocks (written to its .tmp and renamed) or, blocks None, its .tmp written already (renamed)
             paths = raw_path(basedir, catalog[i]['fullBurstID'], i)
+            manifest_orbit = raw_orbit(safe, annot[26 * first:26 * end], *orbits[i])
             # the folders are created only now, after the run is found
             os.makedirs(os.path.dirname(paths['measurement']), exist_ok=True)
             os.makedirs(os.path.dirname(paths['annotation']), exist_ok=True)
-            put(paths['manifest'], [safe])
+            put(paths['manifest'], [manifest_orbit])
             put(paths['annotation'], [annot[26 * first:26 * end]])
             if blocks is None:
                 os.replace(paths['measurement'] + '.tmp', paths['measurement'])

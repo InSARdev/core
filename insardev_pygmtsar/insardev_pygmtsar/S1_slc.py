@@ -18,7 +18,6 @@ class S1_slc(Satellite):
 
     pattern_prefix: str = '[0-9]*_[0-9]*_IW?'
     pattern_burst: str = 'S1_[0-9]*_IW?_[0-9]*T[0-9]*_[HV][HV]_*-BURST'
-    pattern_orbit: str = 'S1?_OPER_AUX_???ORB_OPOD_[0-9]*_V[0-9]*_[0-9]*.EOF'
 
     def __init__(self, datadir: str, DEM: str|xr.DataArray|xr.Dataset|None=None):
         """
@@ -59,9 +58,6 @@ class S1_slc(Satellite):
         if DEM is not None:
             self.dem_datum()
 
-        # mission, product, production and validity of the orbit files from their names; an empty file raises
-        orbits = utils_eof.parse_files(glob(self.pattern_orbit, root_dir=self.datadir), root_dir=self.datadir)
-
         # scan directories with patterns
         prefixes = glob(self.pattern_prefix, root_dir=self.datadir)
         records = []
@@ -92,14 +88,11 @@ class S1_slc(Satellite):
                                    f'startTime {start_time.date()} does not match expected date {expected_date}. '
                                    f'This is likely caused by a race condition during parallel download. '
                                    f'Delete the corrupted files and re-download with n_jobs=1 or re-run the download.')
-                # the orbit stored in the burst annotation by the download first: its source, the orbit file it was
-                # taken from; else the orbit file of the burst's own mission that covers the burst time, a precise
-                # orbit first, then the newest production, as EOF.download selects it; None when no file covers it
+                # the orbit stored in the burst annotation by the download (utils_eof.set_orbit): the name of the orbit
+                # file it was taken from; None for an annotation as ESA wrote it (ASF().update(datadir) stores one).
+                # Separate orbit files are not read
                 stored = utils_eof.stored_orbit(os.path.join(meta_dir, meta))
-                if stored is not None:
-                    orbit = stored[0]
-                else:
-                    orbit = utils_eof.select(orbits, ann['missionId'], start_time)
+                orbit = None if stored is None else stored[0]
                 # Build record from parsed annotation
                 record = {
                     'fullBurstID': prefix,
