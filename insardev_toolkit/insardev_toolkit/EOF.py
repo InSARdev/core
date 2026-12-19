@@ -164,8 +164,9 @@ class EOF(progressbar_joblib):
             if skip_exist:
                 # scenes without orbits, and scenes with a restituted orbit, which a precise orbit replaces
                 # when it is published; the precise flag marks the scenes that take a precise orbit only
+                # a boolean array also for no scene (the map of an empty column is not boolean)
                 precise = scenes.orbit.map(lambda name: isinstance(name, str)
-                                           and utils_eof.parse(name).product == 'RESORB').values
+                                           and utils_eof.parse(name).product == 'RESORB').astype(bool).values
                 selected = scenes.orbit.isnull().values | precise
                 df_data = scenes[['mission', 'startTime']].assign(precise=precise)[selected].values
             else:

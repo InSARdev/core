@@ -735,7 +735,8 @@ def raw_exists(basedir, burst):
     Check if a Sentinel-1 RAW burst is completely downloaded: its burst folder (the glob *_<burst digits>_<IW> under
     basedir, as ASF._burst_exists) holds the three files of raw_path, and the two files of its datatake's calibration
     preamble exist (raw_datatake_path of the datatake key read from the burst's stored manifest, raw_datatake, and the
-    burst's polarization).
+    burst's polarization); for a cross-pol burst (VH, HV) also those of the datatake's co-pol channel (VV, HH), whose
+    calibration pulses its focusing reads (a cross-pol receiver sees the transmit pulses only as leakage).
 
     Parameters
     ----------
@@ -780,7 +781,8 @@ def raw_exists(basedir, burst):
     # the datatake's calibration preamble, by the key of the burst's stored manifest
     with open(files['manifest'], 'rb') as f:
         datatake = raw_datatake(f.read())
-    preamble = raw_datatake_path(basedir, datatake, info['polarization']).values()
+    pol = info['polarization']
+    preamble = [path for p in dict.fromkeys((pol, pol[0] * 2)) for path in raw_datatake_path(basedir, datatake, p).values()]
     present = [exists(filepath) and os.path.isfile(filepath) for filepath in preamble]
     return all(present)
 
@@ -1484,8 +1486,9 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
 
     The focusing needs the instrument's internal delay of each datatake, measured from the calibration packets
     recorded only at the start of the datatake's first slice, which is often not the slice holding the burst. So
-    once per datatake and polarization of the IDs (the datatake key of raw_catalog, its first slice from
-    raw_first_slices) the packets at the start of the first slice's `.dat` member up to its first echo packet are
+    once per datatake and polarization of the IDs, and the co-pol channel (VV, HH) of a cross-pol ID (VH, HV), whose
+    calibration pulses the cross-pol's focusing reads (the datatake key of raw_catalog, its first slice from
+    raw_first_slices; a co-pol read only for cross-pols the first slice lacks too is skipped with no line), the packets at the start of the first slice's `.dat` member up to its first echo packet are
     stored raw (raw_preamble: noise and calibration packets, read in blocks of _RAW_PREAMBLE_BLOCK from the member's
     start, decompressed as they arrive for a deflate member, and no further), with the first slice's manifest:
     the two files of raw_datatake_path, <basedir>/datatake/measurement/<S1x>_<DTID>_<POL>.dat and
@@ -1577,10 +1580,17 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
     from .utils_files import exists
 
     bursts = {i: raw_parse(i) for i in dict.fromkeys(ids)}
-    # the datatakes of the IDs: (key, polarization) -> the first slice, in the order of the IDs
-    datatakes = {}
+    # the datatakes of the IDs: (key, polarization) -> the first slice, in the order of the IDs; a cross-pol ID needs its
+    # co-pol channel's too: copol_for (key, co-pol) -> the cross-pols it is read for, when no ID of the co-pol asks for it
+    datatakes, copol_for = {}, {}
     for i, info in bursts.items():
         datatakes.setdefault((catalog[i]['datatake'], info['polarization']), catalog[i]['first_slice'])
+    for i, info in bursts.items():
+        pol = info['polarization']
+        key = (catalog[i]['datatake'], pol[0] * 2)
+        if pol[0] != pol[1] and (key not in datatakes or key in copol_for):
+            datatakes.setdefault(key, catalog[i]['first_slice'])
+            copol_for.setdefault(key, set()).add(pol)
     # the bursts to read: with skip_exist those whose three burst files exist are skipped, before any read (their
     # datatake files are the datatake's own), and the datatakes whose two files exist; an upload (store) reads every one
     if skip_exist and store is None:
@@ -1854,6 +1864,9 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
             # after the bursts, the calibration preambles of the datatakes whose first slice this ZIP is, by the same
             # reader, the polarizations one after another
             for key, pol in takes:
+                if pol not in dats and (key, pol) in copol_for and not any(x in dats for x in copol_for[(key, pol)]):
+                    # a co-pol read only for cross-pols the first slice lacks as well: nothing needs it
+                    continue
                 if pol not in dats:
                     print(f"WARNING: S1 RAW product {fileID} (the first slice of datatake {key}) has no {pol} packet "
                           f"member: its calibration preamble of {pol} skipped")

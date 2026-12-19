@@ -38,12 +38,15 @@ setup(
     author='Alexey Pechnikov',
     author_email='alexey@pechnikov.dev',
     license='BSD-3-Clause',
-    # data folders (documentation and inputs of the tables and grids, not imported): data/geoid, data/mapping
-    packages=['insardev_toolkit', 'insardev_toolkit.data.geoid', 'insardev_toolkit.data.mapping'],
+    # data folders (documentation and inputs of the tables and grids, not imported): data/geoid, data/mapping, data/s1aux
+    packages=['insardev_toolkit', 'insardev_toolkit.data.geoid', 'insardev_toolkit.data.mapping',
+              'insardev_toolkit.data.s1aux'],
     include_package_data=True,
     package_data={'insardev_toolkit.data.geoid': ['*.nc', 'README.md', 'LICENSE', 'egm2008_2.5min.py',
                                                   'egm96_7.5min.py'],
-                  'insardev_toolkit.data.mapping': ['*.txt', 'README.md', 'LICENSE', 'mapping_tables.py']},
+                  'insardev_toolkit.data.mapping': ['*.txt', 'README.md', 'LICENSE', 'mapping_tables.py'],
+                  'insardev_toolkit.data.s1aux': ['s1aux.json', 's1cal.json', 'README.md', 'LICENSE', 's1aux_table.py',
+                                                 's1cal_table.py']},
     install_requires=['xarray>=2024.1.0',
                       'numpy',
                       'numba',

@@ -1,0 +1,16 @@
+References of the source of the table in this folder.
+
+1. Source: the SAR Mission Performance Cluster (SAR-MPC) archive of Sentinel-1 auxiliary data files, https://sar-mpc.eu/
+   and its API documentation https://sar-mpc.eu/doc/api/ (checked 2026-12-18). The site states that the SAR-MPC
+   service is financed by the European Union through the Copernicus Programme implemented by ESA; it publishes no
+   licence text of its own.
+2. Licence: Copernicus Sentinel data licence (rev. 1), the European Commission's Legal notice on the use of Copernicus
+   Sentinel Data and Service Information (Regulation (EU) No 377/2014, Commission Delegated Regulation (EU)
+   No 1159/2013, Copernicus Sentinel Data Policy ESA/PB-EO(2013)30 rev. 1):
+   https://cds.climate.copernicus.eu/licences/ec-sentinel (all licences of the Copernicus data stores:
+   https://cds.climate.copernicus.eu/licences). It grants free, full and open access, including reproduction,
+   distribution and adaptation, and requires the notice of the source on distribution; for adapted or modified data
+   the notice 'Contains modified Copernicus Sentinel data [Year]'. s1aux.json is a modified extract of the AUX_INS and
+   AUX_ITC products and carries that notice in its 'notice' field.
+3. Format of the products: Sentinel-1 Auxiliary Data Files Specification (S1-RS-MDA-52-7443, version 3.17.1) and
+   Sentinel-1 Instrument Timing Calibration note (SAR-MPC-0622, version 1.2), https://sentiwiki.copernicus.eu/web/s1-documents

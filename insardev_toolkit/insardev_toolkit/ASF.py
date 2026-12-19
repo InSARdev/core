@@ -7003,10 +7003,12 @@ class ASF(progressbar_joblib):
         with the column fullBurstID.
 
         Sentinel-1 RAW (processingLevel='RAW', searched alone): one row per burst, its RAW scene (slice) found
-        (utils_S1.raw_rows). Two requests are sent per AOI part: the bursts at the burst level with the given
-        polarization, and the RAW scenes of the same direction, beam mode and AOI, every polarization and every
-        satellite (no platform: at the RAW level the catalog answers a family name or a list of satellites with the S1A
-        products only), the interval widened by 60 s each side (a slice holding a burst can start before startTime). Each burst takes the
+        (utils_S1.raw_rows). The bursts are searched at the burst level with the given polarization, one request per
+        AOI part; then the RAW scenes of the same direction and beam mode, every polarization and every satellite (no
+        platform: at the RAW level the catalog answers a family name or a list of satellites with the S1A products
+        only), one request per pass of the bursts found, by time only (the catalog footprint of a RAW scene is narrower
+        than its swath and can miss an AOI its far bursts reach), the pass widened by 60 s each side (a slice holding a
+        burst can start before the burst). Each burst takes the
         RAW scene of its mission and polarization that holds its packets whole ([T, T + 4 s] of the burst time T of
         its name), the one with the latest name start when two overlapping slices hold it (the burst lies earliest in it);
         a burst that no RAW scene holds is dropped with a WARNING. The columns sceneName and fileID are the burst's RAW ID
@@ -7244,22 +7246,31 @@ class ASF(progressbar_joblib):
             return raw_rows(features, raws)
         if s1raw:
             import pandas as pd
-            # the RAW scenes of the same AOI, every polarization, the interval widened by 60 s each side (a slice
-            # holding a burst can start before startTime); no platform: at the RAW level the catalog answers a family
-            # name (SENTINEL-1) or a list of satellites (comma-separated or repeated, in any order) with the S1A
-            # products only, and no platform with every satellite's (IW RAW products are Sentinel-1 only); each burst
-            # takes a slice of its own satellite (raw_rows)
-            widen = pd.Timedelta(seconds=60)
+            from datetime import datetime
+            # the RAW scenes of the bursts' passes, by time only: the catalog footprint of a RAW scene is narrower than
+            # its swath, so a scene whose far IW3 bursts reach the AOI can miss it. One search per pass (burst times T
+            # of the sceneNames, a new pass after a gap of more than 120 s), its interval widened by 60 s each side (a
+            # slice holding a burst can start before T), every polarization; no platform: at the RAW level the catalog
+            # answers a family name (SENTINEL-1) or a list of satellites (comma-separated or repeated, in any order)
+            # with the S1A products only, and no platform with every satellite's (IW RAW products are Sentinel-1
+            # only); each burst takes a slice of its own satellite (raw_rows)
+            widen, gap = pd.Timedelta(seconds=60), pd.Timedelta(seconds=120)
+            passes = []
+            for t in sorted({pd.Timestamp(datetime.strptime(f['properties']['sceneName'].split('_')[3], '%Y%m%dT%H%M%S'))
+                             for f in features}):
+                if passes and t - passes[-1][1] <= gap:
+                    passes[-1][1] = t
+                else:
+                    passes.append([t, t])
             raws = merge([[product.geojson() for product in asf_search.search(
-                start=(pd.Timestamp(startTime) - widen).isoformat(),
-                end=(pd.Timestamp(stopTime) + widen).isoformat(),
+                start=(first - widen).isoformat(),
+                end=(last + widen).isoformat(),
                 flightDirection=flightDirection,
-                intersectsWith=part.wkt,
                 platform=None,
                 processingLevel='RAW',
                 polarization=None,
                 beamMode=beamMode,
-            )] for part in parts])
+            )] for first, last in passes])
             return raw_rows(features, raws)
         if alos1:
             return ASF._alos1_rows(features, polarization)
