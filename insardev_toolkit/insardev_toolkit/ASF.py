@@ -26,6 +26,11 @@ _TOKEN_WARNED = set()
 _ASF_SEARCH_URL = 'https://api.daac.asf.alaska.edu/services/search/param'
 # granules per catalog request, matching the ASF/CMR page size
 _ASF_GRANULE_CHUNK = 250
+# the widening (km, on the ground) of the AOI of the Sentinel-1 RAW scene request of ASF.search: measured 2026-12-20 over
+# 126 passes of 20 sites (78N to 64S, both directions, 2017, 2021, 2025, 2026); a burst's footprint lies up to 42.98 km
+# outside the catalogue footprint of the RAW slice that holds it (utils_S1.raw_rows); the median of the pass maxima is
+# 19.2 km.
+S1RAW_AOI_KM = 45.0
 
 
 class _PRODUCT_TYPE:
@@ -322,6 +327,15 @@ def _asf_search(start=None, end=None, flightDirection=None, intersectsWith=None,
     -------
     list
         List of _ASFSearchResult objects.
+
+    Notes
+    -----
+    The SearchAPI refuses a request whose expected results exceed 2000 ("SearchAPI no longer supports unbounded
+    searches with expected results over 2000"). On that refusal, and only on it, the interval [start, end] is split
+    at its midpoint and both halves are searched, recursively (_asf_search_split), with one line printed per split;
+    the halves' features are merged by fileID, the first kept (a product at the midpoint is answered by both). A
+    refused request without both start and end, or of an interval under 1 s, raises the refusal; any other error
+    raises as before.
     """
     params = {'output': 'geojson'}
 
@@ -342,10 +356,118 @@ def _asf_search(start=None, end=None, flightDirection=None, intersectsWith=None,
     if beamMode:
         params['beamMode'] = beamMode
 
-    data = _asf_query(params, retries, timeout_second)
-    features = data.get('features', [])
+    features = _asf_search_split(params, retries, timeout_second)
 
     return [_ASFSearchResult(f) for f in features]
+
+
+def _asf_search_split(params, retries=30, timeout_second=3):
+    """The GeoJSON features of one SearchAPI request, its interval split while the SearchAPI refuses it.
+
+    The SearchAPI refuses a request whose expected results exceed 2000 with an HTTP error whose text holds "no longer
+    supports unbounded searches with expected results over 2000" (_asf_query prints it and raises). On that refusal,
+    and only on it, the interval [start, end] of the request (pandas Timestamps) is split at its midpoint, both halves
+    are searched the same way, recursively, and their features are merged by fileID, the first kept and the
+    duplicates dropped (a product at the midpoint is answered by both halves). One line is printed per split, naming
+    the interval and its two halves. A refusal of a request without both start and end, or of an interval under
+    1 s, raises the refusal; any other error raises unchanged.
+
+    Parameters
+    ----------
+    params : dict
+        SearchAPI parameters, as _asf_query takes them; 'start' and 'end' are the interval.
+    retries : int, optional
+        Attempts of each catalog request, passed to _asf_query. Default 30.
+    timeout_second : int, optional
+        Seconds between the attempts, passed to _asf_query. Default 3.
+
+    Returns
+    -------
+    list of dict
+        The GeoJSON features, those of the first half first.
+    """
+    import pandas as pd
+    try:
+        return _asf_query(params, retries, timeout_second).get('features', [])
+    except requests.HTTPError as e:
+        if 'no longer supports unbounded searches with expected results over 2000' not in str(e):
+            raise
+        start, end = params.get('start'), params.get('end')
+        if not start or not end:
+            raise
+        first, last = pd.Timestamp(start), pd.Timestamp(end)
+        if last - first < pd.Timedelta(seconds=1):
+            raise
+    middle = first + (last - first) / 2
+    halves = [(first, middle), (middle, last)]
+    print(f'ASF catalog search {first.isoformat()} .. {last.isoformat()} is split: '
+          + ' and '.join(f'{a.isoformat()} .. {b.isoformat()}' for a, b in halves))
+    merged = {}
+    for a, b in halves:
+        for feature in _asf_search_split(dict(params, start=a.isoformat(), end=b.isoformat()), retries, timeout_second):
+            merged.setdefault(feature['properties'].get('fileID'), feature)
+    return list(merged.values())
+
+
+def _s1raw_aoi(geometry, km=S1RAW_AOI_KM):
+    """
+    An AOI widened on the ground by km, for the Sentinel-1 RAW scene request of ASF.search.
+
+    Each part of the AOI (a polygon, line or point of a multi-part geometry) is densified to 0.1 degree per edge,
+    projected into a local azimuthal equidistant projection (WGS84) centred on the part, buffered there by km and
+    densified to 5 km per edge, and projected back; the longitudes of each part are kept within 180 degrees of its
+    centre (utils_grid.unwrap_lon), and the parts are joined. The buffer is a polygon of 8 segments per quarter
+    circle whose edges touch the circle of radius km (its vertices lie km / cos(pi / 32) away), so it holds every
+    point within km of the AOI. The AOI is in its canonical frame (utils_grid.normalize_geometry), as ASF.search
+    takes it: the widened AOI stays in that frame and may pass 180; one that passes -180 is moved by 360 degrees
+    into the frame past 180, so ASF.search splits it at 180 as it splits the AOI.
+
+    Parameters
+    ----------
+    geometry : shapely geometry
+        The AOI in longitude and latitude (degrees), in its canonical frame.
+    km : float, optional
+        The widening on the ground in km. Default S1RAW_AOI_KM.
+
+    Returns
+    -------
+    shapely geometry
+        The widened AOI in longitude and latitude (degrees).
+
+    Examples
+    --------
+    >>> import shapely
+    >>> [round(v, 2) for v in _s1raw_aoi(shapely.geometry.Point(33.0, 35.0), 45.0).bounds]
+    [32.5, 34.59, 33.5, 35.41]
+    """
+    import math
+    import pyproj
+    import shapely
+    from shapely import affinity
+    from shapely.ops import transform
+    from .utils_grid import unwrap_lon
+
+    quad_segs = 8
+    radius = 1000.0 * km / math.cos(math.pi / (4 * quad_segs))
+    widened = []
+    for part in getattr(geometry, 'geoms', [geometry]):
+        if part.is_empty:
+            continue
+        centre = part.centroid
+        crs = pyproj.CRS.from_proj4(f'+proj=aeqd +lat_0={centre.y} +lon_0={centre.x} +datum=WGS84 +units=m')
+        forward = pyproj.Transformer.from_crs('EPSG:4326', crs, always_xy=True).transform
+        inverse = pyproj.Transformer.from_crs(crs, 'EPSG:4326', always_xy=True).transform
+        plane = transform(forward, shapely.segmentize(part, 0.1)).buffer(radius, quad_segs=quad_segs)
+        plane = shapely.segmentize(plane, 5000.0)
+
+        def back(x, y, z=None, around=centre.x):
+            lon, lat = inverse(x, y)
+            return unwrap_lon(lon, around), lat
+        widened.append(transform(back, plane))
+    widened = shapely.union_all(widened)
+    if widened.bounds[0] < -180.0:
+        widened = affinity.translate(widened, xoff=360.0)
+    return widened
 
 
 # Module-like namespace for compatibility with: import asf_search; asf_search.search()
@@ -7049,15 +7171,18 @@ class ASF(progressbar_joblib):
         Search the ASF catalog for the products that intersect an AOI.
 
         Sentinel-1 (the default): one row per burst (processingLevel 'auto' is the burst level, beamMode 'auto' is IW),
-        with the column fullBurstID.
+        with the column fullBurstID. The pathNumber of a burst row (and of a RAW row) is the track of its fullBurstID
+        (its first field), the path the preprocessors read from the burst name; the catalog's pathNumber of some whole
+        passes differs (measured 2026-12-20), and one WARNING counts the rows where it does, naming the first.
 
         Sentinel-1 RAW (processingLevel='RAW', searched alone): one row per burst, its RAW scene (slice) found
         (utils_S1.raw_rows). The bursts are searched at the burst level with the given polarization, one request per
         AOI part; then the RAW scenes of the same direction and beam mode, every polarization and every satellite (no
         platform: at the RAW level the catalog answers a family name or a list of satellites with the S1A products
-        only), one request per pass of the bursts found, by time only (the catalog footprint of a RAW scene is narrower
-        than its swath and can miss an AOI its far bursts reach), the pass widened by 60 s each side (a slice holding a
-        burst can start before the burst). Each burst takes the
+        only), one request per part of the AOI widened on the ground by S1RAW_AOI_KM (45 km; the catalog footprint of
+        a RAW scene is narrower than its swath: a burst lies up to 43 km outside the footprint of the RAW slice that
+        holds it, measured 2026-12-20), the AOI widened first and then split at 180 as below, the interval widened by
+        60 s each side (a slice holding a burst can start before the burst). Each burst takes the
         RAW scene of its mission and polarization that holds its packets whole ([T, T + 4 s] of the burst time T of
         its name), the one with the latest name start when two overlapping slices hold it (the burst lies earliest in it);
         a burst that no RAW scene holds is dropped with a WARNING. The columns sceneName and fileID are the burst's RAW ID
@@ -7105,6 +7230,9 @@ class ASF(progressbar_joblib):
         west part first). The rows are the catalog's as it returns them, their footprints unchanged in the catalog's
         longitudes: ASF clips the footprint of a Sentinel-1 burst that crosses 180 at 180 (its west part only). The
         ALOS-2 subswath footprints, which are computed here, are in the AOI's frame (ASF._alos2_subswath_rows).
+
+        A catalog request that the SearchAPI refuses for more than 2000 expected results is split by time at the
+        midpoint of its interval, recursively, and the answers merged by fileID (_asf_search), for every kind of search.
 
         Parameters
         ----------
@@ -7189,15 +7317,16 @@ class ASF(progressbar_joblib):
         #print ('wkt', geometry.wkt)
         # the catalog requests: the AOI itself, or for an AOI across 180 its part west of 180 and its part east of 180
         # moved into -180..180 (the catalog reads one polygon or a MULTIPOLYGON across 180 the long way round)
-        west, south, east, north = geometry.bounds
-        if east > 180.0:
-            parts = [geometry.intersection(shapely.geometry.box(west, south, 180.0, north)),
-                     affinity.translate(geometry.intersection(shapely.geometry.box(180.0, south, east, north)),
-                                        xoff=-360.0)]
-            parts = [shapely.geometry.polygon.orient(p, sign=1.0) if p.geom_type == 'Polygon' else p
-                     for p in parts if not p.is_empty]
-        else:
-            parts = [geometry]
+        def split(geometry):
+            west, south, east, north = geometry.bounds
+            if east > 180.0:
+                parts = [geometry.intersection(shapely.geometry.box(west, south, 180.0, north)),
+                         affinity.translate(geometry.intersection(shapely.geometry.box(180.0, south, east, north)),
+                                            xoff=-360.0)]
+                return [shapely.geometry.polygon.orient(p, sign=1.0) if p.geom_type == 'Polygon' else p
+                        for p in parts if not p.is_empty]
+            return [geometry]
+        parts = split(geometry)
 
         # one platform name, a comma-separated string or a list; the catalog takes several as a comma-separated string
         from .utils_S1 import S1_PLATFORMS, platform_names, raw_rows
@@ -7275,6 +7404,24 @@ class ASF(progressbar_joblib):
             beamMode=beamMode,
         )] for part in parts]
         features = merge(requests)
+        if sentinel1:
+            # the path of a Sentinel-1 burst is the track of its fullBurstID, as the preprocessors read it (S1_slc takes
+            # the path from the burst name); the catalog's pathNumber of some whole passes differs (measured 2026-12-20)
+            differ = []
+            for k, feature in enumerate(features):
+                props = feature['properties']
+                burst = props.get('burst')
+                fullBurstID = burst.get('fullBurstID') if isinstance(burst, dict) else None
+                if not fullBurstID:
+                    continue
+                track = int(fullBurstID.split('_')[0])
+                if props.get('pathNumber') is not None and int(props['pathNumber']) != track:
+                    differ.append((props.get('sceneName'), props['pathNumber'], track))
+                features[k] = dict(feature, properties=dict(props, pathNumber=track))
+            if differ:
+                name, catalog, track = differ[0]
+                print(f'WARNING: {len(differ)} Sentinel-1 bursts have a catalog pathNumber unlike the track of their '
+                      f'fullBurstID, which is taken ({name}: pathNumber {catalog}, fullBurstID track {track} ...).')
         if nisarraw:
             import pandas as pd
             features = ASF._nisar_latest(features)
@@ -7295,31 +7442,24 @@ class ASF(progressbar_joblib):
             return raw_rows(features, raws)
         if s1raw:
             import pandas as pd
-            from datetime import datetime
-            # the RAW scenes of the bursts' passes, by time only: the catalog footprint of a RAW scene is narrower than
-            # its swath, so a scene whose far IW3 bursts reach the AOI can miss it. One search per pass (burst times T
-            # of the sceneNames, a new pass after a gap of more than 120 s), its interval widened by 60 s each side (a
-            # slice holding a burst can start before T), every polarization; no platform: at the RAW level the catalog
-            # answers a family name (SENTINEL-1) or a list of satellites (comma-separated or repeated, in any order)
-            # with the S1A products only, and no platform with every satellite's (IW RAW products are Sentinel-1
-            # only); each burst takes a slice of its own satellite (raw_rows)
-            widen, gap = pd.Timedelta(seconds=60), pd.Timedelta(seconds=120)
-            passes = []
-            for t in sorted({pd.Timestamp(datetime.strptime(f['properties']['sceneName'].split('_')[3], '%Y%m%dT%H%M%S'))
-                             for f in features}):
-                if passes and t - passes[-1][1] <= gap:
-                    passes[-1][1] = t
-                else:
-                    passes.append([t, t])
+            # the RAW scenes, geometrically: the catalog footprint of a RAW scene is narrower than its swath, so the
+            # AOI is widened on the ground by S1RAW_AOI_KM (the largest measured distance of a burst outside the
+            # footprint of its RAW slice) before it is split at 180 as above; one request per part, the interval
+            # widened by 60 s each side (a slice holding a burst can start before it), every polarization; no
+            # platform: at the RAW level the catalog answers a family name (SENTINEL-1) or a list of satellites
+            # (comma-separated or repeated, in any order) with the S1A products only, and no platform with every
+            # satellite's (IW RAW products are Sentinel-1 only); each burst takes a slice of its own satellite (raw_rows)
+            widen = pd.Timedelta(seconds=60)
             raws = merge([[product.geojson() for product in asf_search.search(
-                start=(first - widen).isoformat(),
-                end=(last + widen).isoformat(),
+                start=None if startTime is None else (pd.Timestamp(startTime) - widen).isoformat(),
+                end=None if stopTime is None else (pd.Timestamp(stopTime) + widen).isoformat(),
                 flightDirection=flightDirection,
+                intersectsWith=part.wkt,
                 platform=None,
                 processingLevel='RAW',
                 polarization=None,
                 beamMode=beamMode,
-            )] for first, last in passes])
+            )] for part in split(_s1raw_aoi(geometry))])
             return raw_rows(features, raws)
         if alos1:
             return ASF._alos1_rows(features, polarization)
