@@ -15,6 +15,7 @@ import xarray as xr
 from .utils_circular import wrap_phase, circular_aggregate, coarsen_phasors, resultant_length, _std_of_R
 from .Batch import Batch
 from . import utils_unwrap2d
+from . import utils_xarray
 from typing import TYPE_CHECKING
 from .utils_dask import graph_check
 if TYPE_CHECKING:
@@ -34,7 +35,7 @@ class BatchWrap(BatchCore):
         if not wrap:
             dict.__init__(self, mapping or {})
         else:
-            # FLOAT PHASE ONLY (N81): a bool, integer or complex grid is not a phase
+            # FLOAT PHASE ONLY: a bool, integer or complex grid is not a phase
             BatchCore._require_float(mapping, 'BatchWrap wraps float phase only')
             wrapped = {k: self.wrap(v) for k, v in (mapping or {}).items()}
             dict.__init__(self, wrapped)
@@ -77,10 +78,6 @@ class BatchWrap(BatchCore):
         return wrap_phase(data)
 
     def trend2d(self, *args, **kwargs):
-        for key, ds in self.items():
-            ny, nx = ds.sizes.get('y', 3), ds.sizes.get('x', 3)
-            if min(ny, nx) < 3:
-                raise ValueError(f"trend2d() needs a burst grid of at least 3 x 3 pixels, burst '{key}' is {ny} x {nx}.")
         raise TypeError(
             "trend2d() does not support wrapped phase (BatchWrap). "
             "Use BatchComplex for complex phase fitting, or unwrap first for real polynomial fitting."
@@ -338,7 +335,7 @@ class BatchWrap(BatchCore):
         out: dict[str, xr.Dataset] = {}
         for k in self.keys():
             if isinstance(self[k], xr.DataArray):
-                # a DataArray in, a DataArray out (N81)
+                # a DataArray in, a DataArray out
                 src = self[k]
                 if not ('y' in src.dims and 'x' in src.dims):
                     out[k] = src
@@ -422,7 +419,7 @@ class BatchWrap(BatchCore):
                 f'conncomp_linksize ({conncomp_linksize}) cannot be greater than conncomp_size ({conncomp_size}). '
                 f'Components must have at least conncomp_linksize pixels for reliable offset estimation.'
             )
-        # a BatchUnit (N81), whatever the phase: a DataArray one weights every grid, a
+        # a BatchUnit, whatever the phase: a DataArray one weights every grid, a
         # Dataset one names every grid of a batch phase
         weight = BatchCore._weight(weight, self)
 
@@ -507,7 +504,7 @@ class BatchWrap(BatchCore):
         phase = self
         assert isinstance(phase, BatchWrap), 'ERROR: phase should be a BatchWrap object'
         from .BatchCore import BatchCore
-        # a BatchUnit (N81); a DataArray one weights every grid
+        # a BatchUnit; a DataArray one weights every grid
         weight = BatchCore._weight(weight, phase)
 
         # Validate lazy data
@@ -540,7 +537,7 @@ class BatchWrap(BatchCore):
             burst_idx += 1
 
             # Get data variables (typically polarization like 'VV'), with y/x dims - excludes converted attributes;
-            # a DataArray burst is its own one (N81)
+            # a DataArray burst is its own one
             grids = BatchCore._grids_of(phase_ds)
 
             unwrap_vars = {}
@@ -555,6 +552,17 @@ class BatchWrap(BatchCore):
                 if hasattr(phase_da.data, 'chunks'):
                     orig_y_chunks = phase_da.data.chunks[-2]
                     orig_x_chunks = phase_da.data.chunks[-1]
+
+                # Save non-dimension coords along pair (ref, rep, BPR) for output; read before the rechunk below, which
+                # turns every non-index coordinate into a dask array whose values would then be computed here
+                pair_coords = {}
+                n_pairs = None
+                if 'pair' in phase_da.dims:
+                    n_pairs = phase_da.sizes['pair']
+                    for k, v in phase_da.coords.items():
+                        if k != 'pair' and hasattr(v, 'dims') and v.dims == ('pair',):
+                            vals = v.values if hasattr(v, 'values') else v
+                            pair_coords[k] = ('pair', vals)
 
                 # Ensure pair dimension is chunked as 1 and spatial dims are single chunk
                 rechunk_dict = {}
@@ -573,15 +581,7 @@ class BatchWrap(BatchCore):
                     if weight_da is not None:
                         weight_da = weight_da.chunk(rechunk_dict)
 
-                # Save non-dimension coords along pair (ref, rep, BPR) for output
-                pair_coords = {}
-                n_pairs = None
                 if 'pair' in phase_da.dims:
-                    n_pairs = phase_da.sizes['pair']
-                    for k, v in phase_da.coords.items():
-                        if k != 'pair' and hasattr(v, 'dims') and v.dims == ('pair',):
-                            vals = v.values if hasattr(v, 'values') else v
-                            pair_coords[k] = ('pair', vals)
                     # Drop pair coordinate - use positional indexing only
                     if 'pair' in phase_da.indexes:
                         phase_da = phase_da.reset_index('pair', drop=True)
@@ -635,7 +635,7 @@ class BatchWrap(BatchCore):
                 conncomp_vars[var] = conncomp_da
 
             if isinstance(phase_ds, xr.DataArray):
-                # a DataArray in, a DataArray out (N81): no metadata to carry
+                # a DataArray in, a DataArray out: no metadata to carry
                 unwrap_result[key] = BatchCore._form(phase_ds, unwrap_vars)
                 conncomp_result[key] = BatchCore._form(phase_ds, conncomp_vars)
             else:
@@ -644,13 +644,14 @@ class BatchWrap(BatchCore):
                                                 attrs=phase_ds.attrs)
                 conncomp_result[key] = xr.Dataset(Stack._carry_meta(phase_ds, conncomp_vars),
                                                   attrs=phase_ds.attrs)
-            # Preserve CRS from input dataset
-            if phase_ds.rio.crs is not None:
-                unwrap_result[key].rio.write_crs(phase_ds.rio.crs, inplace=True)
-                conncomp_result[key].rio.write_crs(phase_ds.rio.crs, inplace=True)
+            # Preserve CRS from input dataset, read from its coordinates alone (BatchCore.crs)
+            crs = phase_ds.coords.to_dataset().rio.crs
+            if crs is not None:
+                unwrap_result[key] = utils_xarray.write_crs(unwrap_result[key], crs)
+                conncomp_result[key] = utils_xarray.write_crs(conncomp_result[key], crs)
 
         from .Batches import Batches
-        # the labels are integers, not units: a plain Batch (N81)
+        # the labels are integers, not units: a plain Batch
         return Batches((Batch(unwrap_result), Batch(conncomp_result)))
 
     @staticmethod
@@ -666,29 +667,27 @@ class BatchWrap(BatchCore):
 
         _batch_in = isinstance(phase, (BatchCore, Stack))
         # a Stack is read as its BatchComplex view (the same bursts, the merged per-burst Datasets): the rename and the
-        # merge below act on that view; the result is the Batch from_dataset() gives, as for any batch phase (GKB U5)
+        # merge below act on that view; the result is the Batch from_dataset() gives, as for any batch phase
         if isinstance(phase, Stack):
             phase = phase._batch_view()
-        # a BatchUnit (N81), the shared check: any other weight raised only at the solve, or not at all
+        # a BatchUnit, the shared check: any other weight raised only at the solve, or not at all
         weight = BatchCore._weight(weight, phase if _batch_in else None)
-        # A BATCH OF DATAARRAYS merges to one DataArray and splits back to DataArrays (N81),
+        # A BATCH OF DATAARRAYS merges to one DataArray and splits back to DataArrays,
         # and a DataArray weight merges as one DataArray that weights every grid: the
         # variable of the Dataset to_dataset() returns
         # rule (3): the pair (date) chunks of the bursts AS GIVEN. to_dataset() below keeps them (the merged view has the
-        # input's pair chunks), and the solve is one task per pair chunk; one chunk of many dates raises (union_check)
+        # input's pair chunks), and the solve is one task per pair chunk; one chunk of many dates warns once (union_check)
         if _batch_in:
             from .utils_dask import union_check
-            for _b in phase.values():
-                # the grids the solve reads, each with its own chunks: a Dataset's chunksizes raises when its variables
-                # differ on a dimension, which is not the single-block case (notebook_chains T1); the grid's own data
-                # (variable.chunksizes): DataArray.chunksizes reads its coordinates too and raises on the per-pair
-                # coordinates of pairs().interferogram() (dask, one chunk) against one pair per chunk (CHUNKCOORD)
-                for _g in (_b.data_vars.values() if isinstance(_b, xr.Dataset) else (_b,)):
-                    if 'y' in _g.dims and 'x' in _g.dims:
-                        _own = _g.variable.chunksizes
-                        for _dim in ('pair', 'date'):
-                            if _dim in _own:
-                                union_check(_own[_dim], 'unwrap2d')
+            # the grids the solve reads, each with its own chunks: a Dataset's chunksizes raises when its variables
+            # differ on a dimension, which is not the single-block case; the grid's own data
+            # (variable.chunksizes): DataArray.chunksizes reads its coordinates too and raises on the per-pair
+            # coordinates of pairs().interferogram() (dask, one chunk) against one pair per chunk
+            any(union_check(_g.variable.chunksizes[_dim], 'unwrap2d')
+                for _b in phase.values()
+                for _g in (_b.data_vars.values() if isinstance(_b, xr.Dataset) else (_b,))
+                if 'y' in _g.dims and 'x' in _g.dims
+                for _dim in ('pair', 'date') if _dim in _g.variable.chunksizes)
         _first = next(iter(phase.values()), None) if _batch_in else None
         _name = _first.name if isinstance(_first, xr.DataArray) else None
         # an unnamed phase is named for the merge only, as an unnamed weight is: to_dataset()
@@ -721,7 +720,7 @@ class BatchWrap(BatchCore):
             # THE GRIDS ONLY into the solve: from_dataset() below gives each burst its own metadata back.
             # The merged metadata went through the solve and came back in place of the burst's own
             def _grids(ds_):
-                # a merged DataArray is its own one grid (N81)
+                # a merged DataArray is its own one grid
                 if isinstance(ds_, xr.DataArray):
                     return ds_
                 return ds_[[v for v in ds_.data_vars if 'y' in ds_[v].dims and 'x' in ds_[v].dims]]
@@ -773,12 +772,19 @@ class BatchWrap(BatchCore):
         for var, phase_da in grids.items():
             weight_da = BatchCore._weight_of(weight_ds, var)
             lead = 'pair' in phase_da.dims
-            # a SECONDARY weight (GMT U3): its pair (date) chunks must be the phase's, or one line raises (as the phase's date
-            # chunks raise in union_check); its (y, x) chunks go to the phase's, one WARNING per call (align_secondary)
+            # a SECONDARY weight: its pair (date) chunks must be the phase's, or one line raises (the phase's own
+            # date chunks are checked by union_check); its (y, x) chunks go to the phase's, one WARNING per call (align_secondary)
             w_data = None
             if weight_da is not None:
+                # the weight goes to the phase's (y, x) chunks below, which needs the phase's grid: a weight of
+                # another grid (a batch without some of the phase's bursts merges to a smaller one) refuses here
+                p_yx = (phase_da.sizes['y'], phase_da.sizes['x'])
+                w_yx = (weight_da.sizes.get('y'), weight_da.sizes.get('x'))
+                if w_yx != p_yx:
+                    raise ValueError(f"ERROR: unwrap2d(): the weight covers a {w_yx[0]} x {w_yx[1]} grid, the phase a "
+                                     f"{p_yx[0]} x {p_yx[1]} grid. Give the weight on the phase's grid (every burst).")
                 for dim in ('pair', 'date'):
-                    # the grids' own chunks (variable.chunksizes), not their coordinates' (CHUNKCOORD)
+                    # the grids' own chunks (variable.chunksizes), not their coordinates'
                     p_ch, w_ch = phase_da.variable.chunksizes.get(dim), weight_da.variable.chunksizes.get(dim)
                     if p_ch is not None and w_ch is not None and p_ch != w_ch:
                         raise ValueError(f"unwrap2d(union=True): the weight's {dim} chunks {w_ch} differ from the phase's "
@@ -818,9 +824,11 @@ class BatchWrap(BatchCore):
         else:
             unwrap_obj = xr.Dataset(Stack._carry_meta(phase_ds, unwrap_vars), attrs=phase_ds.attrs)
             conncomp_obj = xr.Dataset(Stack._carry_meta(phase_ds, conncomp_vars), attrs=phase_ds.attrs)
-        if phase_ds.rio.crs is not None:
-            unwrap_obj.rio.write_crs(phase_ds.rio.crs, inplace=True)
-            conncomp_obj.rio.write_crs(phase_ds.rio.crs, inplace=True)
+        # the CRS read from the input's coordinates alone (BatchCore.crs)
+        crs = phase_ds.coords.to_dataset().rio.crs
+        if crs is not None:
+            unwrap_obj = utils_xarray.write_crs(unwrap_obj, crs)
+            conncomp_obj = utils_xarray.write_crs(conncomp_obj, crs)
         merged = [unwrap_obj, conncomp_obj] if conncomp else [unwrap_obj]
 
         if not _batch_in:

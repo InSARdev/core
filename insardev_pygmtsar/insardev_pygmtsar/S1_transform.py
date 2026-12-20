@@ -550,13 +550,16 @@ class S1_transform(S1_align):
             (insardev_toolkit.utils_grid.normalize_bbox), and the footprints are compared with it in that frame.
             A burst with no valid output cell in the bbox (its output grid does not meet it, or its radar data is NaN there) is
             skipped with a NOTE. Raises ValueError if it overlaps no burst, or if no burst is left with a valid output cell.
+            Without a bbox the output grid extends 100 cells beyond the burst footprint (insardev_ecef extends it 250 m),
+            so the grids of the two preprocessors differ in extent on the same lattice.
         overwrite : bool, optional
             Overwrite existing results and process all bursts. Default True (it was False before): a completed
             target is removed and processed again, with a NOTE; overwrite=False keeps the completed target.
         append : bool, optional
             Append new burstID processed with the same parameters to the existing results. Requires overwrite=True: the
-            existing target is kept and extended (the consolidated zarr.json is written again). With overwrite=False an
-            existing target is never modified and the call skips it, with or without append.
+            existing target is kept and extended (the consolidated zarr.json is written again). A complete burst is kept as
+            it is: the dates of its scan that it does not hold are not added, with a NOTE naming them. With overwrite=False
+            an existing target is never modified and the call skips it, with or without append.
         n_jobs : int, optional
             The number of jobs to run in parallel, for every internal step: the burst or date workers and the
             geocoding and alignment (satellite_llt2rat) workers, which share it inside a burst or date worker
@@ -608,7 +611,7 @@ class S1_transform(S1_align):
 
             # Control library threading to prevent over-subscription
             # Must be set BEFORE workers spawn (loky inherits env from parent process)
-            # and put back when the transform ends, also on an error (N156)
+            # and put back when the transform ends, also on an error
             thread_vars = ['OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
                            'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS']
             thread_vars_before = {var: os.environ.get(var) for var in thread_vars}
@@ -688,9 +691,18 @@ class S1_transform(S1_align):
                 if os.path.exists(target):
                     if not exists(metafile, again='run the processing'):
                         print(f'NOTE: target processing is not completed before. Continuing...')
-                    for burst_refs, _ in refreps:
-                        exists(os.path.join(target, self.fullBurstId(burst_refs[0][-1]), 'zarr.json'),
-                               again='run the processing')
+                    for burst_refs, burst_reps in refreps:
+                        burst_dir = os.path.join(target, self.fullBurstId(burst_refs[0][-1]))
+                        if not exists(os.path.join(burst_dir, 'zarr.json'), again='run the processing'):
+                            continue
+                        # a complete burst is kept as it is (append adds burst IDs): the dates of its scan without a
+                        # store of their own in it are not added, and are named
+                        new_dates = sorted({str(self.get_record(item[-1]).startTime.iloc[0].date())
+                                            for item in burst_refs + burst_reps
+                                            if not os.path.isdir(os.path.join(burst_dir, item[-1]))})
+                        if new_dates:
+                            print(f'NOTE: {self.fullBurstId(burst_refs[0][-1])} is complete and kept as it is (append adds '
+                                  f'burst IDs): the dates of its scan not in it are not added: {", ".join(new_dates)}.')
                 # remove the consolidated metadata file when appending
                 if os.path.exists(metafile):
                     os.remove(metafile)

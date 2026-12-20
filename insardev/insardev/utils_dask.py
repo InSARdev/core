@@ -376,7 +376,7 @@ def _find_optimal_chunk_pair(
     input_aspect = max(y_size / x_size, x_size / y_size)
     max_aspect = max(4, min(input_aspect, 16))
 
-    # THE BUDGET COMES FIRST (N148). A chunk within 80-120 % of the budget wins over any uniform one below it: the last
+    # THE BUDGET COMES FIRST. A chunk within 80-120 % of the budget wins over any uniform one below it: the last
     # chunk of a dimension may be partial, as no size divides a prime evenly and the uniform choice then fell to the 64-px
     # floor, 25 times below the budget. Among the chunks within the budget window the score decides (uniformity,
     # counts, shape); when the aspect limit leaves none, the limit goes: the budget is the contract, the shape is a taste.
@@ -742,7 +742,7 @@ def _wait_recorded(cluster, names, bound):
 
 def _replace_workers(client, cluster, bound, wait_for_workers):
     """
-    Variant V1: the spec entries of the registered workers are replaced by the same number of entries with fresh string names and
+    The spec entries of the registered workers are replaced by the same number of entries with fresh string names and
     the cluster is scaled to them. An entry of a worker the scheduler has lost is dropped: a restart restarts the registered workers
     only, as Client.restart does. SpecCluster closes the old workers (and deletes them) before it opens the new ones, in one pass.
     The retired integer names are never allocated again: SpecCluster allocates integer names from _i (deploy/spec.py 541-565), which
@@ -792,7 +792,7 @@ def _missing_private_names():
 
 def install_safe_restart():
     """
-    Replace the workers of a SpecCluster on restart instead of restarting them under their names (BUGS N194; GRS6 variant V1, C5).
+    Replace the workers of a SpecCluster on restart instead of restarting them under their names.
 
     When the client has a SpecCluster in this process and every registered worker is one of the cluster's workers (_managed_by), the wrapper:
       1. releases the keys and clears the task state on the scheduler (the body of Scheduler.restart before restart_workers);
@@ -870,18 +870,24 @@ def overlap_check(result, source, name, window, halo):
 
 def union_check(chunks, who):
     """Rule (3) of the union drivers: a union=True function runs one task per input date chunk, so a date axis that is
-    ONE chunk of more than one date would make one task join every date of every burst: that case raises one line.
-    One date is one chunk in every layout, so it never raises. `chunks` is the date chunk sizes of the input, `who` the
-    public name of the function.
+    ONE chunk of more than one date makes one task join every date of the burst. The result does not depend on the
+    chunking, only the memory and the parallelism of that task do: the case prints one WARNING line naming that cost and
+    returns True, and the computation proceeds. One date is one chunk in every layout, so it never warns. `chunks` is the
+    date chunk sizes of the input, `who` the public name of the function. The callers stop at the first True, so a call
+    prints the line once.
 
     Examples
     --------
-    >>> union_check((10, 10), 'trend2d')  # two date chunks: no raise
-    >>> union_check((1,), 'unwrap2d')  # one date: no raise
+    >>> union_check((10, 10), 'trend2d')  # two date chunks: no warning
+    False
+    >>> union_check((1,), 'unwrap2d')  # one date: no warning
+    False
     """
     if len(chunks) == 1 and chunks[0] > 1:
-        raise ValueError(f"{who}(union=True): the date axis is one chunk, so one task would join all {chunks[0]} "
-                         f"dates of every burst -- chunk the stack by date, one or more dates per chunk.")
+        print(f"WARNING: {who}(union=True): the date axis is one chunk, so one task joins all {chunks[0]} dates of "
+              f"the burst; chunk the stack by date to spread it over the workers.", flush=True)
+        return True
+    return False
 
 
 def coarsen_chunks(blocks, window):
@@ -1009,7 +1015,7 @@ def graph_check(name, result, source):
 
 
 # ----------------------------------------------------------------------------
-# Inputs of a multi-input function (GMT U2, user ruling 2026-11-02). The PRIMARY inputs (the data: every polarisation)
+# Inputs of a multi-input function. The PRIMARY inputs (the data: every polarisation)
 # set the output's chunks and are never rechunked. A SECONDARY input (a weight, a phase to remove, a covariate) takes the
 # primary's (y, x) chunks, rechunked with one WARNING per call; other date chunks of a secondary raise one line.
 

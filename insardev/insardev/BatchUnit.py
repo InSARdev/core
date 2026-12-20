@@ -26,7 +26,7 @@ class BatchUnit(BatchCore):
         from .Stack import Stack
         if isinstance(mapping, (Stack, BatchWrap, BatchComplex)):
             raise ValueError(f'ERROR: BatchUnit does not support Stack, BatchWrap or BatchComplex objects.')
-        # FLOAT UNITS ONLY (N81): a bool, integer or complex grid is not a unit
+        # FLOAT UNITS ONLY: a bool, integer or complex grid is not a unit
         BatchCore._require_float(mapping, 'BatchUnit holds float units only')
         dict.__init__(self, mapping or {})
 

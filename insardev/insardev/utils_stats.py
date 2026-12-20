@@ -75,7 +75,7 @@ def rmse_pairs_block(obs, sol, weight=None, *, mode):
 
 def _align_yx(named, moved):
     """The dask operands on the chunks of the first dask one (the primary: the observed). A secondary is put on them by
-    utils_dask.align_secondary (GMT U3): its (y, x) chunks are rechunked (name appended to `moved`, one WARNING per call in
+    utils_dask.align_secondary: its (y, x) chunks are rechunked (name appended to `moved`, one WARNING per call in
     BatchCore.rmse); its pair chunks must equal the primary's, else one line RAISES. None when no operand is dask; numpy
     operands are returned as they are."""
     import dask.array as da
@@ -94,7 +94,7 @@ def _align_yx(named, moved):
 
 
 def align_da(primary, secondary, name, moved):
-    """An xarray secondary of the date-based rmse branch on the primary's (y, x) chunks (GMT U3, utils_dask.align_secondary):
+    """An xarray secondary of the date-based rmse branch on the primary's (y, x) chunks (utils_dask.align_secondary):
     the secondary is transposed to the primary's dims order. Its temporal chunks are compared only when it has the primary's
     temporal dim (pair or date) and must equal them, else one line RAISES; a secondary with another temporal dim (the date-based
     solution, read by sel per pair) keeps its own. `name` is appended to `moved` when it is rechunked. Numpy or a grid-less
@@ -151,7 +151,7 @@ def rmse_pairs(obs, sol, weight=None, *, mode, moved=None):
 
 def rmse_velocity(obs, vel, weight=None, *, dt, circular, moved=None):
     """RMSE of pairs against vel * dt (years per pair) in ONE blockwise task per (y, x) chunk (rmse_block). The observed, the
-    weight and the velocity are put on the observed's chunks (_align_yx: other (y, x) chunks are rechunked, GMT U3; other pair
+    weight and the velocity are put on the observed's chunks (_align_yx: other (y, x) chunks are rechunked; other pair
     chunks of the weight RAISE one line)."""
     import dask.array as da
     import functools

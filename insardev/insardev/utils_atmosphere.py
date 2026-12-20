@@ -9,8 +9,8 @@
 # Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
 # ----------------------------------------------------------------------------
 """The atmosphere phase of one data block, pixelwise. burst_constants, once per burst: the geometry, the CRS and the shell flags (and
-the height rows of the burst's ele range for a one-off call of cut_block). block_tables, once per chunk at the graph build: the
-height rows hs (HS_STEP of the kind, absolute multiples, one row beyond each end of the chunk's ele range) and the second-order least-squares
+the height rows of the burst's ele range). block_tables, once per chunk at the graph build: the
+height rows hs of the burst constants (HS_STEP of the kind, absolute multiples, one row beyond each end of the burst's ele range) and the second-order least-squares
 polynomials, per row, in (x - x_c, y - y_c) about the absolute 10 km centres the chunk's pixels
 need (a 3 x 3 stencil at +-100 m) of the incidence and, with a shell, of the ionosphere's pierce latitude, pierce longitude and
 effective incidence (the look azimuth enters through them only). cut_block, per chunk: each pixel's lat/lon, bilinear on the absolute geometry lattice
@@ -249,7 +249,7 @@ def _rows(heights, hstep):
 
 def burst_constants(geo, crs, heights, shell=None, geocentric=True, centre=None):
     """The constants of one burst, computed once per burst: the height rows hs (every HS_STEP of the kind, one row beyond each end of the
-    ele range; cut_block's default), the geometry, the CRS, the shell flags and the longitude of the burst centre (the seam rule:
+    ele range; block_tables' default), the geometry, the CRS, the shell flags and the longitude of the burst centre (the seam rule:
     cut_block unwraps the nodes' longitudes about it). The polynomials of the absolute centres are computed per chunk
     (block_tables).
 
@@ -279,13 +279,15 @@ def burst_constants(geo, crs, heights, shell=None, geocentric=True, centre=None)
 def block_tables(ycoord, xcoord, const, heights=None):
     """The polynomial tables of a block, which depend on its geometry and height range only (no date): the height rows of the
     range and the absolute centres its pixels need, the multiples of cell nearest the block's own ranges (_centres). The Stack
-    builds them once per chunk at the graph build, for the chunk's own ele range; every date of the chunk reads them.
+    builds them once per chunk at the graph build on the rows of the burst constants; every date of the chunk reads them. The
+    rows sit at absolute multiples of the spacing, so a pixel inside the rows takes the same rows and values whatever range they
+    span.
 
     Parameters
     ----------
     ycoord, xcoord : numpy.ndarray - The block's pixel row and column coordinates, map units.
     const : dict - The burst constants (burst_constants).
-    heights : tuple of float or None - (lo, hi): the block's ele range, metres; None: the rows of the burst constants.
+    heights : tuple of float or None - (lo, hi): the heights the rows span, metres; None: the rows of the burst constants.
 
     Returns
     -------
@@ -305,27 +307,6 @@ def block_tables(ycoord, xcoord, const, heights=None):
     kx = np.arange(int(np.rint(xcoord.min() / cell)), int(np.rint(xcoord.max() / cell)) + 1)
     ky = np.arange(int(np.rint(ycoord.min() / cell)), int(np.rint(ycoord.max() / cell)) + 1)
     return dict(hs=hs, hstep=hstep, kx0=int(kx[0]), ky0=int(ky[0]), cell=cell, step=step, **_centres(const, hs, kx, ky, cell, step))
-
-
-def ele_range(ele):
-    """The range (lo, hi) of the finite heights of a block, metres; (0.0, 0.0) for a block without any (its phase is NaN).
-
-    Parameters
-    ----------
-    ele : numpy.ndarray - The block's pixel heights.
-
-    Returns
-    -------
-    tuple of float - (lo, hi).
-
-    Examples
-    --------
-    >>> ele_range(np.array([[1.0, np.nan], [4.0, 2.0]]))
-    (1.0, 4.0)
-    """
-    a = np.asarray(ele, np.float64)
-    a = a[np.isfinite(a)]
-    return (0.0, 0.0) if a.size == 0 else (float(a.min()), float(a.max()))
 
 
 def cut_block(ycoord, xcoord, const, node_lat, node_lon, tables=None):

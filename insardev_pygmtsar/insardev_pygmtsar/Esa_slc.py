@@ -37,7 +37,7 @@ class Esa_slc(Satellite):
         azimuth spectrum), 'doppler_bandwidth' the processed azimuth (Doppler) bandwidth of the focused product in Hz (the MAIN
         PROCESSING PARAMS ADS, utils_esa.esa_azimuth_bandwidth; the range bandwidth is 'frequency'), and the geometry the footprint of the crop's GEOLOCATION GRID tie points (utils_esa.esa_footprint).
         The column 'mission' is the record's own, from the file: ENVISAT (.N1), ERS-1 (.E1) or ERS-2 (.E2), so one ERS group
-        holds both satellites. The ERS-2 records from 2001-01-15 (the gyroscope failures, decision D-E) are accepted and
+        holds both satellites. The ERS-2 records from 2001-01-15 (the gyroscope failures) are accepted and
         counted in one WARNING line: their Doppler centroid is large and their alignment to other dates may fail.
 
         Parameters
@@ -124,7 +124,7 @@ class Esa_slc(Satellite):
             .set_index(['sceneId', 'polarization', 'scene'])
 
         print(f'NOTE: Loaded {len(df)} {self._label} records.')
-        # the ERS-2 records from the gyroscope failures (decision D-E): accepted, counted once per scan
+        # the ERS-2 records from the gyroscope failures: accepted, counted once per scan
         gyro = (df.mission == 'ERS-2') & (df.startTime >= pd.Timestamp('2001-01-15'))
         if gyro.any():
             print(f'WARNING: ERS-2 dates from 2001-01-15 (gyroscope failures): {int(gyro.sum())} of {len(df)} records; '

@@ -11,8 +11,7 @@
 Envisat-format SLC products: Envisat ASAR Image Mode (.N1, collection ASA_IMS_1P) and ERS-1 / ERS-2 (.E1 / .E2, collection
 SAR_IMS_1P, the same format). The product header, the line window of an AOI and the crop file.
 
-The layout (ESA PO-RS-MDA-GS-2009; the same in every delivered product measured,
-session/patches/esa_alos1/reports/U2a_report_r3.md Q4 and U2bO_report.md 5.2):
+The layout (ESA PO-RS-MDA-GS-2009; the same in every delivered product measured):
 
 - MPH: MPH_SIZE (1247) ASCII bytes of ``KEY=value`` lines (TOT_SIZE, SPH_SIZE, NUM_DSD, DSD_SIZE, NUM_DATA_SETS, ...).
 - SPH: SPH_SIZE bytes: ASCII ``KEY=value`` lines (FIRST_LINE_TIME, LAST_LINE_TIME, LINE_LENGTH, ...), then NUM_DSD data
@@ -30,7 +29,7 @@ are big-endian. The field offsets of the MAIN PROCESSING PARAMS and GEOLOCATION 
 dictionary (ASAR_Main_ADSR, ASAR_Geo_Grid_ADSR) bundled in GMTSAR (preproc/ENVI_preproc/ENVI_SLC_decode/epr_api-2.3).
 
 The crop file (``crop``; ``crop_header`` and ``crop_orbit`` give its parts) is the product's lines i..j with the header rewritten for them and the precise orbit embedded,
-the layout U2a Q4 measured (option a: the GEOLOCATION GRID kept unchanged, its records refer to the lines of the full
+the layout measured (the GEOLOCATION GRID kept unchanged, its records refer to the lines of the full
 product):
 
 - MPH: TOT_SIZE, SPH_SIZE (+ DSD_SIZE), NUM_DSD (+ 1) and NUM_DATA_SETS (+ 1) rewritten; PRODUCT and all other fields kept.
@@ -47,17 +46,16 @@ product):
 
 The functions are pure: no network and no file access.
 
-Facts for a future switch of reader (2026-11-23; the reports are in session/patches/esa_alos1/reports):
-- The crop layout above (U2a_report_r3.md Q4, option a): the header rewrite, MDS1 unchanged, and the 19th DSD 'PRECISE ORBIT
+Facts for a future switch of reader (2026-11-23):
+- The crop layout above: the header rewrite, MDS1 unchanged, and the 19th DSD 'PRECISE ORBIT
   STATE VECTORS' with its dataset after MDS1.
 - GMTSAR's envi_slc_decode (a local clang build) read our crops correctly: Envisat, ERS-1 and ERS-2 crops of 2,048 lines (the
   Envisat SLC equal to the original's rows 14336..16383, the LED identical, the ERS SLCs equal to the records decoded
-  independently; the 19th DSD breaks neither envi_slc_decode nor EPR; U2bD1_verify.md 5, U2bD1_round2_report.md), and a live
-  Envisat crop of 2,048 lines whose SLC equals the crop's records (U2b-D2 round 1, m5_gmtsar_live.json). No test depends on
+  independently; the 19th DSD breaks neither envi_slc_decode nor EPR), and a live
+  Envisat crop of 2,048 lines whose SLC equals the crop's records. No test depends on
   GMTSAR.
 - The products this module reads are those ESA serves for archive record IDs (ASAR/7.00); the 2023 versions (ASAR/6.03, 6.05)
-  have the same layout: the two versions of one scene have identical line times, range windows and sample counts
-  (U2a_report_r3.md Q3).
+  have the same layout: the two versions of one scene have identical line times, range windows and sample counts.
 """
 import re
 
@@ -518,12 +516,13 @@ def product_image(header):
             'prf': 1.0 / main['line_time_interval'], 'near_range': 0.5 * _C * main['near_range_time'], 'date': str(day)}
 
 
-def bbox_extent(orbit, image, sampling_rate, bbox, heights=(-500.0, 9000.0), clip=True):
+def bbox_extent(orbit, image, sampling_rate, bbox, heights=(-500.0, 9000.0), clip=True, doppler=None):
     """
-    The extent of a bbox on a product's zero-Doppler geometry: the lines and the range samples it spans.
+    The extent of a bbox on a product's geometry, zero Doppler or the image's Doppler centroid: the lines and the range
+    samples it spans.
 
     The bbox is mapped as ``utils_alos2_orbit.bbox_window`` maps it: its outline (each side sampled at 33 points, 128
-    points closed, ``utils_alos2_orbit._outline``) by ``geo2rdr`` at zero Doppler on 20 height layers between
+    points closed, ``utils_alos2_orbit._outline``) by ``geo2rdr`` (with ``doppler``) on 20 height layers between
     ``heights`` into (range sample, line) of the image. Per layer the polygon, intersected with the image frame when
     ``clip``, gives the height of its bounds in lines and their width in range samples; the extent is the largest of each
     over the layers. The bbox is taken in any spelling across 180 degrees and normalized first
@@ -545,6 +544,9 @@ def bbox_extent(orbit, image, sampling_rate, bbox, heights=(-500.0, 9000.0), cli
     clip : bool, optional
         True (default): the part of the bbox inside the image frame (0..pixels, 0..lines); False: the bbox's own extent,
         wherever it lies.
+    doppler : tuple of float or None, optional
+        ``(constant, slope, wavelength)`` of the image's Doppler centroid, as ``geo2rdr`` takes it. None (default): zero
+        Doppler.
 
     Returns
     -------
@@ -571,7 +573,7 @@ def bbox_extent(orbit, image, sampling_rate, bbox, heights=(-500.0, 9000.0), cli
     frame = box(0, 0, pixels, lines)
     height_lines, width_samples = 0.0, 0.0
     for height in np.linspace(heights[0], heights[1], 20):
-        t, slant_range = geo2rdr(orbit, lon, lat, height, middle)
+        t, slant_range = geo2rdr(orbit, lon, lat, height, middle, doppler)
         x = (slant_range - float(image['near_range'])) / spacing
         y = (t - time0) * prf
         if clip:
@@ -978,7 +980,7 @@ def crop_orbit(orbit):
 def crop(head, lines, i, j, orbit):
     """
     The bytes of the crop file of a product's lines i..j, with the precise orbit embedded (the layout in the module
-    docstring: U2a Q4, option a): ``crop_header``, the records, ``crop_orbit``. It holds the whole crop in memory;
+    docstring): ``crop_header``, the records, ``crop_orbit``. It holds the whole crop in memory;
     ESA.download writes the same bytes with the records streamed to the file.
 
     Parameters

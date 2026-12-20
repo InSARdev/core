@@ -121,8 +121,7 @@ def _redacted(error):
 class _ASFSession(requests.Session):
     """Authenticated session for ASF/Earthdata downloads.
 
-    Handles OAuth2 authentication to NASA Earthdata Login (EDL).
-    Uses the same auth flow as the original asf_search library.
+    Handles the NASA Earthdata Login (EDL) of an account as the asf_search library does (ASFSession.auth_with_creds).
     """
 
     def __init__(self):
@@ -133,6 +132,14 @@ class _ASFSession(requests.Session):
 
     def auth_with_creds(self, username, password):
         """Authenticate with Earthdata Login credentials.
+
+        As asf_search: the account's bearer token is asked of the Earthdata user API with basic auth (POST
+        https://urs.earthdata.nasa.gov/api/users/find_or_create_token, the token of the answer's access_token), then the
+        Earthdata authorize call of ASF's client with basic auth (GET https://urs.earthdata.nasa.gov/oauth/authorize,
+        redirected to the ASF auth host cumulus.asf.alaska.edu) sets the asf-urs cookie in the session; the session then
+        sends the token as its Authorization header (Bearer) and no basic auth. When either request fails, or the
+        token or the cookie is missing from its answer, basic auth is used, with one WARNING line naming the request and
+        what it returned (one per URL and error type in a process); the account values are never printed.
 
         Parameters
         ----------
@@ -145,37 +152,39 @@ class _ASFSession(requests.Session):
         -------
         _ASFSession
             Self, for method chaining.
+
+        Examples
+        --------
+        >>> session = _ASFSession().auth_with_creds('user', 'password')
         """
         self._username = username
         self._password = password
 
-        # Earthdata OAuth2 token endpoint
-        token_url = f'https://{_EDL_HOST}/oauth/token'
-
-        # Get bearer token using client credentials
-        # This is how asf_search authenticates
+        token_url = f'https://{_EDL_HOST}/api/users/find_or_create_token'
+        authorize_url = (f'https://{_EDL_HOST}/oauth/authorize?splash=false&client_id={_EDL_CLIENT_ID}'
+                         f'&response_type=code&redirect_uri=https://{_ASF_AUTH_HOST}/login')
         from .HTTP import send, returned
+        url = token_url
         try:
             # (connect, read) timeouts, as the other toolkit requests (HTTP.fetch)
-            response = send(
-                self.post,
-                token_url,
-                data={'grant_type': 'client_credentials'},
-                auth=(self._username, self._password),
-                headers={'Content-Type': 'application/x-www-form-urlencoded'},
-                timeout=(10, 300)
-            )
-            token = response.json().get('access_token') if response.status_code == 200 else None
+            response = send(self.post, token_url, auth=(self._username, self._password), timeout=(10, 300))
+            token = response.json().get('access_token')
             if token:
-                self.headers['Authorization'] = f"Bearer {token}"
-                self._authenticated = True
-                return self
-            key, failure = (token_url, None), f'{token_url}: no access token in the answer'
+                url = authorize_url
+                # the asf-urs cookie of ASF's auth host, through the authorize redirect
+                send(self.get, authorize_url, auth=(self._username, self._password), timeout=(10, 300))
+                if any(name in self.cookies.get_dict() for name in _AUTH_COOKIES):
+                    self.headers['Authorization'] = f"Bearer {token}"
+                    self._authenticated = True
+                    return self
+                key, failure = (authorize_url, None), f'{authorize_url}: no asf-urs cookie in the answer'
+            else:
+                key, failure = (token_url, None), f'{token_url}: no access token in the answer'
         except Exception as e:
             # an HTTP error names the URL and what the server returned (HTTP.send); an error with no answer gives
             # its short reason, as its full text holds object addresses that differ for every session
-            key = (token_url, type(e))
-            failure = str(e) if returned(e) else f'{token_url}: {_short_reason(e)}'
+            key = (url, type(e))
+            failure = str(e) if returned(e) else f'{url}: {_short_reason(e)}'
 
         # Fallback: use basic auth (works for many ASF endpoints); one WARNING per URL and error type in a process
         if key not in _TOKEN_WARNED:
@@ -596,7 +605,7 @@ _NISAR_CACHE_PROXY = 'https://nisar-cache-asf.insar.dev'
 _NISAR_HEAD_BYTES = 64 * 1024 * 1024
 # The first request of a NISAR raw (RRSD) granule's metadata (16 MiB, _NisarRemoteFile(..., head=...)): the superblock and most
 # of the structure; utils_nisar.metadata_walk then fetches the rest of the structure block by block (download_raw). Measured on
-# the RRSD granule NISAR_L0_PR_RRSD_009_019_A_156S_20251229T120500_20251229T121145_P05023_F_J_001 (RAWDL W4, 2026-12-17): its
+# the RRSD granule NISAR_L0_PR_RRSD_009_019_A_156S_20251229T120500_20251229T121145_P05023_F_J_001 (2026-12-17): its
 # first 16 MiB hold 3,243 of its 4,462 structure blocks; 64 MiB would add 31 more
 _NISAR_RAW_HEAD_BYTES = 16 * 1024 * 1024
 # The page of every further metadata read of a NISAR granule (16 MiB, _NisarRemoteFile): the structure past the head
@@ -618,14 +627,17 @@ _NISAR_MIN_CROP_KM = 20
 # The ALOS-2 line window of a bbox is rounded outward to multiples of this many image lines: a margin for the
 # resampling and for the shifts between dates, as the 512 x 512 chunks of a NISAR crop give
 _ALOS2_LINE_BLOCK = 512
+# The smallest part of a bbox an ALOS-2 subswath or an ALOS-1 image must hold to be stored, in lines and in range
+# samples (as ESA.download's): a smaller block is practically an empty crop and cannot be processed
+_MIN_CROP_PIXELS = 512
 # The largest block of ALOS-2 image records read and written at once (64 MiB), below the proxy's 128 MB per range
 _ALOS2_BLOCK_BYTES = 64 * 1024 * 1024
 # The parallel ALOS-1 products and ALOS-2 granules for n_jobs=None, each read by one reader (one block after another):
-# the user's default of 2026-12-04, as NISAR's 4; capped at two per CPU (HTTP.download_jobs)
+# 4, as NISAR's; capped at two per CPU (HTTP.download_jobs)
 _ALOS_JOBS = 4
 # The ALOS-2 ScanSAR subswath footprints in the catalog polygon of a scene (ASF.search: the catalog holds one polygon per
-# scene, none per subswath), measured against JAXA's line coordinates: session/patches/alos2/PLAN.md, U0 and its
-# 2026-11-20 extension (23 right- and 18 left-looking scenes). Lengths in km, in the tangent plane at the scene centre.
+# scene, none per subswath), measured against JAXA's line coordinates of 23 right- and 18 left-looking scenes. Lengths in
+# km, in the tangent plane at the scene centre.
 _ALOS2_FOOTPRINT = {
     # a catalog polygon is a scene outline when its 4 sides and 4 angles lie in these ranges (measured: 351-370 km and
     # 89.5-90.5 degrees; the broken ones, near the South Pole, have sides of 9-506 km and angles of 44-167 degrees)
@@ -1828,11 +1840,15 @@ class ASF(progressbar_joblib):
             of the subswath that the bbox reaches at any height from -500 to 9000 m (all range pixels), from the
             orbit of the leader file, rounded outward to multiples of 512 lines (a margin for the resampling and the
             shifts between dates; the image's last line ends the last block). A listed subswath that the bbox does
-            not reach gets a WARNING and nothing is stored for it (no folder, no file). The same 20 km minimum and
-            checks apply.
-            ALOS-1: the same as ALOS-2, for the whole product image. An ALOS-1 raw (L1.0) frame keeps the lines that
+            not reach gets a WARNING and nothing is stored for it (no folder, no file). A subswath that holds less than
+            512 lines or 512 range samples of the bbox (the part of the bbox inside the image on the orbit of the
+            leader file, utils_envisat.bbox_extent; ESA.download's minimum) is not stored either, with one WARNING
+            naming both counts: a smaller block is practically an empty crop. The same 20 km minimum and checks apply.
+            ALOS-1: the same as ALOS-2, for the whole product image (the part of the bbox it holds at the image's
+            Doppler centroid). An ALOS-1 raw (L1.0) frame keeps the lines that
             hold every echo of the transform's grid: its beam-centre lines widened on each side by half the synthetic
-            aperture (utils_alos2_orbit.raw_window), rounded outward to multiples of 512 lines.
+            aperture (utils_alos2_orbit.raw_window), rounded outward to multiples of 512 lines; the part of the bbox it
+            holds is taken at its beam-centre Doppler and its line rate, on its lines and echo samples.
             NISAR RRSD: the pulses and columns that hold the echoes of the bbox (utils_nisar.raw_window at the Doppler
             centroid of the RSLC frame, widened by half the synthetic aperture) inside those of the frame, rounded
             outward to the echo cube's chunks; a bbox whose echoes miss the frame's raises ValueError ('Bbox ... does
@@ -5274,8 +5290,10 @@ class ASF(progressbar_joblib):
             footprint, so the prefixes of the window's first and last lines are read (JAXA's lon/lat of their first,
             mid and last pixel) and, when their span reaches another UTM zone or hemisphere, the window is computed
             again over the grids of all those zones (once; a zone still outside raises RuntimeError): ASF._crop_window,
-            zero Doppler. A subswath the bbox does not reach gets a WARNING and nothing is stored. None stores the whole
-            subswath.
+            zero Doppler. A subswath the bbox does not reach gets a WARNING and nothing is stored. A subswath that
+            holds less than _MIN_CROP_PIXELS (512) lines or range samples of the bbox (utils_envisat.bbox_extent of the
+            bbox, clipped to the image) gets a WARNING naming both counts and nothing is stored (the window's records
+            are not read, no folder). None stores the whole subswath.
         n_jobs : int or None
             Parallel granule downloads, at most two per CPU this process may use (HTTP.download_jobs); None uses 4
             (_ALOS_JOBS); 1 or debug=True downloads them one after another in this process. Each granule, with its
@@ -5330,6 +5348,7 @@ class ASF(progressbar_joblib):
         from .utils_files import exists
         from .utils_alos2_orbit import led_orbit, led_sampling_rate
         from .utils_alos2_ceos import image_info, write_crop, DESCRIPTOR, PREFIX
+        from .utils_envisat import bbox_extent
 
         # the subswaths of each granule, in the order of the IDs
         granules = {}
@@ -5400,6 +5419,14 @@ class ASF(progressbar_joblib):
                         continue
                     if debug:
                         print(f"{subswath_id}: the grid of the bbox in EPSG {sorted(epsgs)}")
+                    # the part of the bbox the subswath holds (utils_envisat.bbox_extent, clipped to the image): a
+                    # smaller one is practically an empty crop, and nothing of the subswath is stored
+                    held = bbox_extent(orbit, image, sampling_rate, bbox)
+                    if min(held) < _MIN_CROP_PIXELS:
+                        print(f"WARNING: ALOS-2 subswath {subswath_id} is not stored: it holds {held[0]} lines and "
+                              f"{held[1]} range samples of the bbox, under the minimum {_MIN_CROP_PIXELS} x "
+                              f"{_MIN_CROP_PIXELS}.")
+                        continue
                 else:
                     window = (0, image['lines'])
                 start, end = window
@@ -5566,7 +5593,11 @@ class ASF(progressbar_joblib):
             to _ALOS2_LINE_BLOCK lines and clipped to the frame, so a PRF change inside the frame moves no line; the
             other polarizations take the same lines, and so does a resumed download: the lines of an image of the
             product already stored (utils_alos2_ceos.crop_lines). A product it does not reach gets a WARNING and
-            nothing is stored (no folder is created). None stores the whole image.
+            nothing is stored (no folder is created). A product whose image holds less than _MIN_CROP_PIXELS (512)
+            lines or range samples of the bbox (utils_envisat.bbox_extent of the bbox clipped to the image, at the
+            Doppler centroid of the LED; of a raw frame at its beam-centre Doppler and line rate, on its echo samples)
+            gets a WARNING naming both counts and nothing is stored (no folder), before the window's records are read
+            (of a raw frame, before its member is streamed). None stores the whole image.
         n_jobs : int or None
             Parallel product downloads, at most two per CPU this process may use (HTTP.download_jobs); None uses 4
             (_ALOS_JOBS); 1 or debug=True downloads them one after another in this process. Each product is read by
@@ -5633,6 +5664,15 @@ class ASF(progressbar_joblib):
                                         _record, _field, ALOS1_FRAME_END_SLACK)
         from .utils_alos2_ceos import image_info, write_crop, select_lines, crop_lines, DESCRIPTOR, PREFIX_ALOS1
         from .utils_grid import get_utm_epsg, transform_region, normalize_bbox, unwrap_lon
+        from .utils_envisat import bbox_extent
+
+        def small(fileID, held):
+            # the part of the bbox the image holds is under the minimum: a WARNING, and nothing of the product stored
+            if min(held) >= _MIN_CROP_PIXELS:
+                return False
+            print(f"WARNING: ALOS-1 product {fileID} is not stored: it holds {held[0]} lines and {held[1]} range "
+                  f"samples of the bbox, under the minimum {_MIN_CROP_PIXELS} x {_MIN_CROP_PIXELS}.")
+            return True
 
         products = {i: ASF._alos1_parse(i) for i in dict.fromkeys(ids)}
         # the bbox in its canonical frame (any spelling across 180 degrees)
@@ -5780,6 +5820,10 @@ class ASF(progressbar_joblib):
                     print(f"WARNING: bbox {tuple(bbox)} does not reach {fileID} at heights -500 to 9000 m "
                           f"(its time span is outside the frame): nothing stored")
                     return
+                # the part of the bbox the frame holds at its beam-centre Doppler, its lines at the frame's line rate
+                # (utils_envisat.bbox_extent, clipped to the frame's lines and echo samples), before the member is read
+                if small(fileID, bbox_extent(orbit, dict(image, prf=rate), sampling_rate, bbox, doppler=doppler)):
+                    return
                 window = None
                 if debug:
                     print(f"{fileID}: the grid of the bbox in EPSG {sorted(epsgs)}, Doppler {doppler[0]:.3f} + "
@@ -5839,6 +5883,10 @@ class ASF(progressbar_joblib):
                 if window is None:
                     print(f"WARNING: bbox {tuple(bbox)} does not reach {fileID} at heights -500 to 9000 m: "
                           f"nothing stored")
+                    return
+                # the part of the bbox the image holds at its Doppler centroid (utils_envisat.bbox_extent, clipped to
+                # the image), before the window's records are read
+                if small(fileID, bbox_extent(orbit, image, sampling_rate, bbox, doppler=doppler)):
                     return
                 if debug and not one_pass:
                     print(f"{fileID}: the grid of the bbox in EPSG {sorted(epsgs)}, Doppler {doppler[0]} + "
@@ -7302,6 +7350,31 @@ class ASF(progressbar_joblib):
 
     @staticmethod
     def plot(bursts, ax=None, figsize=None):
+        """
+        Plot the burst footprints of a search on a map, one outline colour per flight direction (orange ascending,
+        cyan descending) and one legend entry per direction, date and path.
+
+        The legend also holds a red 'AOI' entry; the AOI itself is not drawn, the caller plots it on the same axes.
+
+        Parameters
+        ----------
+        bursts : geopandas.GeoDataFrame
+            The rows of ASF.search() with the columns startTime, flightDirection, pathNumber and the footprints.
+            The columns 'date' and 'label' are added to it in place.
+        ax : matplotlib.axes.Axes, optional
+            The axes to draw on. Default None creates a figure.
+        figsize : tuple of float, optional
+            The size of the created figure, when ax is None. Default None (matplotlib's).
+
+        Returns
+        -------
+        None
+
+        Examples
+        --------
+        >>> bursts = ASF.search(geometry=AOI, startTime='2024-07-03', stopTime='2024-07-03')
+        >>> ASF.plot(bursts, figsize=(8, 6))
+        """
         import pandas as pd
         import matplotlib
         import matplotlib.pyplot as plt

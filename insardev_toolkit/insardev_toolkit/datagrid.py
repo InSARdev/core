@@ -399,7 +399,8 @@ class datagrid:
     def get_bounds(geometry, epsg=4326):
         """
         The bounds (west, south, east, north) of a geometry: a Shapely geometry, a GeoSeries or GeoDataFrame, an S1 or
-        Nisar object (its records .df), an Xarray object on lat/lon or on projected y/x with a CRS, or a bounds tuple.
+        Nisar object or a stripmap mission's scans (its records .df), an Xarray object on lat/lon or on projected y/x
+        with a CRS, or a bounds tuple.
 
         With epsg=4326 (the default) the bounds are WGS84 longitudes and latitudes in the AOI's canonical frame
         (utils_grid.normalize_bbox): -180..180, or 0..360 when the AOI crosses +-180. A tuple may be wrapped across 180

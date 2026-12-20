@@ -134,7 +134,7 @@ class Satellite(progressbar_joblib, datagrid):
         import numpy as np
         import pandas as pd
         from tqdm.auto import tqdm
-        from .utils_satellite import s1_burst_half_window, stripmap_record_half_window, nisar_granule_half_window
+        from .utils_satellite import s1_burst_half_window, stripmap_record_half_window, nisar_granule_half_window, short_id_list
 
         BPRs = pd.Series(np.nan, index=self.df.index, name='BPR')
         if 'orbit' in self.df.columns and self.df.orbit.isnull().all():
@@ -166,7 +166,7 @@ class Satellite(progressbar_joblib, datagrid):
             todo.append((group, records, dates, names, name_dates, sources))
         if missing:
             print(f'NOTE: {len(missing)} of {len(missing) + len(todo)} {unit} miss orbits, '
-                  f'their baselines are undefined: {", ".join(missing)}.')
+                  f'their baselines are undefined: {short_id_list(missing)}.')
 
         origins = {}
         if todo:
@@ -226,7 +226,7 @@ class Satellite(progressbar_joblib, datagrid):
         if len(origins) == 1:
             print(f'NOTE: baselines are measured from {next(iter(origins))}.')
         elif origins:
-            parts = '; '.join(f'{date} ({", ".join(groups)})' for date, groups in sorted(origins.items()))
+            parts = '; '.join(f'{date} ({short_id_list(groups)})' for date, groups in sorted(origins.items()))
             print(f'NOTE: baselines are measured from the first date of each {unit[:-1]}: {parts}.')
 
         return BPRs

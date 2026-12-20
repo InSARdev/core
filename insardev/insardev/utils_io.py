@@ -36,18 +36,21 @@ def _json_attrs(attrs):
     A datetime64 or timedelta64 scalar or array is written as its int64 nanoseconds since 1970 (NaT as the int64 minimum)
     and its name goes under the reserved _TIME_ATTRS with its dtype: open() restores it as a datetime64[ns] or
     timedelta64[ns] array of the same shape (a scalar as a scalar). Another unit is converted to ns, and a value that ns
-    cannot hold exactly raises. A time value inside a list or a dict is cast as any other value."""
+    cannot hold exactly raises. A time value inside a list or a dict is cast as any other value. JSON has no complex
+    number: a complex scalar, array or element raises, naming the attribute and its dtype."""
     time_attrs = {}
 
-    def cast(v):
+    def cast(v, name):
+        if isinstance(v, (complex, np.complexfloating)) or (isinstance(v, np.ndarray) and v.dtype.kind == 'c'):
+            raise ValueError(f'ERROR: attribute {name!r} is {np.asarray(v).dtype}: JSON has no complex number')
         if isinstance(v, np.generic):
             return v.item()
         if isinstance(v, np.ndarray):
-            return v.tolist()
+            return v.tolist() if v.dtype != object else [cast(x, name) for x in v.tolist()]
         if isinstance(v, (list, tuple)):
-            return [cast(x) for x in v]
+            return [cast(x, name) for x in v]
         if isinstance(v, dict):
-            return {k: cast(x) for k, x in v.items()}
+            return {k: cast(x, name) for k, x in v.items()}
         return v
 
     def time_ns(v):
@@ -65,7 +68,7 @@ def _json_attrs(attrs):
             out[k] = time_ns(arr)
             time_attrs[k] = 'datetime64[ns]' if arr.dtype.kind == 'M' else 'timedelta64[ns]'
         else:
-            out[k] = cast(v)
+            out[k] = cast(v, k)
     if time_attrs:
         out[_TIME_ATTRS] = time_attrs
     return out
@@ -670,8 +673,8 @@ def open(store: str, storage_options: dict[str, str] | None = None,
     interleave = len(classes) > 1
 
     def _build(cls, dss_):
-        """The stored class over the opened datasets. A BatchUnit or BatchWrap holds float grids only
-        (N81); a store saved before that rule with other grids (unwrap2d's uint16 conncomp was a
+        """The stored class over the opened datasets. A BatchUnit or BatchWrap holds float grids only;
+        a store saved before that rule with other grids (unwrap2d's uint16 conncomp was a
         BatchUnit) is read as a plain Batch, with a WARNING, instead of failing to open."""
         if cls in (BatchUnit, BatchWrap):
             from .BatchCore import BatchCore
@@ -722,7 +725,10 @@ def open(store: str, storage_options: dict[str, str] | None = None,
         # Note: xr.open_zarr keys are deterministic from the path.
         # Stale cache collisions are mitigated by save()'s gc.collect cleanup.
         # restore rioxarray CRS from spatial_ref coordinate/variable if present
-        if ds.rio.crs is None:
+        # read from a skeleton of the group (utils_xarray.crs_of): the accessor cached in the Dataset itself would hold it
+        # and its data in a reference cycle
+        from .utils_xarray import crs_of, write_crs
+        if crs_of(ds) is None:
             # check both coords and data_vars for spatial_ref
             spatial_ref_var = None
             if 'spatial_ref' in ds.coords:
@@ -733,7 +739,7 @@ def open(store: str, storage_options: dict[str, str] | None = None,
                 spatial_ref_attrs = spatial_ref_var.attrs
                 crs_wkt = spatial_ref_attrs.get('crs_wkt') or spatial_ref_attrs.get('spatial_ref')
                 if crs_wkt:
-                    ds = ds.rio.write_crs(crs_wkt)
+                    ds = write_crs(ds, crs_wkt)
         # xr.open_zarr does not preserve coordinate ordering — reorder to
         # match the dimension order of data variables so that downstream
         # code (e.g. plot.scatter) picks the correct default axis.

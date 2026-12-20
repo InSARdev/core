@@ -153,7 +153,7 @@ class BatchComplex(BatchCore):
         from .Batch import Batch
         from . import utils_fit1d
 
-        # the baselines and the radar geometry are the Dataset's (N81); baseline=None reads
+        # the baselines and the radar geometry are the Dataset's; baseline=None reads
         # radar_wavelength alone
         BatchCore._needs_dataset(self, 'fit1d', (baseline,) + BatchCore._GEOMETRY if baseline
                                  else ('radar_wavelength',))
@@ -211,6 +211,13 @@ class BatchComplex(BatchCore):
                 raise TypeError(
                     f'fit1d() needs radar_wavelength in burst {burst_id} to '
                     f'turn a rotation rate into a velocity')
+            # the per-pixel fit keeps a pixel only with more dates than parameters
+            # (utils_fit1d.fit1d_dates_block): a burst with fewer dates cannot fit any
+            npar = 2 + (ele2phase is not None)
+            if len(dates) <= npar:
+                raise ValueError(
+                    f"fit1d() needs more than {npar} dates to fit {npar} parameters; "
+                    f"burst '{burst_id}' has {len(dates)}.")
 
             # t = 0 at the master (utils_fit1d.master_time_origin: smallest |B_perp|,
             # else the first date). The model records no epoch: predict() finds
@@ -299,6 +306,16 @@ class BatchComplex(BatchCore):
             seasonal only -- the object that matches phase which has already had
             topography removed. Verified: predict('BPR') / predict(None) is
             exactly exp(1j*ele2phase*height) to 4e-07 rad.
+        ref : int, str, datetime or None
+            The acquisition the prediction is zero at: its predicted plane is
+            subtracted from every date's. An int is a position in this stack
+            (0 the first, -1 the last), a str or datetime an acquisition date
+            matched to the day; a date not in the stack raises. None (default):
+            nothing is subtracted, and the series is unreferenced: its
+            velocity term is zero at the stack's origin date, as above. Every
+            difference between dates is the same either way. Read for a
+            fit1d_network() or fit1d() model only: a trend2d() model or a
+            trend3d() field ignores it.
         vars : Batch or None
             Only for a trend2d() model: the covariates it names, at this
             stack's posting, when the stack does not carry them itself -- the
@@ -343,7 +360,6 @@ class BatchComplex(BatchCore):
         import numpy as np
         import xarray as xr
         from . import utils_fit1d
-        BatchCore._require_model(model, 'predict')
         # A trend3d() FIELD is insardev_polsar's measurement, recognised by what it carries: its predict3d()
         # evaluates it at this stack's pixels
         if BatchComplex._trend3d_field(model, list(model.keys())):
@@ -356,7 +372,7 @@ class BatchComplex(BatchCore):
         # covariates. Recognised by what it carries, evaluated per chunk.
         if all('trend2d_vars' in model[k].attrs for k in model):
             # THE NOTE MARKS A REAL COMPUTATION: a number the model needs still holds work to compute. A read of a store
-            # or of a numpy array, a selection of either, and the pieces the cluster holds are a conversion (ruling 2026-10-14)
+            # or of a numpy array, a selection of either, and the pieces the cluster holds are a conversion
             import dask
             from dask.highlevelgraph import MaterializedLayer
             from distributed import Future
@@ -377,7 +393,7 @@ class BatchComplex(BatchCore):
             raise TypeError("predict(): `vars` are the covariates of a trend2d() "
                             "model; a fit1d_network() / fit1d() model names none.")
         if baseline:
-            # the height term reads the Dataset's baselines and radar geometry (N81);
+            # the height term reads the Dataset's baselines and radar geometry;
             # baseline=None predicts from the model and the dates alone. A Dataset
             # without them raises too: the height term was dropped, silently
             BatchCore._needs_vars(self, 'predict', (baseline,) + BatchCore._GEOMETRY,
@@ -385,7 +401,7 @@ class BatchComplex(BatchCore):
         out = {}
         _ep_all = None  # computed on first use: once per call, so a missing ref_height warns once and not once per burst
         for key, ds in self.items():
-            # a Dataset's variables, or a DataArray as its own one (N81)
+            # a Dataset's variables, or a DataArray as its own one
             vars_ = BatchCore._vars_of(ds)
             pols = [v for v, a in vars_.items()
                     if a.dtype.kind == 'c' and 'date' in a.dims
@@ -483,7 +499,7 @@ class BatchComplex(BatchCore):
             coords = {'date': np.asarray(da_xr.coords['date'].values),
                       'y': np.asarray(mds.coords['y'].values),
                       'x': np.asarray(mds.coords['x'].values)}
-            # a DataArray in, a DataArray out (N81)
+            # a DataArray in, a DataArray out
             pds = BatchCore._form(ds, {pol: xr.DataArray(pred, dims=('date', 'y', 'x'),
                                                          coords=coords)}, attrs=ds.attrs)
             sref = (mds['spatial_ref'] if 'spatial_ref' in mds.coords
@@ -560,9 +576,8 @@ class BatchComplex(BatchCore):
         >>> # smooth model for comparison -- same convention, no noise:
         >>> stack.predict(model=model, baseline=None)
         """
-        BatchCore._require_model(model, 'mix')
         if baseline:
-            # the height term reads the Dataset's baselines and radar geometry (N81); a
+            # the height term reads the Dataset's baselines and radar geometry; a
             # Dataset without them raises too: the height term was dropped, silently
             BatchCore._needs_vars(self, 'mix', (baseline,) + BatchCore._GEOMETRY,
                                   'Call it on the Dataset batch x, or pass baseline=None.')
@@ -703,7 +718,7 @@ class BatchComplex(BatchCore):
             higher degree is not an argument either: it is named, `'ele²'`.
 
             The geometry is the stack's transform: where() on a Stack masks
-            the data only (N81). And mind the frame -- `azi` and `rng` restart at every burst,
+            the data only. And mind the frame -- `azi` and `rng` restart at every burst,
             so one plane cannot be written in them across bursts; `northing`
             and `easting` are the same grid for all of them.
 
@@ -771,7 +786,7 @@ class BatchComplex(BatchCore):
         import dask.array as da
         from . import utils_detrend
 
-        # the reference epoch is where the Dataset's BPR is smallest (N81): without it the
+        # the reference epoch is where the Dataset's BPR is smallest: without it the
         # fit is referenced to another date, silently -- for a Dataset without BPR too
         BatchCore._needs_vars(self, 'trend2d', ('BPR',))
         # the covariates: named, or the Batch they always were; a gradient per
@@ -947,10 +962,9 @@ class BatchComplex(BatchCore):
                              "for different bursts.")
 
         if union:
-            # rule (3): one task per date chunk of the bursts AS GIVEN; one date chunk of many dates raises here
+            # rule (3): one task per date chunk of the bursts AS GIVEN; one date chunk of many dates warns once here
             from .utils_dask import union_check
-            for p in preps:
-                union_check(p['data_ref'].chunks[0], 'trend2d')
+            any(union_check(p['data_ref'].chunks[0], 'trend2d') for p in preps)
             # added, not merged: the accumulator is a sum over pixels, so
             # no mosaic is built and no pixel is resampled
             nd = preps[0]['nd']
@@ -1034,13 +1048,12 @@ class BatchComplex(BatchCore):
                 # reaches, k errors, k centroids
                 new_axes={'c': 4 * k + 5},
                 dtype=np.float64, meta=np.empty((0, 0), np.float64))
-            # THE MODEL IS ONE CHUNK OVER ITS DATES (merged by design, as polynomial(); the user 2026-11-03)
+            # THE MODEL IS ONE CHUNK OVER ITS DATES (merged by design, as polynomial())
             _coef = utils_detrend.trend2d_model_join(_coef)
             if debug:
-                # THE TABLE COMES WITH THE MODEL'S COMPUTE, never inside this call (the user, 2026-12-09: "debug=True
-                # internal computation is an error - user calls compute() theirself as soon as wants to see the
-                # output!"): one task on the joined coefficients (one chunk) prints it and hands them on unchanged,
-                # so every variable of the model carries it; the union's one fit prints one table
+                # THE TABLE COMES WITH THE MODEL'S COMPUTE, never inside this call: one task on the joined coefficients
+                # (one chunk) prints it and hands them on unchanged, so every variable of the model carries it; the union's
+                # one fit prints one table
                 _p0 = grp[0]
                 _coef = da.map_blocks(
                     utils_detrend._trend2d_table_for_dask, _coef,
@@ -1176,7 +1189,7 @@ class BatchComplex(BatchCore):
                     f"trend2d_stats or trend2d_cells (fitted before they were "
                     f"stored), so its covariates are not checked against its range",
                     stacklevel=2)
-            # a Dataset's variables, or a DataArray as its own one (N81)
+            # a Dataset's variables, or a DataArray as its own one
             grids = [v for v, a in BatchCore._vars_of(ds).items()
                      if a.dtype.kind == 'c' and 'date' in a.dims
                      and 'y' in a.dims and 'x' in a.dims]
@@ -1208,7 +1221,7 @@ class BatchComplex(BatchCore):
                     f"predict(): the trend2d() model of '{key}' holds "
                     f"{_miss.size} date(s) this stack does not: "
                     f"{[str(d) for d in _miss[:5]]}.")
-            # A MODEL THAT RESOLVES NO DATE is refused under strict=True (the user, 2026-12-09): it would leave a stack with
+            # A MODEL THAT RESOLVES NO DATE is refused under strict=True: it would leave a stack with
             # no date, which the next call cannot use; strict=False keeps the stack's dates
             if strict and not _known.any():
                 raise ValueError(
@@ -1234,7 +1247,7 @@ class BatchComplex(BatchCore):
             # handed on as float32, the precision the raster always had
             _dc = data.chunks[0]
             src = vars[key] if vars is not None else ds
-            # a DataArray burst carries no covariate but its map coordinates (N81)
+            # a DataArray burst carries no covariate but its map coordinates
             src_vars = BatchCore._vars_of(src)
             # absent in a model fitted before the attribute existed: zero
             _zero = list(mds.attrs.get('trend2d_zero', []))
@@ -1290,7 +1303,7 @@ class BatchComplex(BatchCore):
                 _ch = tuple(data.chunks[1 + 'yx'.index(a_)] for a_ in _d)
                 cd = cov if isinstance(cov, da.Array) else da.from_array(np.asarray(cov, np.float32), chunks=_ch)
                 cd = cd.astype(np.float64)
-                # a covariate is a SECONDARY input (GMT U2): its (y, x) chunks go to the data's, one WARNING per call
+                # a covariate is a SECONDARY input: its (y, x) chunks go to the data's, one WARNING per call
                 cd, changed = utils_dask.align_secondary(data, cd, who.rstrip('()'), f"covariate '{v}'", dims=_d)
                 if changed:
                     moved.append(f"covariate '{v}'")
@@ -1304,7 +1317,7 @@ class BatchComplex(BatchCore):
             phi = phi.astype(np.float32)
             coords = {k_: v_ for k_, v_ in ref.coords.items()
                       if k_ in ('date', 'y', 'x', 'spatial_ref')}
-            # a DataArray in, a DataArray out (N81): the trend's 'phase'
+            # a DataArray in, a DataArray out: the trend's 'phase'
             out[key] = BatchCore._form(ds, {'phase': xr.DataArray(
                 phi, dims=('date', 'y', 'x'),
                 coords=coords)}, attrs=dict(ds.attrs))
@@ -1451,7 +1464,7 @@ class BatchComplex(BatchCore):
                     if a.dtype.kind == 'c' and set(a.dims) == {'date', 'y', 'x'} and isinstance(a.data, da.Array)}
             utils_dask.check_primary_chunks(prim, 'detrend')
             # THE SECONDARY input, the phase (a model's chunks are the data's by construction): its (y, x) chunks go to
-            # the data's, one WARNING per call. Its DATE chunks are the data's, never rechunked (GMT U2, GMT U2c): on the
+            # the data's, one WARNING per call. Its DATE chunks are the data's, never rechunked: on the
             # stack's dates, or on the dates the phase has when it lacks some; other date chunks raise one line
             if prim and not is_model and isinstance(phi.data, da.Array):
                 prim0 = next(iter(prim.values()))
@@ -1516,7 +1529,7 @@ class BatchComplex(BatchCore):
                         # the masked result has the date dim first, as xr.where gave it
                         upd[v] = upd[v].transpose('date', *[d for d in a.dims if d != 'date'])
             if isinstance(ds, xr.DataArray):
-                # a DataArray in, a DataArray out (N81)
+                # a DataArray in, a DataArray out
                 res[key] = BatchCore._form(ds, upd)
                 continue
             res[key] = ds.assign(upd)
@@ -1528,8 +1541,7 @@ class BatchComplex(BatchCore):
 
     def detrend2d(self, trend: 'Batch', vars=None, strict: bool = True) -> 'BatchComplex':
         """Alias of detrend(), for code that names the dims: prints a WARNING and calls
-        detrend(trend, vars, strict), which reads what the trend is: a phase, a trend2d() model or a trend3d() field
-        (user, 2026-10-01)."""
+        detrend(trend, vars, strict), which reads what the trend is: a phase, a trend2d() model or a trend3d() field."""
         for key, ds in self.items():
             ny, nx = ds.sizes.get('y', 3), ds.sizes.get('x', 3)
             if min(ny, nx) < 3:
@@ -1872,7 +1884,7 @@ class BatchComplex(BatchCore):
         """
         from . import utils_fit1d
         from .Batch import Batch
-        # the baselines and the radar geometry are the Dataset's (N81)
+        # the baselines and the radar geometry are the Dataset's
         BatchCore._needs_dataset(self, 'fit1d_network', ('BPR',) + BatchCore._GEOMETRY)
         # DELEGATE BY STACK TYPE, exactly as fit1d() does: pairs take the
         # pair branch (not implemented), dates take the PS network below.
@@ -1891,7 +1903,7 @@ class BatchComplex(BatchCore):
         utils_fit1d._3d_consensus(consensus)
         if int(level) < 0:
             raise ValueError(f'level must be >= 0; got {level!r}')
-        # LEVEL 2+ IS DROPPED (the user, 2026-10-24): it added about 30 % more DS of
+        # LEVEL 2+ IS DROPPED: it added about 30 % more DS of
         # clearly lower accuracy at a high cost in time and memory
         if int(level) >= 2:
             print(f'WARNING: fit1d_network() level={level} is dropped; level 1 is used.')
@@ -2010,7 +2022,7 @@ class BatchComplex(BatchCore):
         import xarray as xr
         from . import utils_detrend
 
-        # a BatchUnit (N81); a DataArray one weights every grid
+        # a BatchUnit; a DataArray one weights every grid
         weight = BatchCore._weight(weight, self)
         BatchCore._require_lazy(self, 'threshold')
 
@@ -2018,7 +2030,7 @@ class BatchComplex(BatchCore):
         for burst_id, burst_ds in self.items():
             burst_weight = weight[burst_id] if weight is not None else None
             filtered_vars = {}
-            # THE GRIDS ONLY (N81): the radar metadata a burst carries -- burst
+            # THE GRIDS ONLY: the radar metadata a burst carries -- burst
             # strings, near_range, ... -- is not phase, and a name list could not
             # keep up with it; blockwise() raised on the first 1-D variable. A
             # DataArray burst is its own one grid
@@ -2063,7 +2075,7 @@ class BatchComplex(BatchCore):
                 filtered_vars[pol] = xr.DataArray(filtered_dask, dims=data_da.dims,
                                                    coords=data_da.coords, name=pol)
 
-            # a DataArray in, a DataArray out (N81)
+            # a DataArray in, a DataArray out
             results[burst_id] = BatchCore._form(burst_ds, filtered_vars) \
                 if isinstance(burst_ds, xr.DataArray) else burst_ds.assign(filtered_vars)
 
@@ -2106,7 +2118,7 @@ class BatchComplex(BatchCore):
 
         ds0 = self[list(self.keys())[0]]
         if baseline:
-            # the reference epoch is where the Dataset's baseline is smallest (N81)
+            # the reference epoch is where the Dataset's baseline is smallest
             BatchCore._needs_dataset(self, 'singlelook', (baseline,),
                                      'Call it on the Dataset batch x, or pass baseline=None.')
             if baseline not in ds0.variables:
@@ -2175,10 +2187,10 @@ class BatchComplex(BatchCore):
         if not wavelength > 0:
             raise ValueError(f'multilook() needs a positive wavelength in metres, got {wavelength}')
         if baseline:
-            # singlelook()'s reference epoch is where the Dataset's baseline is smallest (N81)
+            # singlelook()'s reference epoch is where the Dataset's baseline is smallest
             BatchCore._needs_dataset(self, 'multilook', (baseline,),
                                      'Call it on the Dataset batch x, or pass baseline=None.')
-        # a BatchUnit (N81), checked here; gaussian() fits it to the grids
+        # a BatchUnit, checked here; gaussian() fits it to the grids
         BatchCore._weight(weight)
         return self.singlelook(baseline).gaussian(
             weight=weight, wavelength=wavelength, threshold=threshold, debug=debug)
@@ -2424,7 +2436,7 @@ class BatchComplex(BatchCore):
         result = {}
         for key in self.keys():
             ds = self[key]
-            # a Dataset's variables, or a DataArray as its own one (N81)
+            # a Dataset's variables, or a DataArray as its own one
             vars_ = BatchCore._vars_of(ds)
             for a in vars_.values():
                 if 'pair' in a.dims:
@@ -2466,7 +2478,7 @@ class BatchComplex(BatchCore):
                 out_vars[pol] = xr.DataArray(out, dims=da_xr.dims,
                                              coords=da_xr.coords, name=pol)
             if isinstance(ds, xr.DataArray):
-                # a DataArray in, a DataArray out (N81): its coordinates are its own
+                # a DataArray in, a DataArray out: its coordinates are its own
                 result[key] = BatchCore._form(ds, out_vars)
                 continue
             new_ds = xr.Dataset(out_vars, attrs=ds.attrs)
@@ -2597,12 +2609,12 @@ class BatchComplex(BatchCore):
             return self
 
         # AN INHERENTLY SPATIAL FILTER: a burst without a (y, x) grid -- a point's series, an
-        # area mean -- raises the short error (N81), not a dask chunk error further down
+        # area mean -- raises the short error, not a dask chunk error further down
         for ds in self.values():
             if not BatchCore._grids_of(ds):
                 raise BatchCore._no_grid_error(ds)
 
-        # a BatchUnit for every burst, the shared check and messages (N81); a DataArray
+        # a BatchUnit for every burst, the shared check and messages; a DataArray
         # BatchUnit weights every grid, a Dataset one names every grid
         corr = BatchCore._weight(corr, self, 'corr', required=True)
 
@@ -2656,14 +2668,14 @@ class BatchComplex(BatchCore):
             utils_dask.check_primary_chunks({v: a.data for v, a in BatchCore._vars_of(ds).items()
                                              if a.dtype.kind == 'c' and isinstance(a.data, da.Array)}, 'goldstein')
             # Process each complex data variable in the dataset; a DataArray burst is
-            # its own one (N81)
+            # its own one
             for var_name, var_data in BatchCore._vars_of(ds).items():
                 if var_data.dtype.kind == 'c':  # Only process complex variables
                     corr_da = BatchCore._weight_of(corr_ds, var_name)
                     phase_dask = var_data.data
                     corr_dask = corr_da.data
 
-                    # THE WEIGHT is a SECONDARY input (GMT U2): its (y, x) chunks go to the phase's, one WARNING per call;
+                    # THE WEIGHT is a SECONDARY input: its (y, x) chunks go to the phase's, one WARNING per call;
                     # other date chunks raise one line. A (y, x) weight of all dates is broadcast over the dates lazily.
                     corr_dask, changed = utils_dask.align_secondary(phase_dask, corr_dask, 'goldstein', 'correlation')
                     if changed:
@@ -2707,7 +2719,7 @@ class BatchComplex(BatchCore):
                     filtered_vars[var_name] = var_data
 
             # Create a new dataset with the filtered variables; a DataArray in, a
-            # DataArray out (N81)
+            # DataArray out
             result[k] = BatchCore._form(
                 ds,
                 filtered_vars,

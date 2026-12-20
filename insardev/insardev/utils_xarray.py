@@ -33,6 +33,71 @@ def spacing_of(ds):
             abs(float(x[1] - x[0])) if x.size > 1 else 1.0)
 
 
+def _rio_skeleton(ds):
+    """The rioxarray skeleton of a Dataset (or DataArray): its variables, coordinates, attributes and encodings, each data
+    variable over a zero-strided placeholder of its shape, so rioxarray's accessor, cached in the skeleton and in the
+    variables it reads (a reference cycle), holds no data of ``ds``. Returns (skeleton, names of the data variables).
+
+    Examples
+    --------
+    >>> sk, names = _rio_skeleton(ds)
+    """
+    import rioxarray  # noqa: F401  (the .rio accessor)
+    zero = np.zeros((), dtype=np.int8)
+    if isinstance(ds, xr.DataArray):
+        names = []
+        sk = xr.DataArray(np.broadcast_to(zero, ds.shape), dims=ds.dims, coords=ds.coords, attrs=dict(ds.attrs), name=ds.name)
+    else:
+        names = list(ds.data_vars)
+        sk = xr.Dataset({name: xr.Variable(ds.variables[name].dims, np.broadcast_to(zero, ds.variables[name].shape),
+                                           dict(ds.variables[name].attrs), dict(ds.variables[name].encoding))
+                         for name in names}, coords=ds.coords, attrs=dict(ds.attrs))
+    sk.encoding = dict(ds.encoding)
+    return sk, names
+
+
+def crs_of(ds):
+    """The CRS rioxarray reads from ``ds`` (``ds.rio.crs``), read from its skeleton (_rio_skeleton), so no accessor is cached
+    in ``ds`` or its variables.
+
+    Examples
+    --------
+    >>> crs = crs_of(ds)
+    """
+    return _rio_skeleton(ds)[0].rio.crs
+
+
+def write_crs(ds, crs):
+    """A new Dataset (or DataArray) with the CRS written as rioxarray's ``ds.rio.write_crs(crs)`` writes it (the grid-mapping
+    coordinate, the grid_mapping encoding of the gridded variables, the attributes it removes), sharing the data of ``ds``,
+    which is left as it is, and with no rioxarray accessor cached in it.
+
+    rioxarray caches its accessor in every object it is read from (object -> _cache -> accessor -> object), and write_crs reads
+    it on its result and on each data variable: such a reference cycle keeps the object and its dask arrays (with the futures
+    of a computed or held graph) alive after the last reference is gone, until the garbage collector runs. The write is done
+    on a skeleton instead: the variables of ``ds`` with their attributes and encodings over zero-strided placeholders of their
+    shapes, so the cycles of the skeleton hold no data, and its metadata is copied onto a shallow copy of ``ds``.
+
+    Examples
+    --------
+    >>> ds = write_crs(ds, 'EPSG:32637')
+    """
+    sk, names = _rio_skeleton(ds)
+    sk.rio.write_crs(crs, inplace=True)
+    gm = sk.encoding['grid_mapping']
+    out = ds.copy(deep=False)
+    out.attrs = dict(sk.attrs)
+    out.encoding = dict(sk.encoding)
+    for name in names:
+        out.variables[name].attrs = dict(sk.variables[name].attrs)
+        out.variables[name].encoding = dict(sk.variables[name].encoding)
+    # the grid-mapping coordinate replaced at the end of the coordinates, where write_crs puts it
+    if gm in out.coords:
+        del out.coords[gm]
+    out.coords[gm] = sk.coords[gm].variable.copy(deep=False)
+    return out
+
+
 def meters_to_pixels(value, spacing, minimum=1, odd=False, name='window'):
     """A GROUND SIZE in metres -> samples on THIS grid, per axis.
 

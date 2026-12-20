@@ -133,7 +133,7 @@ def cache_reader(proxy, gid, size, min_rate, min_rate_window, retries, timeout_s
     def multi_range(pieces, what):
         """The bytes of the pieces of granule gid by the multi-offset request, resumed (ASF._cache_pieces, the
         retries of the route)."""
-        # NISAR's HDF5 chunks are compressed already, so the reads ask an uncoded answer (the user, 2026-12-16)
+        # NISAR's HDF5 chunks are compressed already, so the reads ask an uncoded answer
         with session() as sess:
             return ASF._cache_pieces(proxy, gid, pieces, min_rate, min_rate_window, MIN_MULTI_BLOCK, session=sess,
                                      retries=retries, timeout_second=timeout_second, what=what, plain=plain,
@@ -154,7 +154,7 @@ def cache_reader(proxy, gid, size, min_rate, min_rate_window, retries, timeout_s
             raise IOError(f'Cache returned invalid metadata (not HDF5): {bytes(content[:100])!r}')
 
     def single(offset, length):
-        # NISAR's HDF5 chunks are compressed already, so the reads ask an uncoded answer (the user, 2026-12-16)
+        # NISAR's HDF5 chunks are compressed already, so the reads ask an uncoded answer
         with session() as sess:
             content, _ = ASF._cache_range(proxy, gid, offset, length, min_rate, min_rate_window, session=sess,
                                           retries=retries, timeout_second=timeout_second, what='metadata download',
@@ -237,7 +237,7 @@ def cache_reader(proxy, gid, size, min_rate, min_rate_window, retries, timeout_s
             if sum(n for _, n in group) >= MIN_MULTI_BLOCK:
                 asked = [(group, multi_range(group, 'block download'))]
             else:
-                # NISAR's HDF5 chunks are compressed already, so the reads ask an uncoded answer (the user, 2026-12-16)
+                # NISAR's HDF5 chunks are compressed already, so the reads ask an uncoded answer
                 with session() as sess:
                     asked = [([(o, n)], ASF._cache_range(proxy, gid, o, n, min_rate, min_rate_window, session=sess,
                                                          retries=retries, timeout_second=timeout_second,
@@ -254,7 +254,7 @@ def cache_reader(proxy, gid, size, min_rate, min_rate_window, retries, timeout_s
         """Download single chunk via single-block API (for small blocks), resumed (ASF._cache_range): a retry
         asks only for the bytes of the chunk not read yet. Returns (offset, length, content), content the answer as
         its read returned it (no copy)."""
-        # NISAR's HDF5 chunks are compressed already, so the reads ask an uncoded answer (the user, 2026-12-16)
+        # NISAR's HDF5 chunks are compressed already, so the reads ask an uncoded answer
         with session() as sess:
             content, _ = ASF._cache_range(proxy, gid, offset, length, min_rate, min_rate_window, session=sess,
                                           retries=retries, timeout_second=timeout_second,
@@ -579,7 +579,7 @@ RAW_NAME = re.compile(
 _UNDEFINED = 0xFFFFFFFFFFFFFFFF
 # The read-ahead and the gaps of download_raw's RRSD metadata (metadata_walk's ahead and gap, raw_metadata's values prefetch, the
 # direct route's read_ranges), measured live on the RRSD granule
-# NISAR_L0_PR_RRSD_009_019_A_156S_20251229T120500_20251229T121145_P05023_F_J_001 (RAWDL N4b2, 2026-12-17; download_raw's sequence for
+# NISAR_L0_PR_RRSD_009_019_A_156S_20251229T120500_20251229T121145_P05023_F_J_001 (2026-12-17; download_raw's sequence for
 # HH, frequency A, after its 16 MiB head; direct route: every request one Range request, the bytes needed by the walk and the values
 # outside the head are 39.36 MB; requests are the HTTP requests after the head, resumed attempts included): ahead 0 / 4 KiB / 16 KiB
 # (walk gap 64 KiB, values gap 256 KiB): 15 / 8 / 7 steps, 1,715 / 1,263 / 1,257 requests, 39.8 / 41.8 / 50.7 MB; ahead 4 KiB with
@@ -922,7 +922,7 @@ def metadata_walk(remote, skip, ahead=None, gap=None):
     root and local heap, its chunk B-tree root and its attributes' collections; after a group B-tree node its children
     (nodes or SNODs); after a local heap its data segment; after the SNODs and the data segment of a group its
     children's object headers; after a chunk B-tree node its child nodes (the chunks themselves are values, not
-    fetched). Each block is read with the size HDF5 reads at its address (measured: RAWDL N4a, 2026-12-17): an object
+    fetched). Each block is read with the size HDF5 reads at its address (measured 2026-12-17): an object
     header 512 bytes (HDF5's speculative read; a header longer than that is completed with its whole length), a local
     heap 512 bytes, a global heap collection 4096 bytes (a longer one completed with its whole length), the nodes and
     blocks their exact sizes. Each block of a step is fetched ahead bytes further (cut at the end of the file): HDF5
@@ -1269,7 +1269,7 @@ def raw_window(orbit, utc, near_range, spacing, columns, bbox, wavelength, doppl
         The samples of the transmitted chirp (``chirpWaveform``; 1571 for frequency A at 48 MHz).
     column_offset : float, optional
         The columns between a column's ``slantRange`` and the slant range of its echo: ``R(c) = slantRange[c] -
-        column_offset * spacing``. Default 19.0, measured (N1, 2026-12-17, +-1 column, the same at every pulse) on the
+        column_offset * spacing``. Default 19.0, measured (2026-12-17, +-1 column, the same at every pulse) on the
         granule NISAR_L0_PR_RRSD_009_019_A_156S_20251229T120500_20251229T121145_P05023_F_J_001, frame 11.
     heights : tuple of float, optional
         The lowest and highest heights above the WGS84 ellipsoid, metres.
@@ -1666,7 +1666,7 @@ def raw_metadata(h5, remote, pol, windows):
     QFSP0/CP_CAL_TYPE_*, RangeLine/RH_RANGELINE_INDEX); lowRateTelemetry (orbit, attitude, GPS, DRT) is kept whole.
 
     The groups are walked with keys(), never visititems or visit: on a granule those ask the object information of every
-    dataset, which walks the whole chunk index of the echo cubes (GiBs of index nodes spread through the data; RAWDL R5,
+    dataset, which walks the whole chunk index of the echo cubes (GiBs of index nodes spread through the data;
     2026-12-17). For every contiguous dataset to copy, the byte range of its values that is read (its offset and storage
     size; of a cut dataset only its rows, plus up to the file's sieve buffer size after them, the bytes HDF5 reads for a
     small selection of a contiguous dataset) is collected, and so are the stored chunks of every chunked dataset to copy

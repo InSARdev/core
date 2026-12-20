@@ -897,7 +897,7 @@ def model(path):
 
     Examples
     --------
-    >>> model('dem_tiles')
+    >>> model('vmf3_tiles')
     'VMF3_OP'
     """
     names = [n for n in utils_epochs.sources(path) if n != 'IONEX']
@@ -930,9 +930,14 @@ def _verify(index, stamps):
     key = (index.path, os.stat(index.path).st_mtime_ns, tuple(epochs))
     if key in _VERIFIED:
         return
+    # the index lists the tiles per variable, not per level: each variable is checked once, and its first level is the one
+    # a message names
+    first_level = {}
+    for v, lev in required:
+        first_level.setdefault(v, lev)
     for e in epochs:
         ei = index.epoch_of(e)
-        for v, lev in required:
+        for v, lev in first_level.items():
             arr = index.arrays.get(v)
             if arr is None or not arr['sources'].get(ei):
                 where = '' if lev == _LEVEL else f' at level {lev}'
@@ -955,7 +960,7 @@ def verify(path, times):
 
     Examples
     --------
-    >>> verify('dem_tiles', ['2016-05-11 08:30'])
+    >>> verify('vmf3_tiles', ['2016-05-11 08:30'])
     """
 
     name = model(path)
@@ -1021,8 +1026,8 @@ def vmf3_zenith_tables(ah, aw, zhd, zwd, orography, lat, lon, epochs, first, sec
                         _fold(mapping, first, second, w0, w1), np.array([1e-3, *_HT_COEF]))
 
 
-# the global envelope of the zenith tables (ellipsoidal heights, m; the domain of the ruling U18) and their one height step (m)
-# for both models: 10 m, by measurement (against a 1 m table: ERA5 0.0046 mm, VMF3 0.0011 mm at most, D143)
+# the global envelope of the zenith tables (ellipsoidal heights, m) and their one height step (m)
+# for both models: 10 m, by measurement (against a 1 m table: ERA5 0.0046 mm, VMF3 0.0011 mm at most)
 _TABLE_H0 = -500.0
 _TABLE_TOP = 9000.0
 _TABLE_STEP = 10.0

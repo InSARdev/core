@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 # the scalar operands of the Batch operators (a complex scalar included: ph * 1j)
 _SCALARS = (int, float, complex, np.number)
-# the other operand of a binary operator, by type (GKB U5): a scalar or an xarray array of the operator rule (_binary_vars)
+# the other operand of a binary operator, by type: a scalar or an xarray array of the operator rule (_binary_vars)
 _RULE_OPERANDS = _SCALARS + (xr.DataArray, xr.Dataset)
 
 # the points projected on each edge of a crop() bounding box in another CRS, as the preprocessors' bbox_grid_bounds()
@@ -82,8 +82,8 @@ def _nodata_of(dtype):
 
 def _warn_int_nodata(who, dtypes):
     """ONE WARNING per call naming the integer and bool grids of {name: dtype}, whose
-    nodata is set by the dtype (_nodata_of), for one burst or many (decided 2026-09-30:
-    "show warning when such datatype appear - so user is aware")."""
+    nodata is set by the dtype (_nodata_of), for one burst or many, so the user is
+    aware of them."""
     ints = [f'{name} {np.dtype(dt)} {_nodata_of(dt)}' for name, dt in dtypes.items() if np.dtype(dt).kind in 'biu']
     if ints:
         print(f"WARNING: {who}(): integer grids with nodata by dtype: {', '.join(ints)}. "
@@ -92,7 +92,7 @@ def _warn_int_nodata(who, dtypes):
 
 def _skip_nodata(value):
     """An integer or bool grid's nodata (_nodata_of: -1, 0, False) as NaN, the way the
-    exports skip it as to_dataset() does (decided 2026-10-01): to_geojson() leaves it
+    exports skip it as to_dataset() does: to_geojson() leaves it
     out, plot() and to_vtk() do not draw it. Float and complex grids as they are."""
     def skip(a):
         return a.where(a != _nodata_of(a.dtype)) if a.dtype.kind in 'biu' else a
@@ -241,7 +241,7 @@ class BatchCore(dict):
     intfs60_detrend.isel([0, 2])
     intfs60_detrend.isel(slice(1, None))
 
-    THE OPERATOR RULE (N81). A burst Dataset is a container of GRIDS, the
+    THE OPERATOR RULE. A burst Dataset is a container of GRIDS, the
     variables carrying both y and x. Every operator -- arithmetic with a
     scalar, a DataArray or a Dataset in either order, comparisons, unary
     operators, numpy ufuncs, reductions, where() and the map helpers -- acts on
@@ -320,7 +320,7 @@ class BatchCore(dict):
         import dask.array as da
 
         for key, ds in self.items():
-            # a Dataset's variables, or a DataArray as its own one (N81)
+            # a Dataset's variables, or a DataArray as its own one
             for var, arr in BatchCore._vars_of(ds).items():
                 if 'y' not in arr.dims or 'x' not in arr.dims:
                     continue
@@ -414,10 +414,10 @@ class BatchCore(dict):
         from .utils_dask import rechunk2d
 
         # Validate input type: a merged Dataset, or a merged DataArray (merged['VV']), which
-        # comes back as a Batch of DataArrays (N81)
+        # comes back as a Batch of DataArrays
         if not isinstance(data, (xr.Dataset, xr.DataArray)):
             raise TypeError(f"data must be xr.Dataset or xr.DataArray, got {type(data).__name__}")
-        # A BATCH OF DATAARRAYS takes the merged Dataset's ONE variable (N81): to_dataset()
+        # A BATCH OF DATAARRAYS takes the merged Dataset's ONE variable: to_dataset()
         # always returns a Dataset, and the round trip gives DataArrays back. A DataArray is
         # one variable, so its name is never compared; a Dataset of several RAISES, to be picked
         first = next(iter(dict.values(self)), None)
@@ -452,7 +452,7 @@ class BatchCore(dict):
                     selected = selected.assign_coords({dim: ds.coords[dim]})
 
             # Rechunk to match self's chunk structure per burst: a burst's variables, or a
-            # DataArray burst as its own one variable (N81)
+            # DataArray burst as its own one variable
             src_vars = BatchCore._vars_of(ds)
             if isinstance(selected, xr.DataArray):
                 src = src_vars.get(selected.name, ds if isinstance(ds, xr.DataArray) else None)
@@ -485,7 +485,7 @@ class BatchCore(dict):
             # anything the processing computed keeps precedence over the
             # original, and only where the dims still line up.
             # A DataArray holds no metadata variables: only a Dataset burst carries them,
-            # into a Dataset result (N81).
+            # into a Dataset result.
             both = isinstance(ds, xr.Dataset) and isinstance(selected, xr.Dataset)
             carry = {v: ds[v] for v in ds.data_vars
                      if v not in selected.data_vars
@@ -626,7 +626,10 @@ class BatchCore(dict):
 
     @property
     def crs(self) -> rio.crs.CRS:
-        return next(iter(self.values())).rio.crs
+        # read from a coordinates-only view: the rioxarray accessor is cached in the object it is read from (a reference
+        # cycle object -> cache -> accessor -> object), which on the burst itself keeps its data (and the futures of a
+        # computed batch) alive after the last reference is gone, until the garbage collector runs
+        return next(iter(self.values())).coords.to_dataset().rio.crs
 
     @property
     def chunks(self) -> dict[str, int]:
@@ -722,9 +725,9 @@ class BatchCore(dict):
 
     def _select_var(self, key):
         """The variable or coordinate `key` of every burst that carries it: a Batch
-        of DataArrays, as xarray's ds[key] and ds.key both give (N81).
+        of DataArrays, as xarray's ds[key] and ds.key both give.
 
-        THE CLASS IS THE GRIDS' (N81, V2). A (y, x) grid keeps this batch's
+        THE CLASS IS THE GRIDS'. A (y, x) grid keeps this batch's
         class: w['VV'] is wrapped phase and stays a BatchWrap, corr['VV'] a
         BatchUnit, intf['VV'] a BatchComplex. Anything else -- BPR,
         near_range, residual, ref, rep, y, x -- is not what the class
@@ -760,7 +763,7 @@ class BatchCore(dict):
 
         Class conversion happens on EXPLICIT construction only -- BatchWrap(x)
         -- never on a selection or a mask taken from data that already is of
-        this class (N81): wrapping a boolean mask made it floats, and sel()
+        this class: wrapping a boolean mask made it floats, and sel()
         then read the floats as labels and kept the wrong pairs.
         """
         return BatchCore._view_as(type(self), mapping)
@@ -791,7 +794,7 @@ class BatchCore(dict):
 
     @staticmethod
     def _require_float(mapping, what):
-        """THE CLASS HOLDS ITS VALUES (N81): BatchWrap and BatchUnit hold float grids
+        """THE CLASS HOLDS ITS VALUES: BatchWrap and BatchUnit hold float grids
         only. `what` names the class and its values in the error."""
         for name, dt in BatchCore._named_dtypes(mapping or {}):
             if dt.kind != 'f':
@@ -800,7 +803,7 @@ class BatchCore(dict):
     @staticmethod
     def _as_class(klass, mapping, view=False):
         """`klass` over an operation's result when the class keeps its values,
-        otherwise a plain Batch (N81).
+        otherwise a plain Batch.
 
         A BatchWrap holds wrapped float phase and a BatchUnit float units: a
         comparison, ~, np.isfinite() or astype(bool) of either is a mask, not a
@@ -861,8 +864,8 @@ class BatchCore(dict):
 
     def __getattr__(self, name: str):
         """Attribute-style access to a variable or coordinate: `x.name` is
-        `x['name']`, a Batch of DataArrays, as xarray's ds.name is ds['name']
-        (N81). Only names that are not methods reach here, as in xarray."""
+        `x['name']`, a Batch of DataArrays, as xarray's ds.name is ds['name'].
+        Only names that are not methods reach here, as in xarray."""
         if name.startswith('_') or name in ('keys', 'values', 'items', 'get'):
             raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
@@ -874,7 +877,7 @@ class BatchCore(dict):
         except KeyError:
             raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'") from None
 
-    # A BATCH OF DATAARRAYS TAKES EVERY CORE METHOD DIRECTLY (N81). A method on the
+    # A BATCH OF DATAARRAYS TAKES EVERY CORE METHOD DIRECTLY. A method on the
     # grids alone works variable by variable (_vars_of): a DataArray in, a DataArray
     # out, or the method's own named outputs (aspect(), stl()). A method that needs
     # the Dataset's non-grid variables -- radar_wavelength, BPR, the radar geometry --
@@ -906,7 +909,7 @@ class BatchCore(dict):
                             if name in BatchCore._DA_AS_DATASETS or not isinstance(attr, FunctionType):
                                 return routed
 
-                            # A MODULE METHOD gives its result in core's form (N133): one (y, x) grid per burst comes back
+                            # A MODULE METHOD gives its result in core's form: one (y, x) grid per burst comes back
                             # as the DataArray, as core's own methods return it (_form), not as a one-variable Dataset
                             def call(*args, **kwargs):
                                 return BatchCore._as_dataarrays(routed(*args, **kwargs))
@@ -917,7 +920,7 @@ class BatchCore(dict):
 
     @staticmethod
     def _as_dataarrays(result):
-        """What a module method returned for a Batch of DataArrays, in core's form (N133, _form): a Batch whose every
+        """What a module method returned for a Batch of DataArrays, in core's form (_form): a Batch whose every
         burst is a Dataset of ONE (y, x) grid comes back as the grids' DataArrays, named as the grids are. Anything else
         (several variables, a burst without a grid, not a Batch) is returned as it is."""
         if not isinstance(result, BatchCore) or not len(result):
@@ -946,7 +949,7 @@ class BatchCore(dict):
     @staticmethod
     def _needs_dataset(batch, what, names, action='Call it on the Dataset batch x.'):
         """A method that needs the Dataset's non-grid variables `names` RAISES for a Batch
-        of DataArrays (N81): a DataArray does not carry them, and without them the result
+        of DataArrays: a DataArray does not carry them, and without them the result
         is another one, silently -- a fit without its baselines, a trend without its epoch."""
         first = next(iter(dict.values(batch)), None)
         if isinstance(first, xr.DataArray):
@@ -954,16 +957,9 @@ class BatchCore(dict):
                             f"x['{first.name}'] does not carry. {action}")
 
     @staticmethod
-    def _require_model(model, what):
-        """predict() and mix() take the Batch a fit returned: None (the name of a fit that did not run, or an
-        argument left out) raises the short error here, not an AttributeError or a TypeError of `in None`."""
-        if model is None:
-            raise TypeError(f'ERROR: {what}() needs a model, got None. Pass what fit1d(), fit1d_network() or trend2d() returned.')
-
-    @staticmethod
     def _needs_vars(batch, what, names, action='Call it on the Dataset batch x.'):
         """_needs_dataset(), and a Dataset burst without any of `names` RAISES too, naming
-        them (N81): x[['VV']] drops them as x['VV'] does, and the result is then another
+        them: x[['VV']] drops them as x['VV'] does, and the result is then another
         one, silently -- no height term, or another reference date."""
         BatchCore._needs_dataset(batch, what, names, action)
         for key, ds in dict.items(batch):
@@ -992,20 +988,20 @@ class BatchCore(dict):
 
     @staticmethod
     def _is_dataarray_batch(batch) -> bool:
-        """A Batch of DataArrays (N81): processed as xarray processes a DataArray, with or
+        """A Batch of DataArrays: processed as xarray processes a DataArray, with or
         without (y, x) -- only a Batch of Datasets applies its operators to the grids only."""
         return isinstance(next(iter(dict.values(batch)), None), xr.DataArray)
 
     @staticmethod
     def _is_grid(da) -> bool:
-        """A GRIDDED variable carries both y and x (N81)."""
+        """A GRIDDED variable carries both y and x."""
         return 'y' in da.dims and 'x' in da.dims
 
     @staticmethod
     def _vars_of(value) -> dict:
         """{name: DataArray} of one burst: a Dataset's variables, or a DataArray as its own
         one variable. A method that works variable by variable takes a Batch of DataArrays
-        directly through it (N81), with no Dataset built and no name required."""
+        directly through it, with no Dataset built and no name required."""
         if isinstance(value, xr.DataArray):
             return {value.name: value}
         return {v: value[v] for v in value.data_vars}
@@ -1015,27 +1011,48 @@ class BatchCore(dict):
         """THE BURSTS IN ACQUISITION ORDER, earliest first: the one order of every merge
         of bursts, to_dataset() and fit1d_network()'s seams, where the MOST RECENT burst wins.
 
-        Read from each burst's OWN startTime variable (decided 2026-10-01), the one
+        Read from each burst's OWN startTime variable, the one
         a stack loads per date and pairs() gives per pair (the earlier of its two
         dates): a burst comes at its earliest startTime. S1 stores keep its fraction
         (since 2026-10-01: the subswaths of one burst number start within a second);
         equal times, in older whole-second stores, keep the fullBurstID order. NISAR
         keeps whole seconds, its scenes being about 35 s apart. A batch without startTime -- a
-        transform grid or a Batch of DataArrays, by design (user, 2026-10-01) -- is
+        transform grid or a Batch of DataArrays, by design -- is
         ordered by the fullBurstID numbers: within a track they count the
         acquisition cycles along the orbit, and the subswaths of a cycle are
         acquired IW1, IW2, IW3. The scene names of the other preprocessors are
         ordered the same way, by their numbers: track and frame, the frame counting
         along the orbit (NISAR 113_079, ALOS-2 129_4450_F4, ALOS-1 216_0680_343,
-        Envisat and ERS ENV_399_2781_IS2, ERS_399_2781_IS2). Bursts only some of
+        Envisat and ERS ENV_399_2781_IS2, ERS_399_2781_IS2). The frame numbering
+        restarts along the orbit (frames 0 to 7199 of the cycle, 7199 followed by 0):
+        where the frame numbers of one track span more than half the cycle, the
+        low numbers, below half the cycle, come after the high ones. Bursts only some of
         which carry startTime, or names of no such form, are ordered so with a WARNING."""
         import re
         import dask
         keys = list(batch.keys())
+        # the frame numbers of one cycle along the orbit, restarting at 0 after the last
+        cycle = 7200
 
         def natural(key):
             return [(0, int(p), '') if p.isdigit() else (1, 0, p) for p in re.split(r'(\d+)', str(key)) if p]
-        by_name = sorted(keys, key=natural)
+        # <track>_<burst or frame>[_<subswath or beam>], with the mission prefix of the ESA scenes
+        form = r'([A-Z]+_)?(\d+)_(\d+)(_[A-Z]*\d+)?'
+        parts = {k: re.fullmatch(form, str(k)) for k in keys}
+        # the frames of each track (mission prefix and track): a track whose frames span more than
+        # half the cycle crosses the restart, and its low frames are counted one cycle later
+        frames = {}
+        for k, m in parts.items():
+            if m:
+                frames.setdefault((m.group(1), int(m.group(2))), []).append(int(m.group(3)))
+        wraps = {t for t, f in frames.items() if max(f) - min(f) > cycle // 2}
+
+        def along_orbit(key):
+            m = parts[key]
+            if not m or (m.group(1), int(m.group(2))) not in wraps or int(m.group(3)) >= cycle // 2:
+                return natural(key)
+            return natural(f'{m.group(1) or ""}{m.group(2)}_{int(m.group(3)) + cycle}{m.group(4) or ""}')
+        by_name = sorted(keys, key=along_orbit)
         if len(keys) < 2:
             return by_name
         timed = [isinstance(v, xr.Dataset) and 'startTime' in v.data_vars for v in (dict.__getitem__(batch, k) for k in keys)]
@@ -1045,8 +1062,7 @@ class BatchCore(dict):
             first = {k: np.min(np.asarray(s, dtype='datetime64[us]')) for k, s in zip(keys, starts)}
             rank = {k: i for i, k in enumerate(by_name)}
             return sorted(keys, key=lambda k: (first[k], rank[k]))
-        # <track>_<burst or frame>[_<subswath or beam>], with the mission prefix of the ESA scenes
-        other = [str(k) for k in keys if not re.fullmatch(r'([A-Z]+_)?\d+_\d+(_[A-Z]*\d+)?', str(k))]
+        other = [str(k) for k in keys if not parts[k]]
         if other:
             print(f"WARNING: {who}(): {', '.join(other[:3])}{', ...' if len(other) > 3 else ''} "
                   f"{'is not a fullBurstID' if len(other) == 1 else 'are not fullBurstIDs'}: bursts ordered by name.")
@@ -1077,7 +1093,7 @@ class BatchCore(dict):
 
     @staticmethod
     def _form(value, out_vars, **dataset_kwargs):
-        """A burst's result in its input's form (N81): a DataArray burst gives its one
+        """A burst's result in its input's form: a DataArray burst gives its one
         output variable back as a DataArray, named as the output is; a Dataset burst gives
         xr.Dataset(out_vars, **dataset_kwargs). No Dataset is built for a DataArray.
         A DataArray with no output -- no (y, x) grid, or not one the method takes -- RAISES."""
@@ -1093,7 +1109,7 @@ class BatchCore(dict):
 
     @staticmethod
     def _no_grid_error(value, who='x'):
-        """THE ERROR FOR A BURST WITHOUT ANY (y, x) GRID (N81), _form's text: a DataArray
+        """THE ERROR FOR A BURST WITHOUT ANY (y, x) GRID, _form's text: a DataArray
         names itself and its dims, a Dataset lists its variables. `who` names the argument."""
         if isinstance(value, xr.DataArray):
             return TypeError(f"ERROR: {who}['{value.name}'] has no (y, x) grid, dims {tuple(value.dims)}.")
@@ -1104,7 +1120,7 @@ class BatchCore(dict):
     @staticmethod
     def _weight_of(w, var):
         """The weight grid of one burst for the data grid `var`: a DataArray weight weights
-        every grid as it is (N81); a Dataset weight gives the grid of the same name for a
+        every grid as it is; a Dataset weight gives the grid of the same name for a
         Dataset's grid (_weight() matched the names), or its one grid for a DataArray, whose
         name is never compared (_weight() refused a weight with several)."""
         if w is None or isinstance(w, xr.DataArray):
@@ -1120,7 +1136,7 @@ class BatchCore(dict):
 
     @staticmethod
     def _grid_vars(ds) -> list:
-        """The gridded variables of a Dataset; a Dataset without any RAISES (N81)."""
+        """The gridded variables of a Dataset; a Dataset without any RAISES."""
         grids = [v for v in ds.data_vars if 'y' in ds[v].dims and 'x' in ds[v].dims]
         if not grids:
             names = [str(v) for v in ds.data_vars]
@@ -1134,7 +1150,7 @@ class BatchCore(dict):
 
     @staticmethod
     def _mask_names(mgrids, names, how):
-        """THE MASK RULE (N81): a Dataset mask masks each grid `names` holds by its
+        """THE MASK RULE: a Dataset mask masks each grid `names` holds by its
         grid of the same name (`mgrids`); a grid it lacks RAISES. There is no
         case where one mask grid masks every grid: that is a DataArray mask."""
         for n in names:
@@ -1144,7 +1160,7 @@ class BatchCore(dict):
 
     @staticmethod
     def _mask_of_dataarray(mask, da, how, what='mask'):
-        """THE VARIABLE OF A DATASET FOR A DATAARRAY (N81): a DataArray is one variable by
+        """THE VARIABLE OF A DATASET FOR A DATAARRAY: a DataArray is one variable by
         design and compares to a DataArray or to a Dataset of one variable, so its name
         is NEVER compared -- that is a Dataset's rule, which has many. A Dataset (`what`:
         a mask, a merged Dataset) gives its one variable (its one (y, x) grid for a
@@ -1162,8 +1178,8 @@ class BatchCore(dict):
 
     @staticmethod
     def _no_grid(what, value):
-        """THE ERROR FOR A MASK OR A WEIGHT WITHOUT (y, x) on Dataset data (N81,
-        decided): it RAISES, never broadcasts -- such a mask is commonly a reduction,
+        """THE ERROR FOR A MASK OR A WEIGHT WITHOUT (y, x) on Dataset data: it
+        RAISES, never broadcasts -- such a mask is commonly a reduction,
         arr.mean(), that dropped y and x, and broadcast it is very hard to find."""
         if isinstance(value, xr.Dataset):
             names = list(value.data_vars)
@@ -1175,7 +1191,7 @@ class BatchCore(dict):
 
     @staticmethod
     def _mask_grid(mask):
-        """THE MASK RULE (N81): a DataArray mask masks every grid of a Dataset; a
+        """THE MASK RULE: a DataArray mask masks every grid of a Dataset; a
         mask without (y, x) RAISES there, as a Dataset mask without grids does. (A
         Batch of DataArrays takes its mask directly, as in xarray.)"""
         if isinstance(mask, xr.DataArray) and not BatchCore._is_grid(mask):
@@ -1190,8 +1206,20 @@ class BatchCore(dict):
         return BatchCore._grid_vars(mask)
 
     @staticmethod
+    def _mask_extra_dims(mask, data, how):
+        """A mask must not add dimensions to the data: xarray broadcasts a mask
+        dimension the data lacks (a `pair` mask on a `date` stack) into the
+        result without a word, so such a mask RAISES."""
+        extra_dims = set(mask.dims) - set(data.dims)
+        if extra_dims:
+            raise ValueError(
+                f"{how}() mask has extra dimensions {extra_dims} not in data. "
+                f"Reduce the mask first, e.g. mask.mean() or mask.min() to collapse extra dims."
+            )
+
+    @staticmethod
     def _weight(weight, data=None, name='weight', required=False, by_name=True):
-        """A WEIGHT IS A BATCHUNIT (N81), checked where a function starts.
+        """A WEIGHT IS A BATCHUNIT, checked where a function starts.
 
         None is no weight. Anything but a BatchUnit RAISES: the Batches methods
         took their second element only when it was a BatchUnit and dropped any
@@ -1234,7 +1262,7 @@ class BatchCore(dict):
                              f'Give a {name} for every burst.')
         for k in data.keys():
             wv = dict.get(weight, k)
-            # a Dataset weight without (y, x) grids RAISES (N81, decided): it broadcast, or
+            # a Dataset weight without (y, x) grids RAISES: it broadcast, or
             # failed deep in the kernel on a shape
             if isinstance(wv, xr.Dataset) and not any(BatchCore._is_grid(wv[n]) for n in wv.data_vars):
                 raise BatchCore._no_grid(name, wv)
@@ -1279,7 +1307,7 @@ class BatchCore(dict):
 
     @staticmethod
     def _binary_vars(ds, other, op):
-        """`op(ds, other)` by THE OPERATOR RULE (N81), for every operator on a burst.
+        """`op(ds, other)` by THE OPERATOR RULE, for every operator on a burst.
 
         A Dataset is a container of GRIDS: an operator acts on its gridded
         variables -- those carrying both y and x -- and every other variable
@@ -1435,7 +1463,7 @@ class BatchCore(dict):
 
     @staticmethod
     def _is_operand(other):
-        """The other operand of a binary operator, by type (GKB U5): a scalar or an array of the operator rule, or a dict -- a
+        """The other operand of a binary operator, by type: a scalar or an array of the operator rule, or a dict -- a
         BatchCore is one, and align() passes its per-burst coefficients as a plain dict. Any other object, a Stack or a list,
         is not an operand: the operator returns NotImplemented and Python raises its own TypeError."""
         return isinstance(other, _RULE_OPERANDS + (dict,))
@@ -1465,11 +1493,42 @@ class BatchCore(dict):
     def __le__(self, other):   return self._binop(other, operator.le)
     def __eq__(self, other):   return self._binop(other, operator.eq)
     def __ne__(self, other):   return self._binop(other, operator.ne)
-    def __and__(self, other):  return self._binop(other, operator.and_)
-    def __or__(self, other):   return self._binop(other, operator.or_)
+
+    @staticmethod
+    def _bitwise_grids(sym, *operands):
+        """`&`, `|` and `~` are bitwise: numpy defines them on boolean and integer arrays only and raises its own ufunc
+        error on a float or complex one. The grids of every batch or array operand are checked by dtype, which is
+        metadata (nothing is computed), before the operator runs; a scalar operand is left to numpy, and an object that
+        is not an operand still gets NotImplemented from _binop()."""
+        for obj in operands:
+            if isinstance(obj, BatchCore):
+                items = obj.values()
+            elif isinstance(obj, (xr.Dataset, xr.DataArray)):
+                items = (obj,)
+            else:
+                continue
+            for ds in items:
+                arrays = [ds] if isinstance(ds, xr.DataArray) else \
+                    [ds[v] for v in ds.data_vars if 'y' in ds[v].dims and 'x' in ds[v].dims]
+                for da in arrays:
+                    if da.dtype.kind not in 'biu':
+                        raise TypeError(f"ERROR: {sym} needs boolean or integer grids, got {da.dtype} '{da.name}'.")
+
+    def __and__(self, other):
+        if isinstance(other, _RULE_OPERANDS + (BatchCore,)):
+            BatchCore._bitwise_grids('&', self, other)
+        return self._binop(other, operator.and_)
+
+    def __or__(self, other):
+        if isinstance(other, _RULE_OPERANDS + (BatchCore,)):
+            BatchCore._bitwise_grids('|', self, other)
+        return self._binop(other, operator.or_)
+
     # the mask a comparison made carries its metadata unchanged, and numpy has no ~ for a string or a float
-    def __invert__(self):      return self._result({k: BatchCore._binary_vars(v, None, lambda a, _: ~a)
-                                                    for k, v in self.items()}, view=True)
+    def __invert__(self):
+        BatchCore._bitwise_grids('~', self)
+        return self._result({k: BatchCore._binary_vars(v, None, lambda a, _: ~a)
+                             for k, v in self.items()}, view=True)
 
     # reversed ops
     __rgt__ = __gt__
@@ -1674,9 +1733,14 @@ class BatchCore(dict):
     #     # 2) broadcast a single mask/scalar to every var
     #     return self.map_da(lambda da: da.where(cond, other, **kwargs), **kwargs)
 
-    def where(self, cond, other=np.nan, **kwargs):
+    def where(self, cond, other=xr.core.dtypes.NA, **kwargs):
         """
         Batch-wise .where: keep the values where `cond` is True, `other` elsewhere.
+
+        `other` defaults to xarray's missing value (xarray.core.dtypes.NA), as
+        xarray's own where(): NaN in the grid's dtype for float and complex
+        grids, and an integer or bool grid promoted to the float dtype xarray
+        picks for it.
 
         `cond` is a Batch with the same bursts (a mask per burst, reindexed to
         each grid's coordinates), or a scalar or a DataArray applied to every
@@ -1689,7 +1753,7 @@ class BatchCore(dict):
         >>> ph.where(corr > 0.3)          # VV by corr's VV (and VH by VH)
         >>> ph.where(corr['VV'] > 0.3)    # every grid by corr's VV
 
-        THE MASK RULE (N81): only the (y, x) variables are masked, everything
+        THE MASK RULE: only the (y, x) variables are masked, everything
         else passes through, and the mask's own metadata plays no part. A
         DATASET mask (corr > 0.3) masks each grid by its grid of the SAME NAME
         -- VV by VV, VH by VH -- and a grid it lacks raises; a DATAARRAY mask
@@ -1718,12 +1782,7 @@ class BatchCore(dict):
                     new_ds = ds.copy()
                     for var in names:
                         mask_da = mask_obj[var]
-                        extra_dims = set(mask_da.dims) - set(ds[var].dims)
-                        if extra_dims:
-                            raise ValueError(
-                                f"where() mask has extra dimensions {extra_dims} not in data. "
-                                f"Reduce the mask first, e.g. mask.mean() or mask.min() to collapse extra dims."
-                            )
+                        BatchCore._mask_extra_dims(mask_da, ds[var], 'where')
                         mask_da = mask_da.reindex_like(ds[var], method='nearest')
                         new_ds[var] = ds[var].where(mask_da, other, **kwargs)
                     out[k] = new_ds
@@ -1743,12 +1802,7 @@ class BatchCore(dict):
                     ref_da = ds
 
                 # Deny broadcasting: mask must not add dimensions to data
-                extra_dims = set(mask_da.dims) - set(ref_da.dims)
-                if extra_dims:
-                    raise ValueError(
-                        f"where() mask has extra dimensions {extra_dims} not in data. "
-                        f"Reduce the mask first, e.g. mask.mean() or mask.min() to collapse extra dims."
-                    )
+                BatchCore._mask_extra_dims(mask_da, ref_da, 'where')
 
                 mask_da = mask_da.reindex_like(ref_da, method='nearest')
 
@@ -1768,7 +1822,7 @@ class BatchCore(dict):
             return type(self)(out)
 
         # A PLAIN XARRAY MASK without (y, x) RAISES for a Batch of Datasets, as mask() raises
-        # for it (N81, decided): their operators apply to the (y, x) grids only, and such a
+        # for it: their operators apply to the (y, x) grids only, and such a
         # mask is commonly a reduction, arr.mean(), that dropped y and x, and broadcast it is
         # very hard to find. A Batch of DataArrays takes it directly, as xarray does
         if not BatchCore._is_dataarray_batch(self):
@@ -1785,7 +1839,9 @@ class BatchCore(dict):
                                                    other, **kwargs), **kwargs)
         # fallback: single scalar or DataArray broadcast
         # DataArray case seems not usefull because Batch datasets differ in shape
-        return self.map_da(lambda da: da.where(cond, other, **kwargs), **kwargs)
+        # EVERY grid is masked, whatever its dtype, as a Batch mask masks it: the numeric-only map
+        # helpers pass a boolean grid through, so it came back unmasked
+        return self._result(self._map_grids(lambda da: da.where(cond, other, **kwargs), _numeric_only=False, **kwargs))
 
     def combine_first(self, other: 'BatchCore') -> 'BatchCore':
         """
@@ -1856,7 +1912,7 @@ class BatchCore(dict):
 
         return type(self)(out)
 
-    def mask(self, mask, other=np.nan):
+    def mask(self, mask, other=xr.core.dtypes.NA):
         """
         Apply a mask to each burst.
 
@@ -1880,9 +1936,14 @@ class BatchCore(dict):
               polygons do not reach is left out, and no burst left raises ValueError
             A Batch of DataArrays needs no (y, x) grid: it takes the mask
             directly, as where() does -- a Dataset mask's one variable, no
-            name compared -- with or without (y, x).
+            name compared -- with or without (y, x). A mask with a dimension
+            the grid lacks (a `pair` mask on a `date` stack) raises ValueError,
+            as in where(): it is never broadcast into the grid.
         other : scalar, optional
-            Value to use for masked elements. Default is np.nan.
+            Value to use for masked elements. Default is xarray's missing
+            value (xarray.core.dtypes.NA), as in where(): NaN in the grid's
+            dtype for float and complex grids, and an integer or bool grid
+            promoted to the float dtype xarray picks for it.
 
         Returns
         -------
@@ -1965,11 +2026,11 @@ class BatchCore(dict):
                                 _geometry_mask_block, y=yv, x=xv, geoms=geoms, res=(rx, ry), dtype=bool)
                     return xr.DataArray(masks[key], dims=('y', 'x'), coords={'y': ds.y, 'x': ds.x})
 
-                # the values outside the polygons are NaN, as before; the other variables pass unchanged
+                # the values outside the polygons are `other`; the other variables pass unchanged
                 if isinstance(ds, xr.DataArray):
-                    ds = ds.where(inside_of(ds))
+                    ds = ds.where(inside_of(ds), other)
                 else:
-                    ds = ds.assign({name: var.where(inside_of(var)) for name, var in ds.data_vars.items()
+                    ds = ds.assign({name: var.where(inside_of(var), other) for name, var in ds.data_vars.items()
                                     if 'y' in var.dims and 'x' in var.dims})
                 out[key] = ds
             if not out:
@@ -1990,13 +2051,13 @@ class BatchCore(dict):
                                                            other), key)
             return type(self)(out)
 
-        # Handle xarray mask by THE MASK RULE (N81), as where() takes it: a Dataset
+        # Handle xarray mask by THE MASK RULE, as where() takes it: a Dataset
         # mask masks each grid by its grid of the same name, and a grid it lacks
         # raises; a DataArray mask masks every grid; the mask's other variables
         # play no part (its first variable was taken before, and a metadata
         # variable first raised "must be ... of boolean type" on a valid mask)
         # -- for a Batch of Datasets, whose mask needs (y, x). A BATCH OF DATAARRAYS NEEDS
-        # NO GRID (N81): it takes its mask directly, as where() does, with or without (y, x),
+        # NO GRID: it takes its mask directly, as where() does, with or without (y, x),
         # a Dataset mask's one variable: a DataArray is one variable, no name is compared
         das = BatchCore._is_dataarray_batch(self)
         by_name = isinstance(mask, xr.Dataset)
@@ -2025,18 +2086,22 @@ class BatchCore(dict):
 
         out = {}
         for key, ds in self.items():
+            # a mask dimension the data lacks RAISES, as in where(): xarray would broadcast it into the grid
             if by_name:
                 if isinstance(ds, xr.DataArray):
+                    BatchCore._mask_extra_dims(masks[ds.name], ds, 'mask')
                     out[key] = ds.where(_on(masks[ds.name], ds), other)
                     continue
                 names = BatchCore._grid_vars(ds)
                 BatchCore._mask_names(list(masks) or mask_vars or ['name'], names, 'mask')
                 masked = ds.copy()
                 for v in names:
+                    BatchCore._mask_extra_dims(masks[v], ds[v], 'mask')
                     masked[v] = ds[v].where(masks[v].reindex(y=ds.y, x=ds.x, method='nearest'), other)
                 out[key] = masked
                 continue
             if isinstance(ds, xr.DataArray):
+                BatchCore._mask_extra_dims(mask, ds, 'mask')
                 out[key] = ds.where(_on(mask, ds), other)
                 continue
             # the fastest way to align mask to burst coordinates
@@ -2049,6 +2114,8 @@ class BatchCore(dict):
             # with "can only concatenate str to str", and a mask says nothing
             # about the burst a grid was measured in anyway.
             _grids = BatchCore._grid_vars(ds)
+            for v in _grids:
+                BatchCore._mask_extra_dims(mask, ds[v], 'mask')
             _meta = [v for v in ds.data_vars if v not in _grids]
             # preserve original chunking structure for lazy computation
             masked = ds[_grids].where(mask_burst, other)
@@ -2070,12 +2137,20 @@ class BatchCore(dict):
         Parameters
         ----------
         geometry : GeoDataFrame, GeoSeries, or Shapely Geometry
-            Geometry whose bounding box defines the crop extent.
+            Geometry whose bounding box defines the crop extent. A Shapely
+            Geometry carries no CRS: it is in the batch CRS.
 
         Returns
         -------
         Batch
-            Cropped batch with same type as self.
+            Cropped batch with same type as self; a burst with no pixel in
+            the rectangle is left out.
+
+        Raises
+        ------
+        ValueError
+            No burst intersects the geometry (e.g. a lon/lat Shapely Geometry
+            on a projected batch).
 
         Examples
         --------
@@ -2131,6 +2206,9 @@ class BatchCore(dict):
             if clipped.y.size > 0 and clipped.x.size > 0:
                 out[key] = clipped
 
+        # no burst left RAISES, as in mask(): an empty batch looks like a valid result
+        if not out:
+            raise ValueError("ERROR: no burst intersects the geometry.")
         return type(self)(out)
 
     def __pow__(self, exponent, **kwargs):
@@ -2651,6 +2729,34 @@ class BatchCore(dict):
                        and isinstance(coord[1], BatchCore)}
         
         if batch_coords:
+            def _results(ds, value):
+                """{name: DataArray} of the result variables of one burst of a Batch coordinate. THE OPERATOR RULE
+                carries a burst's non-grid variables (its radar metadata) through every operation and reduction
+                unchanged, so in a Dataset value the target burst's own non-grid variables are not results; a
+                DataArray is its own one result. A Dataset of such variables only gives them all."""
+                variables = BatchCore._vars_of(value)
+                if isinstance(value, xr.DataArray) or not isinstance(ds, xr.Dataset):
+                    return variables
+                carried = {v for v in ds.data_vars if not BatchCore._is_grid(ds[v])}
+                results = {v: a for v, a in variables.items() if v not in carried}
+                return results or variables
+
+            # a Batch coordinate gives one result variable per burst, whose values are placed on the given dims by
+            # position (the dims names of the variable do not matter, its number of dims does): checked on the
+            # metadata of every burst before any value is computed below
+            for name, (dims, batch) in batch_coords.items():
+                want = (dims,) if isinstance(dims, str) else tuple(dims)
+                for key, ds in self.items():
+                    if key not in batch:
+                        continue
+                    variables = _results(ds, batch[key])
+                    if len(variables) != 1:
+                        raise ValueError(f"ERROR: assign_coords(): '{name}' takes one result variable per burst, burst "
+                                         f"'{key}' has {len(variables)}: {[str(v) for v in variables]}.")
+                    v, var = next(iter(variables.items()))
+                    if var.ndim != len(want):
+                        raise ValueError(f"ERROR: assign_coords(): '{name}' takes {len(want)}-D values for dims {want}, "
+                                         f"burst '{key}' variable '{v}' is {var.ndim}-D {tuple(var.dims)}.")
             # Per-burst coordinate assignment
             result = {}
             for key, ds in self.items():
@@ -2658,9 +2764,8 @@ class BatchCore(dict):
                 for name, coord in coords.items():
                     if name in batch_coords:
                         dims, batch = coord
-                        # Get this burst's values from the batch: its first variable, or a
-                        # DataArray burst itself (N81)
-                        data = next(iter(BatchCore._vars_of(batch[key]).values()))
+                        # this burst's values from the batch: its one result variable (checked above)
+                        data = next(iter(_results(ds, batch[key]).values()))
                         # Compute lazy arrays - coordinates should never be lazy
                         values = data.compute().values if hasattr(data.data, 'compute') else data.values
                         ds_coords[name] = (dims, values)
@@ -2679,18 +2784,7 @@ class BatchCore(dict):
             if isinstance(data, xr.DataArray):
                 values = data.values
                 return xr.DataArray(values if data.ndim > 0 else np.array([values]), dims=dims)
-            
-            # Handle BatchComplex
-            if isinstance(data, type(self)):
-                first_ds = next(iter(data.values()))
-                if isinstance(first_ds, xr.DataArray):
-                    values = first_ds.values
-                    return xr.DataArray(values if first_ds.ndim > 0 else np.array([values]), dims=dims)
-                elif isinstance(first_ds, xr.Dataset):
-                    coord_name = first_ds.dims[0]
-                    values = first_ds.coords[coord_name].values
-                    return xr.DataArray(values if not np.isscalar(values) else np.array([values]), dims=dims)
-            
+
             # Handle objects with values attribute
             if hasattr(data, 'values'):
                 values = data.values() if callable(data.values) else data.values
@@ -3018,7 +3112,7 @@ class BatchCore(dict):
         the input. A solution or weight in other (y, x) chunks is rechunked to
         the observed's, with one WARNING per call; other pair chunks raise one
         line. A date-based solution is reconstructed per pair first; its own date
-        chunks are kept (GMT U3).
+        chunks are kept.
 
         Parameters
         ----------
@@ -3041,19 +3135,19 @@ class BatchCore(dict):
         from .BatchComplex import BatchComplex
         from .BatchWrap import BatchWrap
 
-        # a BatchUnit (N81), for every burst this computes: those of both self and solution
+        # a BatchUnit, for every burst this computes: those of both self and solution
         weight = BatchCore._weight(weight, {k: dict.__getitem__(self, k) for k in self if k in solution})
         from .utils_dask import warn_secondary
         moved = []
 
         # Detect solution type: pair-based, date-based, or velocity (spatial-only).
-        # Every burst's variables through _vars_of: a DataArray is its own one (N81)
+        # Every burst's variables through _vars_of: a DataArray is its own one
         vars_of = BatchCore._vars_of
 
         def obs_vars_of(value):
             """The observed variables compared: a Dataset's grids (its operators apply to the
             grids only), a DataArray AS IT IS, with or without (y, x) -- broadcast against the
-            solution's grid, as xarray does (N81: a Batch of DataArrays needs no grid)."""
+            solution's grid, as xarray does (a Batch of DataArrays needs no grid)."""
             return {v: a for v, a in vars_of(value).items() if isinstance(value, xr.DataArray) or 'y' in a.dims}
         # THE SOLUTION NEEDS A (y, x) GRID: it gives the form (pairs, dates or a rate) and the
         # pixels of the result -- _form's short error, not an IndexError below
@@ -3119,7 +3213,7 @@ class BatchCore(dict):
 
                 if isinstance(obs_ds, xr.DataArray) and not rmse_vars:
                     continue
-                # a DataArray in, a DataArray out (N81)
+                # a DataArray in, a DataArray out
                 out[key] = BatchCore._form(obs_ds, rmse_vars, attrs=obs_ds.attrs)
             warn_secondary('rmse', moved)
             graph_check('rmse', out, [self, solution, weight])
@@ -3178,7 +3272,7 @@ class BatchCore(dict):
                 if split:
                     out[key] = xr.Dataset(rmse_vars, attrs=self[key].attrs)
                 else:
-                    # a DataArray in, a DataArray out (N81)
+                    # a DataArray in, a DataArray out
                     out[key] = BatchCore._form(obs_ds, rmse_vars, attrs=self[key].attrs)
             warn_secondary('rmse', moved)
             graph_check('rmse', out, [self, solution, weight])
@@ -3251,12 +3345,12 @@ class BatchCore(dict):
                 # the grid of the same name: _weight() raised for one it lacks
                 w_da = BatchCore._weight_of(weight[key], var) if weight is not None and key in weight else None
                 if w_da is not None and var in vars_of(self[key]):
-                    # the weight on the observed's (y, x) chunks; its pair (date) chunks must equal the observed's (GMT U3)
+                    # the weight on the observed's (y, x) chunks; its pair (date) chunks must equal the observed's
                     w_da = utils_stats.align_da(vars_of(self[key])[var], w_da, 'weight', moved)
                 rmse_vars[var] = utils_stats.rms(err_da, tdim, w_da).astype('float32')
             if isinstance(err_ds, xr.DataArray) and not rmse_vars:
                 continue
-            # a DataArray in, a DataArray out (N81)
+            # a DataArray in, a DataArray out
             out[key] = BatchCore._form(err_ds, rmse_vars, attrs=self[key].attrs)
 
         warn_secondary('rmse', moved)
@@ -3291,7 +3385,7 @@ class BatchCore(dict):
             A Batch of DataArrays, of this batch's class unconverted: the
             polynomial evaluated along `dim` (per pair when the coefficients are
             per pair), named after the first gridded variable. A DataArray, so
-            it applies to every grid of the batch it is combined with (N81).
+            it applies to every grid of the batch it is combined with.
 
         Examples
         --------
@@ -3406,7 +3500,7 @@ class BatchCore(dict):
     @staticmethod
     def _window_chunks(ds, window: dict[str, int]) -> dict[str, tuple]:
         """{dim: block sizes} for coarsen() of one burst: the burst's OWN blocks of each coarsened dimension that has more
-        than one block, their boundaries moved up to whole windows (N148: the input's blocks, scaled by the window, and no
+        than one block, their boundaries moved up to whole windows (the input's blocks, scaled by the window, and no
         more of them). The blocks of a dimension are the ones of its variable with the most blocks (_largest_blocks says how
         many); a block that is not whole windows made dask split it again for xarray's reshape. The first block starts at
         the window grid (coarsen() trims to it first), so every boundary is a multiple of the window or the end; two blocks
@@ -3588,7 +3682,7 @@ class BatchCore(dict):
                 # length is read off every (stack, y, x) variable and the
                 # spatial chunks off a stack variable when there is one, picked
                 # by name -- never off whichever variable happens to come first
-                # (a DataArray is its own one variable, N81)
+                # (a DataArray is its own one variable)
                 vars_ = BatchCore._vars_of(ds)
                 rasters = [v for v, a in vars_.items()
                            if a.ndim in (2, 3) and a.dims[-2:] == ('y', 'x')]
@@ -3664,7 +3758,7 @@ class BatchCore(dict):
             result = {}
             floors = []
             for k, ds in self.items():
-                # Find the largest dim-0 among 3D variables (a DataArray is its own one, N81)
+                # Find the largest dim-0 among 3D variables (a DataArray is its own one)
                 vars_ = BatchCore._vars_of(ds)
                 n_stack = 0
                 sample = None
@@ -3728,7 +3822,7 @@ class BatchCore(dict):
         """
         result = {}
         for key, ds in self.items():
-            # a DataArray is its own one variable (N81)
+            # a DataArray is its own one variable
             result[key] = {var: arr.values for var, arr in BatchCore._vars_of(ds).items()}
         return result
 
@@ -3744,7 +3838,7 @@ class BatchCore(dict):
         memory while they exist, so chains like x.compute().dissolve().compute()
         work without holding the intermediate result.
 
-        A Batch of DataArrays is computed as the DataArrays it holds (N81): no
+        A Batch of DataArrays is computed as the DataArrays it holds: no
         Dataset, no temporary name. A batch with nothing lazy comes back as it is.
 
         Returns
@@ -3792,9 +3886,9 @@ class BatchCore(dict):
 
     @staticmethod
     def _persisted(value, input_chunks):
-        """One burst of a persist, a Dataset or a DataArray taken as it is (N81): the
+        """One burst of a persist, a Dataset or a DataArray taken as it is: the
         lazy coordinates materialised, every dask variable holding its cluster data
-        (hold_persisted, N111) and put back on its input chunks (_input_chunks)."""
+        (hold_persisted) and put back on its input chunks (_input_chunks)."""
         import dask.array as da
         from .utils_dask import hold_persisted
 
@@ -3841,7 +3935,7 @@ class BatchCore(dict):
             Coordinate reference system for the output GeoDataFrame.
             If 'auto', uses CRS from the data. If None, returns without CRS conversion.
         debug : bool, optional
-            Print debug information. Default is False.
+            Print the burst and row counts and the timing. Default is False.
 
         Returns
         -------
@@ -3856,10 +3950,12 @@ class BatchCore(dict):
         >>> df = batch.to_dataframe()
         >>> df = batch.to_dataframe(crs=4326)
         """
+        import time
         import geopandas as gpd
         from shapely import wkt
         import pandas as pd
 
+        t0 = time.monotonic()
         if not self:
             return pd.DataFrame()
 
@@ -3928,6 +4024,9 @@ class BatchCore(dict):
 
             if 'fullBurstID' in df.columns and 'burst' in df.columns:
                 df = df.sort_values(by=['fullBurstID', 'burst']).set_index(['fullBurstID', 'burst'])
+            if debug:
+                print(f'DEBUG: to_dataframe(): {len(self)} burst(s), {len(df):,} row(s)'
+                      f'   {time.monotonic() - t0:.1f}s', flush=True)
 
             if crs is not None and crs != native_crs:
                 df = df.to_crs(crs)
@@ -3985,6 +4084,9 @@ class BatchCore(dict):
 
         if 'fullBurstID' in df.columns and 'burst' in df.columns:
             df = df.sort_values(by=['fullBurstID', 'burst']).set_index(['fullBurstID', 'burst'])
+        if debug:
+            print(f'DEBUG: to_dataframe(): {len(self)} burst(s), {len(df):,} row(s)'
+                  f'   {time.monotonic() - t0:.1f}s', flush=True)
 
         if crs is not None and crs != native_crs:
             df = df.to_crs(crs)
@@ -4027,7 +4129,7 @@ class BatchCore(dict):
         spatial = {}
         for key, ds in self.items():
             if isinstance(ds, xr.DataArray):
-                # a DataArray is its own grid and carries no metadata (N81)
+                # a DataArray is its own grid and carries no metadata
                 meta_keys[key] = None
                 spatial[key] = ds
                 continue
@@ -4042,7 +4144,7 @@ class BatchCore(dict):
         from .BatchWrap import BatchWrap
 
         def mean64(a, axis, **kwargs):
-            # the window mean with a float64 (complex128) accumulator, back in the input's dtype (the user, 11-08)
+            # the window mean with a float64 (complex128) accumulator, back in the input's dtype
             acc = np.complex128 if a.dtype.kind == 'c' else np.float64
             return np.nanmean(a, axis=axis, dtype=acc).astype(a.dtype) if a.dtype.kind in 'fc' else np.mean(a, axis=axis, dtype=acc)
         coarse = self._like(spatial).coarsen({'y': yscale, 'x': xscale}, boundary='trim')
@@ -4056,7 +4158,7 @@ class BatchCore(dict):
                     {v: md[v] for v in md.data_vars})
                 result[key].attrs = attrs
 
-        # THE OUTPUT CHUNKS ARE coarsen()'s: each burst's own input chunks scaled by the window, whole windows (N148). They
+        # THE OUTPUT CHUNKS ARE coarsen()'s: each burst's own input chunks scaled by the window, whole windows. They
         # used to be rechunked here to a budget, and a size no chunk divides evenly (a prime) fell to 64-px chunks,
         # many times more of them than the input had
         return result
@@ -4092,6 +4194,12 @@ class BatchCore(dict):
         valid value wins; a burst's nodata never hides an earlier burst's valid
         value; pixels no burst covers hold the nodata value.
 
+        THE STACK DIMENSION (date or pair) IS COMBINED BY POSITION: the n-th
+        slice of every burst goes into the n-th slice of the output, and the
+        output keeps the labels of the earliest burst (its dates or pairs, ref
+        and rep). Bursts of different paths, whose labels differ, are combined
+        so too.
+
         THE NODATA VALUE IS SET BY THE DTYPE: NaN for float and complex grids,
         -1 for signed integers (fit1d_network level and conncomp), 0 for unsigned
         integers (unwrap2d conncomp) and False for bool; every grid keeps its
@@ -4124,7 +4232,7 @@ class BatchCore(dict):
         Returns
         -------
         xr.Dataset
-            Merged data on a unified grid: ALWAYS a Dataset (N81), for one burst
+            Merged data on a unified grid: ALWAYS a Dataset, for one burst
             or many and for a Batch of Datasets or of DataArrays, holding the
             (y, x) variables only -- every one, or the one `polarization` names.
             A burst's other variables have no place on a merged grid. Every
@@ -4160,12 +4268,12 @@ class BatchCore(dict):
         import dask.array as da
         from insardev_toolkit import datagrid
 
-        # NOTHING TO MERGE RAISES (decided): a None result is no input to any next step
+        # NOTHING TO MERGE RAISES: a None result is no input to any next step
         if not len(self):
             raise ValueError('ERROR: to_dataset(): the batch has no bursts. Nothing to merge.')
 
         sample = next(iter(self.values()))
-        # A BATCH OF DATAARRAYS merges as it is (N81): each burst's grid is the DataArray
+        # A BATCH OF DATAARRAYS merges as it is: each burst's grid is the DataArray
         # itself, named as the DataArray in the Dataset returned, as for any batch
         if isinstance(sample, xr.DataArray) and sample.name is None:
             raise TypeError("ERROR: to_dataset() needs a named DataArray batch. Name it: x.rename('name').")
@@ -4220,7 +4328,7 @@ class BatchCore(dict):
         first_datas = datas_by_pol[first_pol]
 
         # Handle stack dimension - preserve original coordinate values. EACH VARIABLE ITS
-        # OWN (N81): a Stack's grids differ -- VV (date, y, x), ele (y, x) -- and the first
+        # OWN: a Stack's grids differ -- VV (date, y, x), ele (y, x) -- and the first
         # one's stack dimension indexed a 2-D grid as 3-D; a 2-D grid is one 'fake' slice
         # (read as its own 2-D blocks below: no expand_dims layer on the input)
         stack_of = {}
@@ -4295,14 +4403,14 @@ class BatchCore(dict):
         # Build result for each polarization: ONE TASK PER OUTPUT BLOCK, and one per input-block piece it
         # cuts (the dates of its stack chunk in one task); a whole input block is read as itself. The merge
         # functions are module level
-        # (_tile_for_dask, _merge_stack_for_dask). THE STACK CHUNKS ARE THE INPUT'S (the user, 2026-10-31):
+        # (_tile_for_dask, _merge_stack_for_dask). THE STACK CHUNKS ARE THE INPUT'S:
         # a block of the output holds the dates of one input stack chunk, looped inside its task.
         from dask.base import tokenize
         from dask._task_spec import Task, TaskRef
         from dask.highlevelgraph import HighLevelGraph
 
         results = {}
-        # AN INTEGER OR BOOLEAN GRID KEEPS ITS DTYPE (decided): no NaN, so its nodata value
+        # AN INTEGER OR BOOLEAN GRID KEEPS ITS DTYPE: no NaN, so its nodata value
         # is set by the dtype (_nodata_of: -1 signed, 0 unsigned, False bool), transparent
         # in overlaps and filling the pixels no burst covers -- ONE WARNING names them all
         nodata_of = {pol: _nodata_of(datas_by_pol[pol][0].dtype) for pol in polarizations}
@@ -4389,7 +4497,7 @@ class BatchCore(dict):
                 result = result.isel({stackvar: 0}, drop=True)
             results[pol] = result
 
-        # ALWAYS A DATASET (N81), of the one polarization requested or of all of them
+        # ALWAYS A DATASET, of the one polarization requested or of all of them
         #
         # BOTH KWARGS STATED, not left to the default. Every DataArray here
         # was built from the SAME `ys` and `xs` (each with its own stack
@@ -4435,6 +4543,9 @@ class BatchCore(dict):
         becomes `<name>_amp` and `<name>_phase` (degrees) -- the form the
         quantity is read in, and lossless, where `real`/`imag` are the fit's
         own basis and neither means anything alone.
+
+        EACH VARIABLE'S OWN date or pair dimension becomes its labelled
+        columns, so the order of the variables does not change them.
 
         MATERIALISED BLOCK BY BLOCK, NOT ALL AT ONCE. `compute()` persists the
         whole batch into cluster memory, which is right when the result is a
@@ -4520,14 +4631,18 @@ class BatchCore(dict):
             if not names:
                 pbar.update(1)
                 continue
-            dim = next((d for d in ('date', 'pair')
-                        if d in ds[names[0]].dims), None)
-            labels = []
-            if dim is not None:
-                vals = np.asarray(ds[dim].values)
-                labels = [np.datetime_as_string(v, unit='D').replace('-', '')
-                          if np.issubdtype(vals.dtype, np.datetime64)
-                          else str(v) for v in vals]
+            # the date or pair dimension of EACH variable, and its labels
+            dims_of, labels_of = {}, {}
+            for name in names:
+                dim = next((d for d in ('date', 'pair')
+                            if d in ds[name].dims), None)
+                dims_of[name] = dim
+                if dim is not None:
+                    vals = np.asarray(ds[dim].values)
+                    labels_of[name] = [
+                        np.datetime_as_string(v, unit='D').replace('-', '')
+                        if np.issubdtype(vals.dtype, np.datetime64)
+                        else str(v) for v in vals]
 
             yv = np.asarray(ds['y'].values)
             xv = np.asarray(ds['x'].values)
@@ -4540,8 +4655,10 @@ class BatchCore(dict):
                 d = arr.data
                 if not hasattr(d, 'to_delayed'):
                     d = da.from_array(np.asarray(d), chunks=d.shape)
-                if dim is not None and dim in arr.dims:
-                    d = d.rechunk({arr.dims.index(dim): -1})
+                # every dimension before (y, x) is one block, date, pair or any other: a task
+                # receives all its layers, so each of its columns is written
+                if arr.ndim > 2:
+                    d = d.rechunk({axis: -1 for axis in range(arr.ndim - 2)})
                 dl[name] = d.to_delayed()
                 g = dl[name].shape[-2:]
                 grid = g if grid is None else grid
@@ -4578,11 +4695,11 @@ class BatchCore(dict):
                         if c in ('y', 'x'):
                             continue
                         # the trailing #i is the date/pair index, named here
-                        # where the labels are known
-                        if '#' in c and labels:
-                            base, idx = c.rsplit('#', 1)
+                        # where the labels of its own variable are known
+                        base, _, idx = c.rpartition('#')
+                        if base in labels_of:
                             suf = idx.split('_', 1)
-                            lab = labels[int(suf[0])]
+                            lab = labels_of[base][int(suf[0])]
                             c = (f'{base}_{lab}' if len(names) > 1 else lab)
                             if len(suf) > 1:
                                 c = f'{c}_{suf[1]}'
@@ -4617,6 +4734,10 @@ class BatchCore(dict):
         Creates a GeoJSON FeatureCollection where each pixel is represented
         as a polygon rectangle. All data variables (VV, VH, etc.) are preserved
         as properties in each feature. Coordinates are rounded to 6 digits.
+
+        A pixel with a NaN in ANY variable is dropped: the merged dataset's
+        table keeps only its complete rows (unlike to_geopackage(), which
+        keeps a pixel where any variable holds a value).
 
         Parameters
         ----------
@@ -4739,8 +4860,8 @@ class BatchCore(dict):
         The topography is the NEAREST pixel of the transform's ``ele``: a given or the default transform is decimated to the
         data grid by nearest index; with ``data=None`` and an ``overlay``, each overlay node takes the nearest pixel of each
         burst (the first burst with a value gives it; overlapping bursts share the DEM). With an overlay on the data, the
-        topography of the data grid is interpolated linearly to the overlay grid. For more precision downsample the
-        transform's ``ele`` to the grid of the data or of the overlay.
+        topography of the data grid is interpolated linearly to the overlay grid, and takes the nearest pixel where the linear
+        stencil reaches a gap. For more precision downsample the transform's ``ele`` to the grid of the data or of the overlay.
 
         Examples
         --------
@@ -4812,7 +4933,7 @@ class BatchCore(dict):
         # Compute eagerly — VTK export needs all data in memory anyway,
         # and computing here avoids dask graph issues (stale rechunk keys
         # when downsample/coarsen layers are combined with to_dataset mosaic).
-        # the (y, x) variables only, a Dataset for one burst or many (to_dataset(), N81)
+        # the (y, x) variables only, a Dataset for one burst or many (to_dataset())
         merged = _skip_nodata(self.to_dataset(compute=True))
 
         # Get transform elevation merged via to_dataset()
@@ -4843,7 +4964,7 @@ class BatchCore(dict):
                 da = merged[data_var]
 
                 # ONE LAYER PER SLICE of the stack dimension, named by what it is: a pair by its two dates, a date by itself
-                # (N147: a date dimension reached as_vtk() whole, which takes (y, x) or (band, y, x))
+                # (as_vtk() takes (y, x) or (band, y, x), not a whole date dimension)
                 stackdim = 'pair' if 'pair' in da.dims else 'date' if 'date' in da.dims else None
                 if stackdim is not None:
                     export_items = []
@@ -4889,7 +5010,19 @@ class BatchCore(dict):
                 if topo_merged is not None:
                     topo_da = topo_merged['ele'] if 'ele' in topo_merged else None
                     if topo_da is not None:
-                        topo_da = topo_da.interp(y=target_y, x=target_x, method='linear')
+                        if ov is None:
+                            # the merged topography is on the data grid already: each node takes its own pixel, since a
+                            # linear interpolation at a node next to a gap takes the gap's NaN with a zero weight; the
+                            # node is matched within a quarter step, as grids merged from other bursts can start at
+                            # another origin and their coordinates differ by float rounding
+                            steps = [float(np.abs(np.diff(topo_da[d].values)).min()) for d in ('y', 'x') if topo_da[d].size > 1]
+                            topo_da = topo_da.reindex(y=target_y, x=target_x, method='nearest',
+                                                      tolerance=0.25 * min(steps) if steps else 0.0)
+                        else:
+                            # the overlay grid: linear, and the nearest pixel where the linear stencil reaches a gap
+                            topo_lin = topo_da.interp(y=target_y, x=target_x, method='linear')
+                            topo_near = topo_da.interp(y=target_y, x=target_x, method='nearest')
+                            topo_da = topo_lin.where(np.isfinite(topo_lin), topo_near)
                         if mask:
                             ref_for_mask = ref_da.interp(y=target_y, x=target_x, method='nearest') if ov is not None else ref_da
                             topo_da = topo_da.where(np.isfinite(ref_for_mask))
@@ -4958,6 +5091,9 @@ class BatchCore(dict):
                 overlay: "xr.DataArray | None" = None, mask: bool = True):
         """Export to VTK per-burst (separate file per burst).
 
+        A grid with a stack dimension writes one file per slice: ``<burst>_<refYYYYMMDD>_<repYYYYMMDD>.vtk`` per pair,
+        ``<burst>_<YYYYMMDD>.vtk`` per date; a grid without one writes ``<burst>.vtk``.
+
         Parameters
         ----------
         path : str
@@ -5001,10 +5137,13 @@ class BatchCore(dict):
                 return source.rename({'lat': 'y', 'lon': 'x'}).interp(y=target_da.y, x=target_da.x, method='linear')
             return source
 
-        def _format_pair(val):
-            if isinstance(val, (list, tuple)) and len(val) == 2:
-                return f"{utils_xarray.format_date(val[0])}_{utils_xarray.format_date(val[1])}"
-            return utils_xarray.format_date(val)
+        def _format_pair(ds, idx):
+            # a pair is named by its own two dates, as in to_vtk(); the pair coordinate is only its index
+            if 'ref' in ds.coords and 'rep' in ds.coords:
+                ref_val = ds.coords['ref'].values[idx]
+                rep_val = ds.coords['rep'].values[idx]
+                return f"{utils_xarray.format_date(ref_val)}_{utils_xarray.format_date(rep_val)}"
+            return str(idx)
 
         os.makedirs(path, exist_ok=True)
 
@@ -5024,21 +5163,23 @@ class BatchCore(dict):
                 data_var = BatchCore._grid_vars(ds)[0]
                 base_da = ds[data_var]
 
-                if 'pair' in base_da.dims:
-                    pair_coord = ds.coords.get('pair')
-                    pair_values = pair_coord.values if pair_coord is not None else range(ds.sizes.get('pair', 0))
+                # ONE FILE PER SLICE of the grid's stack dimension, named by what it is: a pair by its two dates,
+                # a date by itself; a grid without one is one file
+                stackdim = 'pair' if 'pair' in base_da.dims else 'date' if 'date' in base_da.dims else None
+                if stackdim is not None:
                     export_items = []
-                    for i, pair_val in enumerate(pair_values):
-                        ds_slice = ds.isel(pair=i)
-                        if 'pair' in ds_slice.dims:
-                            ds_slice = ds_slice.squeeze('pair', drop=True)
+                    for i in range(base_da.sizes[stackdim]):
+                        ds_slice = ds.isel({stackdim: i})
+                        if stackdim in ds_slice.dims:
+                            ds_slice = ds_slice.squeeze(stackdim, drop=True)
                         else:
                             ds_slice = ds_slice.squeeze(drop=True)
-                        export_items.append((pair_val, ds_slice))
+                        label = _format_pair(ds, i) if stackdim == 'pair' else utils_xarray.format_date(ds['date'].values[i])
+                        export_items.append((label, ds_slice))
                 else:
                     export_items = [(None, ds)]
 
-                for pair_val, ds_item in export_items:
+                for label, ds_item in export_items:
                     # an integer grid's nodata is not drawn, as to_dataset() sets it (_skip_nodata)
                     base_da_item = _skip_nodata(ds_item[data_var])
                     layers = [base_da_item.rename(data_var)]
@@ -5074,11 +5215,8 @@ class BatchCore(dict):
                     ds_out = xr.merge(layers, compat='override', join='left')
                     vtk_grid = as_vtk(ds_out)
 
-                    pair_suffix = ''
-                    if pair_val is not None:
-                        pair_suffix = f"_{_format_pair(pair_val)}"
-
-                    filename = os.path.join(path, f"{burst}{pair_suffix}.vtk")
+                    suffix = f"_{label}" if label is not None else ''
+                    filename = os.path.join(path, f"{burst}{suffix}.vtk")
 
                     writer = vtkStructuredGridWriter()
                     writer.SetFileName(filename)
@@ -5491,13 +5629,13 @@ class BatchCore(dict):
                 'Pass the weight by name: gaussian(wavelength, weight=...)')
 
         # AN INHERENTLY SPATIAL FILTER: a burst without a (y, x) grid -- a point's series, an
-        # area mean -- raises the short error (N81); it raised AttributeError 'spacing' or came
+        # area mean -- raises the short error; it raised AttributeError 'spacing' or came
         # back unfiltered
         for ds in self.values():
             if not BatchCore._grids_of(ds):
                 raise BatchCore._no_grid_error(ds)
 
-        # validate weight if provided: a BatchUnit (N81), a DataArray one weighting every grid,
+        # validate weight if provided: a BatchUnit, a DataArray one weighting every grid,
         # a Dataset one naming every grid; a burst or a grid it lacks raises (_weight)
         weight = BatchCore._weight(weight, self)
 
@@ -5534,7 +5672,7 @@ class BatchCore(dict):
             w = weight[key] if weight is not None else None
 
             new_vars = {}
-            # a Dataset's variables, or a DataArray as its own one (N81)
+            # a Dataset's variables, or a DataArray as its own one
             for var, data_arr in BatchCore._vars_of(ds).items():
                 # Non-spatial variables are CARRIED, not dropped. They are the
                 # radar metadata -- radar_wavelength, near_range, earth_radius,
@@ -5551,7 +5689,7 @@ class BatchCore(dict):
                 # the chunks as they are: a block loops over its dates in numpy (gaussian_dask), no rechunk here
                 dask_data = data_arr.data
 
-                # a SECONDARY weight (GMT U3): a 2-D weight on 3-D data is shared by every item; its (y, x) chunks go to the
+                # a SECONDARY weight: a 2-D weight on 3-D data is shared by every item; its (y, x) chunks go to the
                 # data's (one WARNING per call), a weight with other date chunks raises one line (align_secondary)
                 if weight_dask is not None:
                     if weight_dask.ndim != dask_data.ndim and not (weight_dask.ndim == 2 and dask_data.ndim == 3):
@@ -5580,7 +5718,7 @@ class BatchCore(dict):
                 )
 
             if isinstance(ds, xr.DataArray):
-                # a DataArray in, a DataArray out (N81)
+                # a DataArray in, a DataArray out
                 res = new_vars[ds.name].rename(ds.name)
                 res.attrs = ds.attrs
                 out[key] = res
@@ -5647,7 +5785,7 @@ class BatchCore(dict):
         ids = sorted(self.keys())
 
         # Auto-detect polarization if not specified
-        # (a Dataset's variables, or a DataArray as its own one, N81)
+        # (a Dataset's variables, or a DataArray as its own one)
         sample_vars = BatchCore._vars_of(self[ids[0]])
         # Filter for spatial variables (with y, x dims) - excludes converted attributes like 'num_valid_az'
         available_pols = [v for v, a in sample_vars.items()
@@ -6014,7 +6152,7 @@ class BatchCore(dict):
                                                   return_residuals, lazy_residual)
 
         # Single delayed call — dask resolves the burst strips before calling.
-        # A UNIQUE KEY PER CALL (pure=False, N81): the arrays reach the task through
+        # A UNIQUE KEY PER CALL (pure=False): the arrays reach the task through
         # finalize keys that dask names anew in every graph, so a pure key named the
         # same task over different dependencies in two consecutive computes. When the
         # second graph reached the scheduler before the first one's release, the
@@ -6311,6 +6449,11 @@ class BatchCore(dict):
         For wrapped phase data (BatchWrap), circular mean is used.
         For unwrapped phase or other data (Batch, BatchUnit), arithmetic mean is used.
 
+        The stack dimension (date or pair) is combined by position: the n-th
+        slice of each overlapping burst is averaged into the n-th slice of the
+        current burst, which keeps its own labels. Bursts of different paths,
+        whose labels differ, are combined so too.
+
         Parameters
         ----------
         extend : bool, optional
@@ -6360,7 +6503,7 @@ class BatchCore(dict):
 
         wrap = isinstance(self, BatchWrap)
         burst_ids = list(self.keys())
-        # a Dataset's variables, or a DataArray as its own one (N81)
+        # a Dataset's variables, or a DataArray as its own one
         vars_of = {bid: BatchCore._vars_of(self[bid]) for bid in burst_ids}
         sample = vars_of[burst_ids[0]]
         # Filter for spatial variables (with y, x dims) - excludes converted attributes
@@ -6386,7 +6529,7 @@ class BatchCore(dict):
             print(f'dissolve: STRtree found {total_overlaps} burst overlaps', flush=True)
 
         # Build output — one dask.delayed task per burst, per pol and per input pair (date) chunk: the output keeps the
-        # input's pair chunks (GUM U1, 2026-11-05; one task per burst and pol before, so one pair chunk per burst).
+        # input's pair chunks.
         # Pass raw dask arrays (not xarray DataArrays) to avoid expensive
         # xarray __dask_graph__() calls during dask.delayed graph construction.
         # The _dissolve_raw_for_dask function receives numpy arrays (dask resolves
@@ -6402,7 +6545,7 @@ class BatchCore(dict):
 
             ds_others = [vars_of[burst_ids[idx]] for idx in overlapping_indices]
 
-            # a DataArray in, a DataArray out (N81)
+            # a DataArray in, a DataArray out
             is_array = isinstance(ds_current, xr.DataArray)
             new_ds = None if is_array else ds_current.copy()
             for pol in polarizations:
@@ -6431,7 +6574,7 @@ class BatchCore(dict):
                     others_xs.append(d.x.values)
 
                 # a unique key per call (pure=False): the arrays arrive through finalize
-                # keys named anew in every graph, see _align_coeffs (N81)
+                # keys named anew in every graph, see _align_coeffs
                 # a stack (pair axis) gets one call per input pair chunk, so the output keeps the input's pair chunks;
                 # a 2-D variable has no pair axis and stays one call
                 if current_arr.ndim > 2:

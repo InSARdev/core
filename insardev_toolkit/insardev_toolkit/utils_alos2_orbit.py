@@ -45,7 +45,7 @@ _OMEGA = 7.292115e-5
 # Measured offline 2026-11-23 on 142 raw / L1.1 pairs of the same scenes (2006-2011; FBS, FBD, PLR; ascending and
 # descending; the L1.1 Doppler centroid fd1 + fdd1 * R, data set summary bytes 1735-1766: the download reads no L1.1
 # product), the beam-centre time of the yaw Doppler minus that of the L1.1 Doppler at the scene centre and the footprint
-# corners (710 points; session/patches/esa_alos1/reports/AL1FIX3_round2_report.md):
+# corners (710 points):
 # - the steering state is JAXA's own flag, the yaw steering mode flag of the raw leader file's data set summary record
 #   (type 10, bytes 1831-1834, I4: ALOS PALSAR Level 1.0 Product Format Description Rev. J, Table 3.3-5 (12/13), field 133,
 #   p. 3-37): 0 yaw steering, 1 none. It equals the true state on all 189 raw frames checked (2026-11-23); the yaw at the
@@ -53,9 +53,9 @@ _OMEGA = 7.292115e-5
 #   at 83.4 deg), 0.000..0.067 deg on the frames without yaw steering (L1.1 Doppler centroids up to 2,489 Hz).
 # - steered: -0.278..+0.170 s (|offset| median 0.032 s; -74..+133 Hz), largest 0.278 s (ALPSRP202855820, FBS,
 #   2009-11-14); ALOS1_DOPPLER_MARGIN 0.38 s (1.25 x 0.302 s, the largest offset from zero Doppler of 340 yaw-steered L1.1
-#   products of 2006-2011) holds it. The Fable re-check (653 raw/L1.1 pairs, 2006-09..2011-04, every second day, and every
+#   products of 2006-2011) holds it. A re-check (653 raw/L1.1 pairs, 2006-09..2011-04, every second day, and every
 #   frame of orbit 5785) found steered offsets up to 0.288 s; every pair held its lines, the thinnest steered spare 0.092 s
-#   (ALPSRP210165790, 2010-01-03) and unsteered 0.466 s (FABLE_ALOS1_review.md, "Re-check of F1 after AL1FIX3").
+#   (ALPSRP210165790, 2010-01-03) and unsteered 0.466 s.
 # - not steered: -0.235..+0.632 s (|offset| median 0.066 s; -302..+112 Hz), largest 0.632 s (ALPSRP057875700, FBS,
 #   2007-02-24, latitude -70.5; 0.578 s ALPSRP057875710): ALOS1_DOPPLER_MARGIN_UNSTEERED 1.25 x 0.632 s rounded up to
 #   0.05 s, 0.80 s.

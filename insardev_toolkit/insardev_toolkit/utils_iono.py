@@ -444,7 +444,7 @@ def model(path):
 
     Examples
     --------
-    >>> model('dem_tiles')
+    >>> model('ionex_tiles')
     'IONEX'
     """
     if _NAME in utils_epochs.sources(path):
@@ -470,7 +470,7 @@ def verify(path, times):
 
     Examples
     --------
-    >>> verify('dem_tiles', ['2016-05-11 05:15'])
+    >>> verify('ionex_tiles', ['2016-05-11 05:15'])
     """
     model(path)
     stamps = _times(times)
@@ -488,7 +488,11 @@ def verify(path, times):
 
 
 def delay(path, times, wavelength, factor):
-    """The one-way slant delay of an IONEX folder, lazy: one value per node and time, in metres, on the native lattice in lon and lat.
+    """The one-way vertical delay of an IONEX folder, lazy: one value per node and time, in metres, on the native lattice in lon and lat.
+
+    The value is the vertical TEC scaled to metres (40.3 (wavelength / c)**2 times the factor), with no mapping: the slant delay of a ray is this
+    value at its pierce point on the shell R + H (the variable shell) times the mapping there (insardev_toolkit.utils_atmosphere
+    pierce_point and iono_mapping, as Stack.ionosphere_phase and the ecef iono correction apply them).
 
     Parameters
     ----------
@@ -509,7 +513,7 @@ def delay(path, times, wavelength, factor):
 
     Examples
     --------
-    >>> delay('dem_tiles', ['2016-05-11 05:15'], 299792458.0 / 5.405e9, 0.78)
+    >>> delay('ionex_tiles', ['2016-05-11 05:15'], 299792458.0 / 5.405e9, 0.78)
     """
     import dask
     import dask.array as da
@@ -564,7 +568,7 @@ def phase(path, times, wavelength, factor):
 
     Examples
     --------
-    >>> phase('dem_tiles', ['2016-05-11 05:15'], 299792458.0 / 5.405e9, 0.78)
+    >>> phase('ionex_tiles', ['2016-05-11 05:15'], 299792458.0 / 5.405e9, 0.78)
     """
     lam = _wavelength(wavelength)
     ds = delay(path, times, lam, factor)

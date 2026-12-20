@@ -35,6 +35,17 @@ def _subtract_date_from_pair(first, second):
     pairs = np.column_stack([ref_dates, rep_dates])
 
     screen_ref, screen_rep = second.pairs(pairs)
+    # the screens are rechunked to the pairs' chunks below, which needs the pairs' grid: a screen of another
+    # (y, x) grid refuses here, nothing is reindexed
+    for key in screen_ref:
+        if key not in first:
+            continue
+        fy, fx = first[key].coords['y'].values, first[key].coords['x'].values
+        sy, sx = screen_ref[key].coords['y'].values, screen_ref[key].coords['x'].values
+        if not (np.array_equal(fy, sy) and np.array_equal(fx, sx)):
+            same = ' with other coordinates' if (fy.size, fx.size) == (sy.size, sx.size) else ''
+            raise ValueError(f"ERROR: subtract(): the date screens of burst '{key}' are on a {sy.size} x {sx.size} grid, "
+                             f"the pairs on a {fy.size} x {fx.size} grid{same}. Give the screens on the pairs' grid.")
     # Rechunk screens to match first's chunks — isel produces fragmented
     # dim0 chunks (63,63,...,31) while first has merged (1165,) chunks.
     # Without this, the multiply triggers an implicit rechunk of first
@@ -265,7 +276,7 @@ class Batches(tuple):
         """Apply chunk1d to all batches."""
         return Batches([b.chunk1d(*args, **kwargs) for b in self])
 
-    def where(self, cond, other=np.nan, **kwargs):
+    def where(self, cond, other=xr.core.dtypes.NA, **kwargs):
         """Apply where mask to all batches."""
         return Batches([b.where(cond, other, **kwargs) for b in self])
 
@@ -286,7 +297,7 @@ class Batches(tuple):
         """Filter pairs in the baseline network.
 
         Selects pairs matching the given temporal/spatial criteria. By default,
-        removes degraded dates (hanging or single-side connected).
+        removes the dates with fewer than ``min_connections`` pairs.
 
         Parameters
         ----------
@@ -305,8 +316,8 @@ class Batches(tuple):
         min_connections : int, optional
             Minimum pairs per date for cleanup. Default is 2.
         cleanup : bool, optional
-            If True (default), iteratively remove hanging dates and dates
-            connected only to predecessors or only to successors.
+            If True (default), iteratively remove the dates with fewer than
+            ``min_connections`` pairs.
             Set to False to keep the raw network for testing.
 
         Returns
@@ -361,7 +372,7 @@ class Batches(tuple):
             raise ValueError('coherent() requires a BatchUnit (correlation) in Batches')
         results = []
         for b in self:
-            # the shared weight check (N81): a burst corr lacks, or a DataArray corr without
+            # the shared weight check: a burst corr lacks, or a DataArray corr without
             # (y, x) (BatchUnit(corr['BPR'])), raises. Not by name: one correlation grid
             # masks every grid of every batch
             BatchCore._weight(corr, b, 'corr', by_name=False)
@@ -369,14 +380,14 @@ class Batches(tuple):
             for key in b:
                 corr_ds = corr[key]
                 if isinstance(corr_ds, xr.DataArray):
-                    # a DataArray BatchUnit (N81) is its own one grid
+                    # a DataArray BatchUnit is its own one grid
                     corr_da = corr_ds
                 else:
                     corr_var = next(v for v in corr_ds.data_vars if 'y' in corr_ds[v].dims)
                     corr_da = corr_ds[corr_var]
                 mask = corr_da.mean('pair') >= threshold if 'pair' in corr_da.dims else corr_da >= threshold
                 ds = b[key]
-                # THE GRIDS ONLY (N81): xarray's where() on the whole Dataset turned
+                # THE GRIDS ONLY: xarray's where() on the whole Dataset turned
                 # the string metadata into objects that failed on compute
                 out[key] = ds.where(mask) if isinstance(ds, xr.DataArray) else ds.assign(
                     {v: ds[v].where(mask) for v in ds.data_vars if BatchCore._is_grid(ds[v])})
@@ -436,7 +447,7 @@ class Batches(tuple):
 
         if not isinstance(phase, BatchComplex):
             raise TypeError(f"First element must be BatchComplex, got {type(phase).__name__}")
-        # the correlation is the weight: the shared check and messages (N81)
+        # the correlation is the weight: the shared check and messages
         BatchCore._weight(corr, phase, 'corr', required=True)
 
         filtered_phase = phase.goldstein(corr, window, threshold=threshold)
@@ -502,7 +513,7 @@ class Batches(tuple):
                 f'does, and got a {type(wavelength).__name__}. Pass the others '
                 f'by name: interferogram(wavelength, weight=..., phase=...)')
 
-        # a BatchUnit (N81); a DataArray one weights every grid
+        # a BatchUnit; a DataArray one weights every grid
         weight = BatchCore._weight(weight, ref)
 
         phase_in = phase   # the phase as given: a dask input of the call, for the graph rule
@@ -536,7 +547,7 @@ class Batches(tuple):
         return Batches([intf_look, corr_look])
 
     # compute(): the memory one persist of every grid holds, in bytes per full-resolution pixel of every grid it computes:
-    # 32 = 8 * 4, the 4 data copies (input, output, temporaries) of one 8-byte complex value (the user's rule, 2026-11-24).
+    # 32 = 8 * 4, the 4 data copies (input, output, temporaries) of one 8-byte complex value.
     # The measured peaks (dask's managed bytes at their peak per pixel of _compute_estimate; the ALOS-2 route
     # pairs().interferogram(400).goldstein(800).downsample(100)) stay below it: 5.0 to 24.1 B over (4, 16) and (32, 32) with
     # 4 to 143 pairs, and between runs the same batch varies (14.2 to 19.5 B at (32, 32) with 143 pairs). The share is the
@@ -917,7 +928,7 @@ class Batches(tuple):
         coordinates. For results that do not fit in memory, use snapshot().
 
         A batch of DataArrays is computed as the DataArrays it holds, and a
-        batch with nothing lazy comes back as it is (BatchCore.compute, N81).
+        batch with nothing lazy comes back as it is (BatchCore.compute).
 
         Returns
         -------
@@ -1012,7 +1023,7 @@ class Batches(tuple):
             raise ValueError("unwrap2d() requires Batches with at least 1 element: [phase]")
 
         phase = self[0]
-        # the second element IS the weight: a BatchUnit or an error, never dropped (N81)
+        # the second element IS the weight: a BatchUnit or an error, never dropped
         weight = BatchCore._weight(self[1] if len(self) >= 2 else None)
 
         # Auto-convert complex phase to wrapped phase
@@ -1138,7 +1149,7 @@ class Batches(tuple):
             Batches with filtered phase, preserving other elements.
         """
         phase = self[0]
-        # the second element IS the weight: a BatchUnit or an error, never dropped (N81)
+        # the second element IS the weight: a BatchUnit or an error, never dropped
         weight = BatchCore._weight(self[1] if len(self) >= 2 else None)
 
         if not isinstance(phase, BatchComplex):
@@ -1161,7 +1172,7 @@ class Batches(tuple):
             fit1d_network()'s, so predict() consumes either.
         """
         phase = self[0]
-        # the second element IS the weight: a BatchUnit or an error, never dropped (N81)
+        # the second element IS the weight: a BatchUnit or an error, never dropped
         weight = BatchCore._weight(self[1] if len(self) >= 2 else None)
         # BatchComplex.fit1d() normalises every sample to a unit phasor, so a
         # magnitude weight has nothing to act on and it takes none -- complex
@@ -1224,7 +1235,7 @@ class Batches(tuple):
             raise ValueError("rmse() requires Batches with at least 1 element: [phase]")
 
         phase = self[0]
-        # the second element IS the weight: a BatchUnit or an error, never dropped (N81)
+        # the second element IS the weight: a BatchUnit or an error, never dropped
         weight = BatchCore._weight(self[1] if len(self) >= 2 else None)
 
         rmse_result = phase.rmse(solution, weight=weight)
@@ -1232,7 +1243,7 @@ class Batches(tuple):
         if weight is not None:
             # Reduce weight to (y, x) — detect temporal dimension
             w_sample = next(iter(dict.values(weight)))
-            # a DataArray weight (N81) is its own one grid, taken as it is
+            # a DataArray weight is its own one grid, taken as it is
             w_spatial = [w_sample] if isinstance(w_sample, xr.DataArray) else \
                 [w_sample[v] for v in w_sample.data_vars if 'y' in w_sample[v].dims]
             tdim = next((d for d in ('pair', 'date')

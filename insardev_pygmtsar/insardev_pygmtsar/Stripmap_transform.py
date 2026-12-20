@@ -8,7 +8,7 @@
 # See the LICENSE file in the insardev_pygmtsar directory for license terms.
 # ----------------------------------------------------------------------------
 from .Stripmap_align import Stripmap_align
-# the half window of the closest-approach search: the whole duration of the repeat record (the user, 2026-12-15)
+# the half window of the closest-approach search: the whole duration of the repeat record
 from .utils_satellite import stripmap_record_half_window as _record_half_window
 # the split of an output chunk into blocks by the radar box of their pixels (shared with insardev_ecef)
 from insardev_toolkit.utils_chunks import radar_boxes as _radar_boxes
@@ -905,7 +905,7 @@ class Stripmap_transform(Stripmap_align):
         The polarizations of a date share ONE alignment: the co-pol (HH or VV) defines the date's alignment (geometry, xcorr,
         tide) and the cross-pol (HV or VH) is resampled on it, both in one pass over the date's chunks. A cross-pol without its
         co-pol on that date forms its own group and aligns itself. The closest-approach search of the baselines spans the
-        whole duration of the repeat record (a crop does not carry its scene's duration; decision D3), so every pair whose
+        whole duration of the repeat record (a crop does not carry its scene's duration), so every pair whose
         records overlap along track is solved (utils_satellite.stripmap_record_half_window).
 
         What cannot be used is skipped with a NOTE, as Sentinel-1 skips a burst (scene and crop footprints vary between
@@ -1021,7 +1021,7 @@ class Stripmap_transform(Stripmap_align):
                 reference_height = 0.0
 
             # Control library threading
-            # and put back when the transform ends, also on an error (N156)
+            # and put back when the transform ends, also on an error
             thread_vars = ['OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
                            'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS']
             thread_vars_before = {var: os.environ.get(var) for var in thread_vars}

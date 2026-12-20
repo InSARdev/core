@@ -909,6 +909,9 @@ def _unpack(blocks, use_hgt, use_sea):
 def _predict_dates_block(*blocks, t, e2p, use_hgt, use_sea, t_cal=None):
     """All dates of one YX block: the dates looped in numpy inside the one task. The annual term runs on t_cal (t when None)."""
     vel, hgt, sea = _unpack(blocks, use_hgt, use_sea)
+    if sea is not None:
+        # seasonal is NaN where its fit was not solved; as for height, a NaN contributes nothing instead of poisoning the pixel
+        sea = np.nan_to_num(sea)
     out = np.empty((len(t),) + vel.shape, dtype=np.float32)
     for i in range(len(t)):
         phi = vel * float(t[i])
@@ -925,17 +928,21 @@ def _predict_dates_block(*blocks, t, e2p, use_hgt, use_sea, t_cal=None):
 def _predict_pairs_block(*blocks, t_ref, t_rep, e2p, use_hgt, use_sea, cal_ref=None, cal_rep=None):
     """All pairs of one YX block: the pairs looped in numpy inside the one task. The annual terms run on cal_ref, cal_rep (t_ref, t_rep when None)."""
     vel, hgt, sea = _unpack(blocks, use_hgt, use_sea)
+    if sea is not None:
+        # seasonal is NaN where its fit was not solved; as for height, a NaN contributes nothing instead of poisoning the pixel
+        sea = np.nan_to_num(sea)
     out = np.empty((len(t_rep),) + vel.shape, dtype=np.float32)
     for i in range(len(t_rep)):
         # the pair convention, exactly fit1d's columns
         phi = vel * float(t_rep[i] - t_ref[i])
         if e2p is not None:
             phi = phi - np.nan_to_num(hgt) * float(e2p[i])
-        a_ref = (t_ref if cal_ref is None else cal_ref)[i]
-        a_rep = (t_rep if cal_rep is None else cal_rep)[i]
-        dcos = float(np.cos(2 * np.pi * a_rep) - np.cos(2 * np.pi * a_ref))
-        dsin = float(np.sin(2 * np.pi * a_rep) - np.sin(2 * np.pi * a_ref))
-        phi = phi + (sea.real * dcos + sea.imag * dsin)
+        if sea is not None:
+            a_ref = (t_ref if cal_ref is None else cal_ref)[i]
+            a_rep = (t_rep if cal_rep is None else cal_rep)[i]
+            dcos = float(np.cos(2 * np.pi * a_rep) - np.cos(2 * np.pi * a_ref))
+            dsin = float(np.sin(2 * np.pi * a_rep) - np.sin(2 * np.pi * a_ref))
+            phi = phi + (sea.real * dcos + sea.imag * dsin)
         out[i] = phi
     return out
 
@@ -1011,8 +1018,8 @@ def predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p, cal_ref=None, cal_rep=None):
         Velocity per pixel, radians per year, (y, x).
     hgt : dask array or np.ndarray or None
         Height per pixel, metres, (y, x); used only with e2p.
-    sea : dask array or np.ndarray
-        Complex annual term per pixel, (y, x); required (a model without it raises here).
+    sea : dask array or np.ndarray or None
+        Complex annual term per pixel, (y, x); None when the model has none.
     t_ref : np.ndarray
         Years of each pair's reference date, float64 (n,); the velocity term uses t_rep - t_ref, so no origin enters.
     t_rep : np.ndarray
@@ -1526,8 +1533,10 @@ def _3d_arc_fit(arc, ele2phase, t, meter2rad, max_dh=25.0, max_dv=25.0,
     WHY NOT A GRID ALONE. A grid argmax is discontinuous in the data: perturb
     every phase slightly and a small fraction of arcs jump a FULL cell while
     the median does not move at all -- the instability is rare, large, and
-    invisible in any summary statistic. After the zoom the jump is a
-    twenty-fifth of a cell and the answer moves as the data does.
+    invisible in any summary statistic. The zoom makes the answer continuous
+    inside a basin: it moves as the data does. Near a tie between two peaks
+    -- an under-determined or noisy series -- the winner can still flip, and
+    the answer then jumps a whole basin.
 
     UNRESOLVABLE ARCS RETURN NaN. Two conditions.
 
@@ -2449,9 +2458,15 @@ def _3d_lap_solve(ai, aj, w, N, D, threads=1, rtol=1e-12, maxiter=20000):
     ai, aj : (m,) the arcs' end nodes, indices into the N nodes
     w      : (m,) the arcs' weights, >= 0
     D      : (m, 2) the arcs' measured differences, one column per quantity
-    Returns (N, 2). A node without an arc is 0, as LSQR's minimum-norm answer
-    left it; within a component the answer is free by one constant, which
-    the caller's datum removes.
+    Returns (N, 2). A node without an arc is 0: its row of the Laplacian is
+    empty, so the iteration, started at zero, never moves it; within a
+    component the answer is free by one constant, which the caller's datum
+    removes.
+
+    THE SOLVER. The normal equations L x = B of the weighted graph Laplacian
+    L, solved by conjugate gradients preconditioned by its diagonal (Jacobi),
+    from x = 0; each column stops when its residual falls to `rtol` of its
+    right-hand side's norm, or at `maxiter` with a warning.
 
     BOTH QUANTITIES ON ONE PASS OVER THE MATRIX. Height and rate share the
     arcs and the weights, so they share the Laplacian: every iteration reads it
@@ -3941,7 +3956,8 @@ def _cascade_row(out, jlo, jhi, r, w, hx, cy, cx, f2y, f2x, thrb, y, x0,
 def _cascade_count_max(S, wy, wx, cell, thr, floor2=None, own=None):
     """Per-pixel coherent-arc COUNT and best-arc coherence, in one sweep.
 
-    The same one-sided rectangular products as `_3d_arcs_kernel`, reduced to
+    One-sided rectangular products -- every pair in the window formed once
+    and credited to both its ends (`_cascade_row`) -- reduced to
     the two numbers the cascade needs: how many admissible arcs clear `thr`,
     and the best coherence reached. Returns (count int32, best float32) for
     the WHOLE array handed in -- the caller slices owned pixels out.
@@ -4839,6 +4855,32 @@ def _fit3d_level_report(level_id, infos, debug=False, tag=''):
     return tabs
 
 
+def _fit1d_rmse_block(b):
+    """
+    rmse = sqrt(-2 ln gamma) of one block of the coherence plane, float32.
+
+    gamma is the real part of the complex plane, clipped to [1e-9, 1] before the logarithm: a zero or
+    negative coherence gives a finite rmse and gamma = 1 gives 0.
+
+    Parameters
+    ----------
+    b : np.ndarray
+        One block of the complex plane (real part = gamma).
+
+    Returns
+    -------
+    np.ndarray
+        Float32 rmse of the block's shape.
+
+    Examples
+    --------
+    >>> r = _fit1d_rmse_block(np.array([[1.0, 0.5]], dtype=np.complex64))
+    """
+    import numpy as np
+    g = b.real.astype(np.float32)
+    return np.sqrt(np.maximum(-2.0 * np.log(np.clip(g, 1e-9, 1.0)), 0.0)).astype(np.float32)
+
+
 def _fit3d_model(ds, da_xr, both):
     """The six planes of one burst as the model dataset, variables named by
     QUANTITY alone. `both` is (6, y, x) complex64: label, velocity, height,
@@ -4858,8 +4900,9 @@ def _fit3d_model(ds, da_xr, both):
     sa_ = both[3].astype(np.complex64)
     cg_ = both[4].real.astype(np.float32)
     lv_ = both[5].real.astype(np.int8)
-    rr = da.sqrt(da.maximum(
-        -2.0 * da.log(da.clip(cg_, 1e-9, 1.0)), 0.0)).astype(np.float32)
+    # rmse reads the plane, not the coherence output: dask's finalize of a Dataset depends on
+    # leaf layers only, so an output consumed by another output loses its keys (dask 2026.8.0)
+    rr = da.map_blocks(_fit1d_rmse_block, both[4], dtype=np.float32)
     coords = {k_: v for k_, v in da_xr.coords.items()
               if k_ in ('y', 'x', 'spatial_ref')}
     mvars = {}
@@ -5160,12 +5203,11 @@ def _fit3d_union(self, threshold, window, cell, baseline, level,
     from .Batch import Batch
     if union:
         from .utils_dask import union_check
-        for _ds in self.values():
-            for _v in _ds.data_vars:
-                if _ds[_v].dtype.kind == 'c' and 'y' in _ds[_v].dims and 'date' in _ds[_v].dims:
-                    # the grid's own chunks: DataArray.chunksizes reads its coordinates too and raises on a per-date dask
-                    # coordinate of other chunks (CHUNKCOORD)
-                    union_check(_ds[_v].variable.chunksizes.get('date', ()), 'fit1d_network')
+        # the grid's own chunks: DataArray.chunksizes reads its coordinates too and raises on a per-date dask
+        # coordinate of other chunks; one date chunk of many dates warns once
+        any(union_check(_ds[_v].variable.chunksizes.get('date', ()), 'fit1d_network')
+            for _ds in self.values() for _v in _ds.data_vars
+            if _ds[_v].dtype.kind == 'c' and 'y' in _ds[_v].dims and 'date' in _ds[_v].dims)
     _s = _fit3d_scan(self, threshold, window, cell, baseline, level,
                           max_dh, max_dv, step_dh, step_dv, max_seasonal,
                           consensus, err_dh, err_dv, iterations, debug,
@@ -5308,7 +5350,7 @@ class _Fit3dChain:
     each class takes no gate (one shared seed would pin them to one worker).
     The `width` classes balance the cost: a task takes the class with the
     least summed cost (ties: the lowest index, so equal costs give the round
-    robin); optimize2 passes its windows' culled graph sizes (GOM U6).
+    robin); optimize2 passes its windows' culled graph sizes.
     """
     __slots__ = ('width', 'last', 'cost', 'cls')
 
@@ -5350,8 +5392,8 @@ class _Fit3dSlice:
     so the window is computed with the chunking it already has, and dask fuses the reads and concatenates them itself.
 
     THE READ ASKS THE CLUSTER PER SLAB. The window's upstream (the detrend's model, the atmosphere phase planes) runs as ordinary
-    per-date tasks, bounded to the windows in flight: one local compute inside the task held every date's phase planes at once
-    (GOM C1-C2: 8.0 GB per optimize2 task on the Gastein pipeline, KilledWorker at 16 x 32). See read_together.
+    per-date tasks, bounded to the windows in flight: one local compute inside the task held every date's phase planes at once.
+    See read_together.
     """
     __slots__ = ('arr', 'cost')
 
@@ -5426,7 +5468,7 @@ class _Fit3dSlice:
                     return True
                 return any(self.take(layer, key) is not missing for layer in self.base) or any(key in layer for layer in self.others)
 
-        # ITS COST: the tasks of the culled graph, counted in the walk below (no second walk); the chain balances by it (GOM U6).
+        # ITS COST: the tasks of the culled graph, counted in the walk below (no second walk); the chain balances by it.
         cost = 0
         hlg = arr.__dask_graph__()
         keys_set = set(keys)
@@ -5480,16 +5522,17 @@ class _Fit3dSlice:
         never holds the graph of all dates. The keys more than one date block needs (geometry, model tables, a reference phase)
         are computed once and held. In a worker they are asked from the worker's client, and so are the slabs: the per-date
         upstream (the atmosphere phase planes) runs as ordinary cluster tasks, bounded to the windows in flight. One local compute
-        inside the task held every date's phase planes at once (GOM C1-C2: 8.0 GB per optimize2 task, KilledWorker at 16 x 32).
-        Outside a worker the slabs run on `threads` threads. `out` (one array per window, of the window's shape) receives the
-        blocks in place (np.copyto), so a strided view, such as the interior of a padded buffer, is filled without a temporary of
-        the window's size. The values are those of one compute of the window (bitwise).
+        inside the task held every date's phase planes at once.
+        Outside a worker the slabs run one after another on dask's synchronous scheduler, `threads` date blocks per slab. `out`
+        (one array per window, of the window's shape) receives the blocks in place (np.copyto), so a strided view, such as the
+        interior of a padded buffer, is filled without a temporary of the window's size. The values are those of one compute of
+        the window (bitwise).
         """
         import contextlib
         import numpy as np
         from dask._task_spec import GraphNode
         from dask.core import keys_in_tasks
-        from dask.threaded import get as threaded_get
+        from dask.local import get_sync
         from distributed import Future, get_worker, worker_client
         threads = max(1, int(threads))
         arrs = [sl.arr for sl in slices]
@@ -5568,7 +5611,7 @@ class _Fit3dSlice:
             fval = {}
             if frontier:
                 if client is None:
-                    fval = dict(zip(frontier, threaded_get(fsub, frontier, num_workers=threads)))
+                    fval = dict(zip(frontier, get_sync(fsub, frontier)))
                 else:
                     fval = dict(zip(frontier, client.get(fsub, frontier, sync=False)))
             fsub = None
@@ -5584,7 +5627,7 @@ class _Fit3dSlice:
                         for d in deps(sub, k):
                             if d in fval:
                                 run[d] = fval[d]
-                    res = threaded_get(run, want, num_workers=threads)
+                    res = get_sync(run, want)
                 else:
                     run = {k: sub[k] for k in closure(sub, [k for r in roots_w for k in r])}
                     res = client.get(run, want, sync=True)
@@ -5697,14 +5740,18 @@ def fit1d_date_design(e2p, ref_days, rep_days, t0_day, seasonal):
 def fit1d_precision(dates, G, has_h, fit_seasonal, meter2rad):
     """How well the estimator of fit1d() determines each parameter, decided once for all pixels: equal weights, every pair.
 
-    Returns (s_v, s_h, vif): sigma of the velocity in mm/yr and of the height in m per radian of pair residual (NaN without a
-    height), and the factor by which the annual inflates the rate's error (1 without an annual). The estimator is linear in
-    the pairs, theta = M y with M = (Gc' Gc)^-1 Gc' L+ D' (D the pair-date incidence, L+ the pseudo-inverse of its
-    Laplacian, Gc the per-date design centred on each group of connected dates), so Var(theta) = sigma^2 M M'.
+    Returns (s_v, s_h, vif, d_v, d_h): sigma of the velocity in mm/yr and of the height in m per radian of noise independent
+    per PAIR (s_v, s_h; NaN height without one), the factor by which the annual inflates the rate's pair-noise error (1
+    without an annual), and the same two sigmas per radian of noise independent per DATE (d_v, d_h), the noise every pair
+    of a date shares (atmosphere). The estimator is linear in the pairs, theta = M y with M = (Gc' Gc)^-1 Gc' L+ D' (D the
+    pair-date incidence, L+ the pseudo-inverse of its Laplacian, Gc the per-date design centred on each group of connected
+    dates). Pair noise of sigma gives Var(theta) = sigma^2 M M'. Date noise e gives y = D e, so L+ D' y is e less its mean
+    per group, which the centred Gc does not see: Var(theta) = sigma^2 (Gc' Gc)^-1. The two factors differ in both
+    directions with the network, so neither stands for the other.
 
     Examples
     --------
-    >>> s_v, s_h, vif = fit1d_precision(np.array([[0, 1], [1, 2], [0, 2]]), np.array([[0.0], [1.0], [2.0]]), False, False, 100.0)
+    >>> s_v, s_h, vif, d_v, d_h = fit1d_precision(np.array([[0, 1], [1, 2], [0, 2]]), np.array([[0.0], [1.0], [2.0]]), False, False, 100.0)
     """
     dates = np.asarray(dates, np.int64)
     G = np.asarray(G, np.float64)
@@ -5724,26 +5771,31 @@ def fit1d_precision(dates, G, has_h, fit_seasonal, meter2rad):
     roots = np.array([find(d) for d in range(G.shape[0])])
 
     def sigma(Gk):
+        """(per pair, per date) sigma of each parameter per radian of noise"""
         Gc = Gk.copy()
         for r in np.unique(roots):
             m = roots == r
             Gc[m] -= Gc[m].mean(axis=0)
         try:
             M = np.linalg.solve(Gc.T @ Gc, Gc.T @ Lp @ D.T)
+            N_inv = np.linalg.inv(Gc.T @ Gc)
         except np.linalg.LinAlgError:
-            return np.full(Gk.shape[1], np.inf)
-        return np.sqrt(np.clip(np.einsum('ij,ij->i', M, M), 0, None))
+            return np.full(Gk.shape[1], np.inf), np.full(Gk.shape[1], np.inf)
+        return (np.sqrt(np.clip(np.einsum('ij,ij->i', M, M), 0, None)),
+                np.sqrt(np.clip(np.diag(N_inv), 0, None)))
 
-    sig = sigma(G)
+    sig, sig_d = sigma(G)
     s_v = float(sig[0]) / (meter2rad * 1e-3)
     s_h = (float(sig[1]) / meter2rad) if has_h else float('nan')
+    d_v = float(sig_d[0]) / (meter2rad * 1e-3)
+    d_h = (float(sig_d[1]) / meter2rad) if has_h else float('nan')
     # what the annual costs the rate: the same design without it
     vif = 1.0
     k0 = 2 if has_h else 1
     if fit_seasonal and G.shape[1] > k0:
-        s0 = sigma(G[:, :k0])
+        s0, _ = sigma(G[:, :k0])
         vif = float(sig[0]) / max(float(s0[0]), 1e-30)
-    return s_v, s_h, vif
+    return s_v, s_h, vif, d_v, d_h
 
 
 def fit1d_pair_dates(ref_days, rep_days):

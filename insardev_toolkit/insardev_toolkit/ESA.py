@@ -11,9 +11,9 @@
 ESA: search and cropped download of Envisat ASAR and ERS-1 / ERS-2 Image Mode SLC products (ASA_IMS_1P, SAR_IMS_1P) from ESA's
 (A)SAR Online Dissemination service, with the precise orbit embedded (utils_envisat, utils_esa_orbit).
 
-Facts for a future switch of source or reader (the reports are in session/patches/esa_alos1/reports):
+Facts for a future switch of source or reader:
 
-The scene index (session/patches/esa_alos1/index): ESA.search and ESA.download read the static scene index of the orbit
+The scene index: ESA.search and ESA.download read the static scene index of the orbit
 repository (https://ersorbits.insar.dev/, <MISSION>/scenes/; its README, section "Scene index"), built from ESA's catalogue and the
 precise orbits: every archive record that the orbits place, with its code and its footprint over the lines of its delivered
 product. They send no catalogue query and run no orbit model or naming: the catalogue's filter, the naming and the footprints
@@ -32,12 +32,12 @@ The two kinds of catalogue records (SO-Cat):
 
 The selection by archive spans: ESA delivers L1 as fixed standard scenes processed on request, with "an overlap between
 scenes ... added" (ESA OTF user manual v2.5): the delivered 18 s scene of an archive record is its 15 s span, 1.5 s before and
-2.5 s after (U2a; an ERS extra record is served as kind A [b - 0.998, b + 16.997] or kind B [b - 1.498, e + 0.996] around its
-acquisition b..e, U2c Q3). The catalogue selection of the library before the scene index (ESA.search and ESA.download until
+2.5 s after (an ERS extra record is served as kind A [b - 0.998, b + 16.997] or kind B [b - 1.498, e + 0.996] around its
+acquisition b..e). The catalogue selection of the library before the scene index (ESA.search and ESA.download until
 2026-11-27) selected the scenes that reach the AOI by their archive spans alone (the catalogue span of a regular record, the
 acquisition of an extra record), never by the delivered overlap: the same slots served the AOI on every date, and no neighbour
 was listed for the overlap only. The archive spans tile the track except at data-take changes and missing records: on 323 of
-5,840 cached dates the listed spans left 0.02-3.58 s of the AOI's time window (U2bD3_report.md, U2bD3_verify.md), which the
+5,840 cached dates the listed spans left 0.02-3.58 s of the AOI's time window, which the
 delivered overlap of the listed scenes covered. At the end of a data take ESA's delivered scene ends with the acquisition
 (measured: 0.023 s before the catalogue end, orbit 40149), so there no scene holds the missing part. The scene index's footprints
 reproduce ESA's delivered lines (2026-12-08, 863 product headers: the sensing window [begin - 1.5 s, end + 2.5 s] inside a data
@@ -52,16 +52,15 @@ Sources and access (measured 2026-11-23):
   the library does not); the products are served by their archive record IDs (the 15 s records ESA.search lists) to an ESA EO
   Sign In account (SAML sign-in). The first request of a
   product not yet processed answers HTTP 202 with Retry-After while ESA processes it on request (1.7-17 min; the ERS extra
-  records 2-3 min), then 206 to Range requests. ESA drops kept-alive connections: every request sends Connection: close
-  (PLAN.md, the measured ESA facts). The OTF user manual v2.5 limits a standard account to 20 L1 scenes per day and
-  collection; no counter is shown, and whether Range reads or 202 polls count is not established (U2a_report_r3.md,
-  U2c_report_final.md, U2d_report.md).
+  records 2-3 min), then 206 to Range requests. ESA drops kept-alive connections: every request sends Connection: close.
+  The OTF user manual v2.5 limits a standard account to 20 L1 scenes per day and
+  collection; no counter is shown, and whether Range reads or 202 polls count is not established.
 - Without an account ESA.download reads the products through the cache proxy esar-cache-esa.insar.dev (_ESA_CACHE_PROXY),
   which signs in to ESA with its own account: one block per request, <proxy>/<collection>/<productId>/<offset>/<length>.bin,
   answered 200 with the bytes and ESA's Content-Range in X-Upstream-Range, 202 with Retry-After while ESA processes the
   product, 502 with ESA's own HTTP 500 for a product ESA cannot serve ("ERROR The requested product ..."; ESA's notices name
-  such products as not processable from their raw data and withdraw them), 429 at its daily limit. Through it the units
-  IDX0d-IDX0h (session/patches/esa_alos1/scratch) read the headers of 437 Envisat and 445 ERS products (1,033 and 1,337
+  such products as not processable from their raw data and withdraw them), 429 at its daily limit. Through it the headers
+  of 437 Envisat and 445 ERS products were read (1,033 and 1,337
   requests, 2026-11-25..26) with no refusal; their 202 waits had medians of 3-10 min. With ESA(username, password) the downloads sign in to ESA
   directly, as before the proxy.
 - ESA processes every product requested: ESA.download first reads the scene's precise orbit (ersorbits.insar.dev, no ESA
@@ -71,19 +70,18 @@ Sources and access (measured 2026-11-23):
 - No ESA module reads ~/.netrc: the orbit and scene index reads and the downloads go through sessions that never look it up
   (utils_esa_orbit._NetrcFreeSession); the account of the direct downloads is the one given to ESA(username, password), and the
   proxy route sends none.
-- CDSE lists ASA_IMS_1P only offline (Online false, no size, no S3 path) and no ERS SLC (PLAN.md, U2e_report.md).
+- CDSE lists ASA_IMS_1P only offline (Online false, no size, no S3 path) and no ERS SLC.
 - ASF took ERS-1 and ERS-2 out of its search and download tools on 2026-10-01; its files still answer a direct URL with an
-  Earthdata login, but nothing lists them (U2d_report.md, U2e_report.md).
+  Earthdata login, but nothing lists them.
 - Level 0 (ASA_IM__0P, SAR_IM__0P) is listed by SO-Cat but answers 403 NOT_AUTHORIZED: restricted data, granted only to
-  projects ESA approves; it is not supported (U2d_report.md).
+  projects ESA approves; it is not supported.
 
 Processor versions (2026-11-23):
 - An archive record ID serves ESA's on-request product of the scene, processed with ASAR/7.00 (every archive record request
-  measured: U2a's 6 and U2c's, and the live crops of U2b-D2), under its delivered 18 s name. The 18 s name of a delivery record
-  requested directly serves the 2023 version (ASAR/6.03 for Envisat, ASAR/6.05 for ERS) (U2a_report_r3.md "Products
-  requested").
+  measured), under its delivered 18 s name. The 18 s name of a delivery record
+  requested directly serves the 2023 version (ASAR/6.03 for Envisat, ASAR/6.05 for ERS).
 - The two versions of one scene (Envisat 2008-01-16, lines 14336-16383): equal record headers, 11.75 % of the samples differ, by
-  at most 15 counts (RMS amplitude 104.7), coherence 0.999994, phase 0.0012 deg (U2b-D2 round 1, its m7_sample_vs_crop.json).
+  at most 15 counts (RMS amplitude 104.7), coherence 0.999994, phase 0.0012 deg.
 - ESA.search lists and ESA.download requests the archive record IDs only: one processor version per stack while ESA serves
   them so. The delivery records' 18 s names are not supported and no test uses them. The library does not compare versions;
   the MPH SOFTWARE_VER and PROC_TIME of each stored file name its processor.
@@ -123,10 +121,10 @@ _QUOTA = 20
 # slow on Google Colab's disks
 _BLOCK_BYTES = 64 * 1024 * 1024
 # the first request of a product reads this many bytes: its header through MDS1 (24,854-25,896 bytes in every product
-# measured, U2a); a longer header is read again whole
+# measured); a longer header is read again whole
 _HEAD_BYTES = 65536
 # the longest wait for a product that ESA processes on the request (HTTP 202 with Retry-After), seconds per scene: the
-# processing took 1.7-17 min for the regular scenes and 2-3 min for the ERS extra records (U2a, U2c)
+# processing took 1.7-17 min for the regular scenes and 2-3 min for the ERS extra records
 _PROCESSING_WAIT = 1800
 # the wait when a 202 answer carries no Retry-After, seconds
 _RETRY_AFTER = 60
@@ -134,7 +132,7 @@ _RETRY_AFTER = 60
 # ESA asked for 180 s (Retry-After, measured 2026-11) and processes a product in 1.7-17 min, so asking sooner gains nothing;
 # at most _PROCESSING_WAIT / _RETRY_MIN = 60 requests of a scene within its wait
 _RETRY_MIN = 30
-# the parallel scene downloads for n_jobs=None. Measured 2026-11-23 (U2b-D2, 15 MB Range reads of three processed products):
+# the parallel scene downloads for n_jobs=None. Measured 2026-11-23 (15 MB Range reads of three processed products):
 # one connection alone 0.22 MB/s, three at once 0.20, 0.20 and 1.19 MB/s each, so the rate per connection does not drop
 # with three (the full products of the same day: 0.44-0.54 MB/s, one at a time); more were not measured. The 202 processing
 # runs on ESA's side, so parallel requests overlap it as well.
@@ -149,8 +147,7 @@ _SPAN_MAX = 15.1
 # the heights of the AOI in the checks before a request, as the crop takes them (utils_envisat.aoi_window), metres
 _HEIGHTS = (-500.0, 9000.0)
 # the smallest crop of a bbox, in lines and in range samples: a smaller block is practically an empty crop, a header only, and
-# cannot be processed (the user, 2026-11-26: "we have to set some minimal block say 512x512px"; "so user can search by any
-# block - but cannot download crops less than 512px"). ESA.search keeps no minimum
+# cannot be processed. ESA.search keeps no minimum
 _MIN_CROP_PIXELS = 512
 # the narrowest part of the AOI, metres, that a scene must add to the scenes of its orbit listed before it to be listed
 # (_choose): the accuracy of the index footprints (ERSorbits README "Footprints": the stored outline lies within
@@ -158,9 +155,9 @@ _MIN_CROP_PIXELS = 512
 _ADD_WIDTH = 500.0
 # the largest PRF (Hz) of each satellite and swath, for the bbox's own extent in lines before a request (_precheck): the
 # largest PRF gives the most lines, so a bbox is refused only when it is too small on every scene of its swath. Envisat: the
-# largest over the two phases (2 and 3) of the 437 headers decoded by IDX0h (session/patches/esa_alos1/scratch/IDX0h_verify/
-# own_decode.json; phase 3 holds the largest of every swath); ERS: the largest of the 408 ERS headers of IDX1b
-# (session/patches/esa_alos1/scratch/IDX1b/look.json; 90 ERS-1, 318 ERS-2), rounded up to 1 mHz (ERS-1 1694.9176, ERS-2
+# largest over the two phases (2 and 3) of the 437 headers decoded (phase 3 holds
+# the largest of every swath); ERS: the largest of the 408 ERS headers
+# (90 ERS-1, 318 ERS-2), rounded up to 1 mHz (ERS-1 1694.9176, ERS-2
 # 1679.9023 Hz measured)
 _PRF_MAX = {'ENVISAT': {'IS1': 1746.153, 'IS2': 1686.067, 'IS3': 2149.472, 'IS4': 1729.175, 'IS5': 2128.511, 'IS6': 1741.719,
                         'IS7': 2116.316},
@@ -170,7 +167,7 @@ _PRF_MAX = {'ENVISAT': {'IS1': 1746.153, 'IS2': 1686.067, 'IS3': 2149.472, 'IS4'
 # products of 1995-2002, each value the same in every product)
 _RANGE_RATE = {'ENVISAT': 19207680.0, 'ERS-1': 18962468.0, 'ERS-2': 18962468.0}
 # the slowest product transfer accepted (HTTP.iter_body), bytes per second over 60 s: a slower one is read again from where
-# it stopped. ESA served 22-45 KB/s per connection for minutes on 2026-11-23 (U2b-D2: a 50 KB/s floor cut one transfer 7
+# it stopped. ESA served 22-45 KB/s per connection for minutes on 2026-11-23 (a 50 KB/s floor cut one transfer 7
 # times, each new connection as slow), so the floor only catches a stalled connection
 _MIN_RATE = '10KB'
 
@@ -541,7 +538,7 @@ def _choose(rows, geometry):
     a tie goes to the earlier begin, then to the smaller productId. An AOI that is itself not wider than _ADD_WIDTH (a point,
     a line, a box under 500 m) takes any part that is not empty, so every orbit that meets it gives a row. Of the records that share a code (the same data
     catalogued twice) only the one ESA.download takes is a candidate: the earliest begin, on a tie the smaller productId. A
-    scene whose part of the AOI the scenes listed before it already cover is not listed (the user, 2026-12-09: regular scenes
+    scene whose part of the AOI the scenes listed before it already cover is not listed (regular scenes
     are chosen by the coverage they add, as the others): on the index footprints of the delivered products, the four searches
     of the user's notebooks (Campi Flegrei ERS ascending and descending, Yazd Envisat ascending and descending) list one
     scene per date, the scene the notebook processes. Areas are taken in the azimuthal equidistant projection at the AOI's
@@ -1342,7 +1339,7 @@ def _fetch_scene(task):
     do: the total is the scene's records once known, the description the scene's file name without its extension, updated as
     each network read arrives; the bar of a scene that fails is removed); the line of the scene when it is stored (name, MB,
     minutes, MB/s) is written above the bars. The records i and j are read back from the file and must
-    equal their first reads. ESA may serve the scene under another name than the one requested (U2a): the served product is
+    equal their first reads. ESA may serve the scene under another name than the one requested: the served product is
     cropped. A served scene that holds less of the bbox than min_pixels lines or range samples (utils_envisat.bbox_extent of
     the bbox clipped to the served product) is not stored: no record is read after the header. From an origin
     (task['origin']) the same ranges are read as the plain files of the cache proxy's paths, the product's size taken from
@@ -1643,7 +1640,7 @@ class ESA(progressbar_joblib):
         18 x (frame // 18) + 9 (ERSorbits README "Names": a scene off the grid lies in the folder of the slot that holds its
         centre):
         - a 3-digit track (the 35-day phases, where ERS-1 and ERS-2 share their ground tracks): ERS_<track>_<slot>_<swath>, shared by
-          both satellites (U2b-S round 5: on the cached records the ERS-2 footprints of the 35-day phase A lie 0.03-0.10 degree east of
+          both satellites (on the cached records the ERS-2 footprints of the 35-day phase A lie 0.03-0.10 degree east of
           the ERS-1 footprints of the same track in the archive records, a catalogue artefact, and within 0.02 degree in the delivery
           records, against a track spacing of 0.72 degree);
         - a phase letter plus a track (every other phase): the satellite's own folder, ER1_<phase><track>_<slot>_<swath> or
@@ -1782,8 +1779,8 @@ class ESA(progressbar_joblib):
         the proxy). One WARNING line counts the scenes not stored with their reasons. One line counts the product
         requests of the call per collection: with an account (or a session), with ESA's limit for a standard account, 20
         L1 products per day and collection (no counter is shown by ESA); through the cache proxy, marked as such and
-        with no limit quoted (through the proxy's one account the units IDX0d-IDX0h read the headers of 437 Envisat and
-        445 ERS products with no refusal). The same line counts the scenes skipped with no request, apart: those whose
+        with no limit quoted (through the proxy's one account the headers of 437 Envisat and
+        445 ERS products were read with no refusal). The same line counts the scenes skipped with no request, apart: those whose
         footprint misses the bbox and those with a refused orbit (the WARNING line counts the same two kinds).
 
         Parameters

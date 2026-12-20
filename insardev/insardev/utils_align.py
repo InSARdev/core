@@ -109,7 +109,9 @@ def double_difference_sums(ref_1, rep_1, ref_2, rep_2):
 def solve_offsets(rows, n_bursts):
     """Corrections of all bursts of one date from its overlap rows (i, j, dd_phase, count): one weighted least-squares
     solve, one anchor row (first burst) per connected component, constraint weight 100 * sum of the weights.
-    Returns the correction of every burst (float64, n_bursts)."""
+    Returns (corrections, groups): the correction of every burst (float64, n_bursts) and the connected components of
+    the overlap graph, a list of burst index arrays (a burst without a row is a group of its own). Each group is
+    anchored on its own, so the offsets between groups are not solved."""
     rows_data = [(i, j, -dd_phase, edge_weight(cnt)) for i, j, dd_phase, cnt in rows]
     n_edges = len(rows_data)
     A = sparse.lil_matrix((n_edges, n_bursts))
@@ -134,8 +136,10 @@ def solve_offsets(rows, n_bursts):
     # Constraint: first burst in each component = 0
     constraint_weight = np.sum(W) * 100 if np.sum(W) > 0 else 1e6
     constraints = []
+    groups = []
     for comp in range(n_comp):
         members = np.where(labels == comp)[0]
+        groups.append(members)
         row = sparse.lil_matrix((1, n_bursts))
         row[0, members[0]] = 1.0
         constraints.append(row.tocsr())
@@ -146,7 +150,7 @@ def solve_offsets(rows, n_bursts):
 
     sqrt_W = np.sqrt(W_constrained)
     result = lsqr(sparse.diags(sqrt_W) @ A_constrained.tocsr(), sqrt_W * b_constrained)
-    return result[0]
+    return result[0], groups
 
 
 def date_residual(rows, corr):

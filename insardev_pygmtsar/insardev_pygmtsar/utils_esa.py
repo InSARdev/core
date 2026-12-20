@@ -18,11 +18,11 @@ DSD, `utils_esa_orbit.parse_orbit_ads`), the DOP CENTROID COEFFS ADS, and a box 
 of time, quality and line number, then I and Q as big-endian int16 per sample).
 
 The images are zero-Doppler (fd1 = 0, as GMTSAR's envi_slc_decode and ISCE2): measured on raw/esa_envisat_wells,
-raw/esa_ers_wells and raw/esa_envisat_naples (session/patches/preproc/reports/E0_report.md, item 1), the GEOLOCATION GRID tie points
+raw/esa_ers_wells and raw/esa_envisat_naples, the GEOLOCATION GRID tie points
 lie on the zero-Doppler geometry of the embedded precise orbit within -0.022 .. +0.056 line (Envisat) and -0.265 .. +0.153 line (ERS)
 when each tie point is taken at the height the product used (the float32 at byte 1541 of the MAIN PROCESSING PARAMS record).
 
-Three corrections turn the annotated geometry into the measured one (units ESAGEO and LODCORR of the SLC preprocessor plan): the
+Three corrections turn the annotated geometry into the measured one: the
 bistatic azimuth term R / c x PRF lines per pixel in the geocoding (esa_native_geometry; ESA's zero-Doppler times do not include
 the transmit-to-receive time), a range constant per product suffix added to the annotated near range (ESA_RANGE_BIAS, in esa_prm),
 both measured on the corner reflectors of Rosamond, and for Envisat ASAR the local oscillator drift, a per-date phase term linear in
@@ -54,7 +54,7 @@ ESA_SC_IDENTITY = {'N1': 6, 'E1': 1, 'E2': 2}
 # by the corrections tests of the verifications (tests/envisat|ers/t_cr_rosamond_corrections.py): the reflector offsets in samples,
 # both radar positions by the exact solve (SAT_llt2rat at the peak and at the surveyed position and height), minus the ERA5 and
 # IONEX slant delay; Envisat 39 reflector-dates, +0.810 bin (SE 0.008); ERS-2 37 reflector-dates, -4.777 bin (SE 0.008); ERS-1
-# takes ERS-2's value (ERS-1 within 0.2-0.4 bin of ERS-2 by the alignment of the E0 study; Mohr and Madsen 2001: 0.47 bin);
+# takes ERS-2's value (ERS-1 within 0.2-0.4 bin of ERS-2 by the alignment; Mohr and Madsen 2001: 0.47 bin);
 # GMTSAR's envi_slc_decode range biases (Envisat -0.8, ERS-2 -5.3, ERS-1 -10.52) are not used (Envisat's has the opposite sign,
 # ERS-1's is contradicted)
 ESA_RANGE_BIAS = {'N1': 0.810, 'E1': -4.777, 'E2': -4.777}
@@ -269,7 +269,7 @@ def esa_first_line(header: dict) -> int:
     line) plus the crop's first line time minus that tie line's time, in line intervals, rounded.
 
     The tie points of a crop refer to the lines of the whole product (utils_envisat option a); a tie at product line L is at crop
-    line L - esa_first_line (the conversion that unit E1 of the SLC preprocessor plan measured on the three ESA inputs).
+    line L - esa_first_line (the conversion measured on the three ESA inputs).
 
     Parameters
     ----------
@@ -601,7 +601,7 @@ def esa_doppler(path: str, bins=None) -> dict:
     The Doppler centroid polynomial of a crop: the DOP CENTROID COEFFS ADS record nearest the crop's middle line time.
 
     The centroid at the two-way slant range time t is sum_k c_k (t - t0)^k (Hz), the ADS polynomial ISCE2 keeps for its resampling
-    carrier. Measured on the three ESA inputs (session/patches/preproc/reports/E0_report.md, item 2) the polynomial agrees with the
+    carrier. Measured on the three ESA inputs, the polynomial agrees with the
     data's lag-1 azimuth phase within 0.013 cycles per line in every range window, modulo the line rate; it is the unambiguous
     centroid also on the ERS-2 zero-gyro date (about +3.9 cycles per line).
 
@@ -668,9 +668,9 @@ def esa_footprint(path: str):
     - the near tie points of the tie lines inside the image, going back up.
 
     The positions are at the product's tie-point reference height, one height per product (the float32 at byte 1541 of the MAIN
-    PROCESSING PARAMS record, E0 item 1), not on the terrain. At a fixed slant range, terrain dh above that height lies
+    PROCESSING PARAMS record), not on the terrain. At a fixed slant range, terrain dh above that height lies
     dh / tan(incidence) farther from the track (below it, nearer), so the true image edge on terrain departs from the polygon's
-    by that across-track distance. Measured on raw/esa_envisat_naples (session/patches/preproc/reports/E3_r2_report.md):
+    by that across-track distance. Measured on raw/esa_envisat_naples:
     the far corner of ENV_129_0801_IS2_20080326_VV at 1,467 m DEM height, against the product's 33 m, lies 2.9 km beyond the
     far edge (incidence 26 deg), and the near corners of the 0819 frame at sea level, against 300-332 m, 0.75-0.84 km beyond
     the near edge (incidence 19 deg).

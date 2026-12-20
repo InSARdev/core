@@ -14,7 +14,7 @@ Static utility functions for 2D phase unwrapping.
 These functions contain the core algorithms for 2D phase unwrapping,
 component detection, and component linking.
 """
-# Snaphu for comparison (dev-time only; the library has no snaphu function, BUGS N158).
+# Snaphu for comparison (dev-time only; the library has no snaphu function).
 # To unwrap a 2-D array with snaphu eagerly, write the wrapped phase to a binary file,
 # run the snaphu binary on it by subprocess with the snaphu command-line options,
 # and read the unwrapped output back into a NumPy array. Nothing is lazy in this path.
@@ -32,12 +32,12 @@ STRUCTURE_4CONN = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
 @nb.njit(parallel=False, cache=True)
 def _accum_sincos_count(labeled_flat, phase_flat, unwrapped_flat, n_labels):
     """
-    Single-pass accumulation of sin/cos sums and pixel counts per component.
+    Single-pass accumulation, per component, of the sin/cos sums of the difference input - unwrapped and of the pixel
+    counts.
 
-    ~6x faster than separate np.bincount calls because:
-    - Single pass over data (better cache locality)
-    - sin/cos computed inline (no intermediate arrays)
-    - Counts computed simultaneously (replaces cv2.connectedComponentsWithStats)
+    The difference of each pixel is taken in float64 and its sin/cos are summed in float64: arg(sum e^{i(phase -
+    unwrapped)}) is the circular mean of the difference over the component, defined by how closely the pixels agree
+    with each other, not by how the input phase spreads over the circle.
 
     Parameters
     ----------
@@ -53,25 +53,20 @@ def _accum_sincos_count(labeled_flat, phase_flat, unwrapped_flat, n_labels):
 
     Returns
     -------
-    sin_in, cos_in, sin_out, cos_out, counts : tuple of np.ndarray
-        Accumulated sin/cos sums (float64) and pixel counts (int64) per label.
+    sin_d, cos_d, counts : tuple of np.ndarray
+        Accumulated sin/cos sums of phase - unwrapped (float64) and pixel counts (int64) per label.
     """
-    sin_in = np.zeros(n_labels, np.float64)
-    cos_in = np.zeros(n_labels, np.float64)
-    sin_out = np.zeros(n_labels, np.float64)
-    cos_out = np.zeros(n_labels, np.float64)
+    sin_d = np.zeros(n_labels, np.float64)
+    cos_d = np.zeros(n_labels, np.float64)
     counts = np.zeros(n_labels, np.int64)
     for i in range(labeled_flat.size):
         k = labeled_flat[i]
         if k > 0:  # Skip invalid pixels (label 0)
-            p_in = phase_flat[i]
-            p_out = unwrapped_flat[i]
-            sin_in[k] += np.sin(p_in)
-            cos_in[k] += np.cos(p_in)
-            sin_out[k] += np.sin(p_out)
-            cos_out[k] += np.cos(p_out)
+            d = np.float64(phase_flat[i]) - np.float64(unwrapped_flat[i])
+            sin_d[k] += np.sin(d)
+            cos_d[k] += np.cos(d)
             counts[k] += 1
-    return sin_in, cos_in, sin_out, cos_out, counts
+    return sin_d, cos_d, counts
 
 
 @nb.njit(parallel=False, cache=True)
@@ -1584,8 +1579,9 @@ def _irls(phi, w, accuracy, max_iter, epsilon, threads, debug):
 
 
 def _postprocess(unwrapped, phi, nan_mask, conncomp_size):
-    """The 2 pi cycle of the median pixel, the input's circular mean per 4-connected component, the labels by size
-    (0 invalid, 1 the largest)."""
+    """The 2 pi cycle of the median pixel; then every 4-connected component is shifted by the circular mean of the
+    difference input - unwrapped over its valid pixels, arg(sum e^{i(phase - unwrapped)}), so that the component
+    wraps back onto the input; the labels by size (0 invalid, 1 the largest)."""
     import cv2
     unwrapped[nan_mask] = np.nan
     valid = ~nan_mask
@@ -1597,11 +1593,9 @@ def _postprocess(unwrapped, phi, nan_mask, conncomp_size):
     n_labels, labeled = cv2.connectedComponents(valid.astype(np.uint8), connectivity=4, ltype=cv2.CV_32S)
     labeled_flat = np.ascontiguousarray(labeled.ravel(), dtype=np.int32)
     unwrapped_flat = unwrapped.ravel()
-    sin_in, cos_in, sin_out, cos_out, count = _accum_sincos_count(labeled_flat, np.ascontiguousarray(phi.ravel()),
-                                                                  unwrapped_flat.astype(np.float32), n_labels)
-    cf = np.maximum(count.astype(np.float64), 1)
-    d = np.arctan2(sin_in / cf, cos_in / cf) - np.arctan2(sin_out / cf, cos_out / cf)
-    adjustment = wrap_phase(d)
+    sin_d, cos_d, count = _accum_sincos_count(labeled_flat, np.ascontiguousarray(phi.ravel()),
+                                              unwrapped_flat.astype(np.float32), n_labels)
+    adjustment = np.arctan2(sin_d, cos_d)
     adjustment[0] = 0
     _apply_adjustment(unwrapped_flat, labeled_flat, adjustment)
     sizes = count[1:n_labels]
@@ -1631,7 +1625,8 @@ def irls_unwrap_2d(phase, weight=None, accuracy=2e-3, max_iter=100, epsilon=1e-2
     epsilon (the L1 smoothing) falls from 0.3 to `epsilon` over the first 6 steps. The solve stops when one step lowers
     the L1 objective by less than `accuracy` of it: 2e-3 (the default) reaches the former strong set's result in less
     time than the former relaxed set took; 5e-4 is near the optimum and takes about 1.9 times longer. Then the 2 pi
-    cycle of the median pixel is the input's, and every 4-connected component gets the input's circular mean.
+    cycle of the median pixel is the input's, and every 4-connected component is shifted by the circular mean of the
+    difference input - unwrapped over its pixels.
 
     Parameters
     ----------

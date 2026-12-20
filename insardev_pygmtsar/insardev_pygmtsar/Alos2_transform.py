@@ -51,7 +51,7 @@ class Alos2_transform(Stripmap_transform, Alos2_align):
         The polarizations of a date share ONE alignment: the co-pol (HH) defines the date's alignment (geometry, xcorr,
         tide) and the cross-pol (HV) is resampled on it, both in one pass over the date's chunks. A cross-pol without its
         co-pol on that date forms its own group and aligns itself. The closest-approach search of the baselines spans the
-        whole duration of the repeat record (a crop does not carry its scene's duration; decision D3), so every pair whose
+        whole duration of the repeat record (a crop does not carry its scene's duration), so every pair whose
         records overlap along track is solved (utils_satellite.stripmap_record_half_window).
 
         Parameters

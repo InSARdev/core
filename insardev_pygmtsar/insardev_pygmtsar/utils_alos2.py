@@ -28,8 +28,8 @@ Line timing (alos2_timing): the lines are start + k / PRF, PRF the mHz field (GM
 JAXA's per-line positions (the latitude and longitude of the first, mid and last pixel on the LED orbit at zero Doppler) minus
 k / PRF, and the near range is c / 2 x the window position. The microsecond tags are not used: in the range overlap of adjacent
 ScanSAR subswaths of one acquisition (one orbit) the amplitudes agree on the positions and disagree on the tags, whose offset
-from the positions is about F1 -70, F2 +685, F3 +665, F4 +70, F5 -745 us (WBD 2021-05-13 and WBS 2020-01-14, GitHub issue
-InSARdev/core#13); the tags also drift along a file against its line, by -1.1 .. +8.1 us per 1000 lines (so a crop's first tag
+from the positions is about F1 -70, F2 +685, F3 +665, F4 +70, F5 -745 us (WBD 2021-05-13 and WBS 2020-01-14);
+the tags also drift along a file against its line, by -1.1 .. +8.1 us per 1000 lines (so a crop's first tag
 depends on its first line). The offset is returned as 'tag_offset', never judged. On the crops of raw/alos2_calbuco the positions
 follow the line of the tags at +47 us, a slope of -0.08..-0.10 us per 1000 lines and a scatter of +-9.5 us (the 1e-6 degree
 rounding of the latitude is 16.9 us of line time); their first-pixel ranges are within 0.034 m of the near range. The
@@ -353,7 +353,7 @@ def alos2_timing(img_path: str, led_path: str) -> dict:
     and start is the median over the sampled lines of t_zd - k / prf, t_zd the zero-Doppler time of JAXA's per-line latitude and
     longitude on the LED orbit (below). The microsecond field "sensor acquisition microseconds of day" (bytes 85-92, int64) is
     not used for the timing: on ScanSAR subswaths F2, F3 and F5 it is off from the positions by +0.69, +0.67 and -0.75 ms (F1 and
-    F4: -0.07 and +0.07 ms), while the amplitudes of adjacent subswaths agree on the positions (GitHub issue InSARdev/core#13);
+    F4: -0.07 and +0.07 ms), while the amplitudes of adjacent subswaths agree on the positions;
     its offset is returned as 'tag_offset' and its drift along the file as 'us_drift' (measured -1.1 .. +8.1 us per 1000 lines).
     The near range is c / 2 x the field "data record window position" (bytes 121-124, ns of two-way delay). The millisecond
     field (a truncation) is the initial time of the position solution only, and the integer near-range field is not used.

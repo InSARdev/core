@@ -61,18 +61,18 @@ def _on_data(name):
 
 
 class _StackView(BatchComplex):
-    """The per-burst Datasets of a Stack, shown under the Stack's name by BatchCore.__repr__ (GKB U4). No method of the Stack is here."""
+    """The per-burst Datasets of a Stack, shown under the Stack's name by BatchCore.__repr__. No method of the Stack is here."""
 
 
 _StackView.__name__ = 'Stack'
 
 
-# THE ATMOSPHERE OF A BURST (the user, 2026-10-20, RP/gfa_rulings.md; the redesign of 2026-11-08, GAM U4): the toolkit opens each
+# THE ATMOSPHERE OF A BURST: the toolkit opens each
 # atmosphere model once per stack, and opened.phase() gives its tables lazily on the model's own nodes (one chunk per date and
 # tile). This module computes the phase with its own kernel (utils_atmosphere): burst_constants once per burst (the geometry and
-# the shell flags), and at the graph build the one eager step (_chunk_ranges: the ele range of each chunk, with a progress bar) and
-# block_tables once per spatial chunk (the height rows of its range, every HS_STEP of the kind, and the polynomials of the incidence or, for the
-# ionosphere, the pierce point about the absolute 10 km centres its pixels need; held as data, one key per chunk), then per data
+# the shell flags), and at the graph build block_tables once per spatial chunk (the height rows of the burst's ele actual_range,
+# every HS_STEP of the kind, and the polynomials of the incidence or, for the ionosphere, the pierce point about the absolute 10 km
+# centres its pixels need; held as data, one key per chunk; no height of the raster is read at the call), then per data
 # block cut_block and grid_block, one numba pass per block, pixelwise. The tables of the stack's dates and tiles are computed
 # once at the phase call and held (_held_group); each data block is one task that reads the held chunks of its tiles, its ele
 # block, the chunk's tables and the burst's constants. The folder's kind comes from the tables' own variables; no model name is
@@ -137,7 +137,7 @@ def _atmosphere_reference(stack, baseline, ref, method):
 
 def _data_chunks(ds):
     """The chunks (date, y, x) of the burst's gridded data, its complex variables first; None when the data is not chunked.
-    The atmosphere phase takes them, so the phase and the data share one chunking (GLK U2)."""
+    The atmosphere phase takes them, so the phase and the data share one chunking."""
     for v in sorted(ds.data_vars, key=lambda n: ds[n].dtype.kind != 'c'):
         a = ds[v]
         if set(a.dims) == {'date', 'y', 'x'} and a.chunks is not None:
@@ -198,12 +198,14 @@ def _held_client():
 
 
 def _held_alive(held):
-    """True when every dask array of a held group has all its futures finished on the cluster; an array without futures
-    (the synchronous path) is alive. False after client.restart() or a lost worker: the group is rebuilt."""
+    """True when every dask array of a held group has all its futures finished or still pending on the cluster: a second
+    call made while the first call's tables are persisting reuses them, and its graph waits for them. An array without
+    futures (the synchronous path) is alive. False when a future is lost, erred or cancelled (client.restart(), a lost
+    worker): the group is rebuilt."""
     import dask.array as da
     from distributed import futures_of
     for v in held.values():
-        if isinstance(v, da.Array) and any(f.status != 'finished' for f in futures_of(v)):
+        if isinstance(v, da.Array) and any(f.status not in ('finished', 'pending') for f in futures_of(v)):
             return False
     return True
 
@@ -232,53 +234,13 @@ def _table_key(arr, i, t=None):
     return (arr.name,) + tuple(idx + [0] * (arr.ndim - len(idx)))
 
 
-def _chunk_ranges(eles, method):
-    """The ele range (lo, hi) of every spatial chunk of every burst, read now: the one eager step of the atmosphere phase (the
-    tables of a chunk cover its own heights only). One WARNING names it, as align() does; the chunks are read in parallel on the
-    cluster with a progress bar, without a Client on the synchronous scheduler (never the threaded one).
-
-    Parameters
-    ----------
-    eles : dict - Per burst key: (the ele dask array, the data chunks (dates, y, x)).
-    method : str - The calling method's name, for the message.
-
-    Returns
-    -------
-    dict - Per burst key: the nested lists [iy][ix] of (lo, hi), metres.
-
-    Examples
-    --------
-    >>> ranges = _chunk_ranges({key: (ele_array, ((1,), (ny,), (nx,)))}, 'troposphere_phase')
-    """
-    import dask
-    import dask.array as da
-    from .utils_atmosphere import ele_range
-    jobs = []
-    for key, (ele, dchunks) in eles.items():
-        blocks = da.asarray(ele).rechunk((dchunks[1], dchunks[2])).blocks
-        jobs += [((key, iy, ix), dask.delayed(ele_range)(blocks[iy, ix]))
-                 for iy in range(len(dchunks[1])) for ix in range(len(dchunks[2]))]
-    print(f'WARNING: {method}() is not lazy: it reads the height range of {len(jobs)} chunk(s) now, so the tables of each chunk '
-          f'cover its own heights only.', flush=True)
-    delayed = [d for _, d in jobs]
-    if _held_client() is None:
-        values = dask.compute(*delayed, scheduler='synchronous')
-    else:
-        from .utils_dask import progress_persisted
-        persisted = dask.persist(*delayed)
-        progress_persisted(list(persisted), desc='Heights of chunks'.ljust(25))
-        values = dask.compute(*persisted)
-    out = {key: [[None] * len(dchunks[2]) for _ in dchunks[1]] for key, (_, dchunks) in eles.items()}
-    for ((key, iy, ix), _), v in zip(jobs, values):
-        out[key][iy][ix] = v
-    return out
-
-
 def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=None, ref=None):
     """Batch of per burst Datasets with the variable 'phase' (date, y, x), float32 radians, one lazy dask array per burst,
     on the data's chunks. The folder of kind ('tropo' or 'iono') comes from the burst attributes set by load(). The tables
     are computed and held at this call (_held_for); each data block is one task of an explicit layer (phase_block): its ele
     block, the held chunks of its tiles for each date and for the reference, and the burst's geometry (Batch._stack_geometry).
+    The polynomial tables of each spatial chunk (block_tables) are built at the graph build on the height rows of the burst's
+    ele actual_range (the transform's attribute, DEFAULT_HEIGHTS without it): no height of the raster is read at the call.
     The reference is subtracted in the kernel. Bursts sharing a folder, crs and wavelength share one opened model."""
     import uuid
     import dask.array as da
@@ -307,7 +269,7 @@ def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=Non
         if lam.size != 1:
             raise ValueError(f"ERROR: {method}() needs one radar_wavelength on burst {key}")
         times = tuple(pd.Timestamp(str(t)) for t in np.asarray(ds['startTime'].values))
-        bursts.append((key, ds, str(ds.attrs[kind]), float(lam[0]), times, ds.rio.crs.to_string()))
+        bursts.append((key, ds, str(ds.attrs[kind]), float(lam[0]), times, ds.coords.to_dataset().rio.crs.to_string()))
     reference = _atmosphere_reference(stack, baseline, ref, method)
     # the heights of each opened model: the union of its bursts' ele actual_range (the transform's attribute, never the raster);
     # a burst without it counts the default range -500..9000 m, and ONE WARNING of this call names those bursts
@@ -331,8 +293,6 @@ def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=Non
         held[gkey] = _held_for(folder, crs, lam, stamps, spans[gkey], factor, kind, method)
     uncut = []
     out = {}
-    ranges = _chunk_ranges({key: (tf[key]['ele'].data, _data_chunks(ds) or ((ds.sizes['date'],), (ds.sizes['y'],), (ds.sizes['x'],)))
-                            for key, ds, *_ in bursts}, method)
     for key, ds, folder, lam, times, crs in bursts:
         gkey = (folder, crs, lam)
         hg = held[gkey]
@@ -371,30 +331,32 @@ def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=Non
         ystep = float(ys[1] - ys[0]) if ys.size > 1 else 0.0
         xstep = float(xs[1] - xs[0]) if xs.size > 1 else 0.0
         axes = (float(ys[0]), ystep, float(xs[0]), xstep)
-        for jc in range(len(dchunks[0])):
-            for iy in range(len(dchunks[1])):
-                for ix in range(len(dchunks[2])):
-                    ycoord = pixel_axis(axes[0], axes[1], oy[iy], oy[iy + 1])
-                    xcoord = pixel_axis(axes[2], axes[3], ox[ix], ox[ix + 1])
-                    span = (oy[iy], oy[iy + 1], ox[ix], ox[ix + 1])
-                    sel = []
-                    if kind == 'tropo':
-                        # the box of the model's lattice only ({}: the burst's tables are not needed for it)
-                        cut = cut_block(ycoord, xcoord, const, hg['lat'], hg['lon'], tables={})
-                        sel = [t for t, (y0, x0) in enumerate(tiles)
-                               if y0 < cut.i1 and y0 + ty > cut.i0 and x0 < cut.j1 and x0 + tx > cut.j0]
-                    tiles_sel = tuple(tiles[t] for t in sel)
+        # the spatial part of each chunk, once per chunk (no date enters it): the pixel axes, the span, the tiles of the model's
+        # lattice the chunk reads and its tables; then one task per date chunk of the spatial chunk
+        for iy in range(len(dchunks[1])):
+            for ix in range(len(dchunks[2])):
+                ycoord = pixel_axis(axes[0], axes[1], oy[iy], oy[iy + 1])
+                xcoord = pixel_axis(axes[2], axes[3], ox[ix], ox[ix + 1])
+                span = (oy[iy], oy[iy + 1], ox[ix], ox[ix + 1])
+                sel = []
+                if kind == 'tropo':
+                    # the box of the model's lattice only ({}: the burst's tables are not needed for it)
+                    cut = cut_block(ycoord, xcoord, const, hg['lat'], hg['lon'], tables={})
+                    sel = [t for t, (y0, x0) in enumerate(tiles)
+                           if y0 < cut.i1 and y0 + ty > cut.i0 and x0 < cut.j1 and x0 + tx > cut.j0]
+                tiles_sel = tuple(tiles[t] for t in sel)
+                # the chunk's polynomial tables: built here, at the graph build, on the height rows of the burst constants (the
+                # burst's ele actual_range; the rows sit at absolute multiples, so a pixel takes the same rows and values in any
+                # chunk), only what the kind needs, and held as DATA in one key per spatial chunk that the chunk's dates read
+                tkey = (f'atm-tables-{uid}', iy, ix)
+                layer[tkey] = DataNode(tkey, block_tables(ycoord, xcoord, const))
+                for jc in range(len(dchunks[0])):
                     plan, refs = [], []
                     for dj in range(od[jc], od[jc + 1]):
                         plan.append((tiles_sel, ref_i is not None))
                         refs += refs_of(dates[dj], sel)
                         if ref_i is not None:
                             refs += refs_of(ref_i, sel)
-                    # the chunk's polynomial tables: built here, at the graph build, for the chunk's own ele range (only what the
-                    # kind needs), and held as DATA in one key per spatial chunk that the chunk's dates read; no task builds them
-                    tkey = (f'atm-tables-{uid}', iy, ix)
-                    if tkey not in layer:
-                        layer[tkey] = DataNode(tkey, block_tables(ycoord, xcoord, const, ranges[key][iy][ix]))
                     bkey = (name, jc, iy, ix)
                     layer[bkey] = Task(bkey, phase_block, kind, TaskRef((ele.name, iy, ix)), axes, span,
                                        TaskRef(skey), TaskRef(tkey), plan, *refs)
@@ -404,7 +366,7 @@ def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=Non
                              attrs={'units': 'radians'})
         result_ds = xr.Dataset({'phase': phase})
         result_ds.attrs = dict(ds.attrs)
-        out[key] = result_ds.rio.write_crs(ds.rio.crs)
+        out[key] = utils_xarray.write_crs(result_ds, ds.coords.to_dataset().rio.crs)
     _warn_no_actual_range(method, uncut)
     result = Batch(out)
     graph_check(method, result, [ds for _, ds, *_ in bursts])
@@ -416,12 +378,12 @@ class Stack:
     the TRANSFORM, the geometry grids (azi, ele, rng, look_E/N/U) and the per-date
     geometry polynomials, which stack.transform() gives.
 
-    A STACK IS NOT AN ARRAY (N81). It is a metaobject: the complex data, the transform
+    A STACK IS NOT AN ARRAY. It is a metaobject: the complex data, the transform
     and the attributes. Math operators, ordering comparisons and numpy functions refuse it
     (Python raises its TypeError); == and != compare identity. numpy and math on the data
     go through stack.complex(), which is BatchComplex(stack).
 
-    THE TRANSFORM IS NOT DATA (N81). Every data operation of a Stack -- where(), mask(),
+    THE TRANSFORM IS NOT DATA. Every data operation of a Stack -- where(), mask(),
     the map helpers, the reductions, gaussian(), multilook(), goldstein(), fit1d(),
     fit1d_network(), trend2d(), predict(), ... -- runs on BatchComplex(stack), so the transform grids
     are never masked,
@@ -441,14 +403,14 @@ class Stack:
 
     _STRUCTURE_4CONN = utils_unwrap2d.STRUCTURE_4CONN
 
-    # THE SELECTORS OF A STACK (GKB U3, the user 2026-10-30): these names run on both parts of a Stack, the data
+    # THE SELECTORS OF A STACK: these names run on both parts of a Stack, the data
     # (BatchComplex) and the transform (Batch); the results are a Stack again (_on_parts). Each part is given only the
     # names it holds (_restrict); the chunkers are not here but in _ON_MERGED. assign is explicit: each variable goes to the part
     # the split rule gives it (_part_keeps).
     PART_SELECTORS = ('assign_coords', 'crop', 'drop_isel', 'drop_sel', 'drop_vars',
                       'expand_dims', 'isel', 'reindex', 'reindex_like', 'rename', 'rename_vars', 'sel', 'set_index', 'transpose')
 
-    # THE REGISTRY OF THE INHERITED CORE NAMES (GKB U4; the user, 2026-10-30: every selector, where, fit1d, fit1d_network, mix).
+    # THE REGISTRY OF THE INHERITED CORE NAMES (every selector, where, fit1d, fit1d_network, mix).
     # PART_SELECTORS run on both parts (_on_parts); _ON_DATA run on the data, BatchComplex(self), restacked (_data_op). Every other
     # inherited name is an explicit method in the class body (after the last method): a plain forward written out, or a wrapper.
     _ON_DATA = ('where', 'fit1d', 'fit1d_network', 'mix')
@@ -514,7 +476,7 @@ class Stack:
     @staticmethod
     def _on_parts(name):
         """Stack.`name` on both parts: the data (BatchComplex) and the transform (Batch) each run `name` with the arguments
-        restricted to the names the part holds; the results are a Stack (GKB U3)."""
+        restricted to the names the part holds; the results are a Stack."""
         def method(self, *args, **kwargs):
             names = {'data': Stack._names_of(self._data), 'geometry': Stack._names_of(self._geometry)}
             out = {}
@@ -557,7 +519,7 @@ class Stack:
         return geo if which == 'geometry' else (not geo or value.ndim <= 1)
 
     def assign(self, variables=None, **variables_kwargs):
-        """The variables of the stack, as BatchComplex.assign (GKB U3): each goes to the part the split rule gives it (_part_keeps),
+        """The variables of the stack, as BatchComplex.assign: each goes to the part the split rule gives it (_part_keeps),
         so a new real grid is in the transform only and a new complex grid in the data only.
 
         >>> Stack().assign(X=1)
@@ -573,7 +535,7 @@ class Stack:
 
     @staticmethod
     def _as_stack(out):
-        """A BatchComplex result of a method run on _batch_view() is a Stack again (GKB U4); any other result is returned as it is."""
+        """A BatchComplex result of a method run on _batch_view() is a Stack again; any other result is returned as it is."""
         return Stack(out) if isinstance(out, BatchComplex) else out
 
     def _batch_view(self):
@@ -592,13 +554,13 @@ class Stack:
         out = getattr(data, name)(*[arg(a) for a in args], **{k: arg(v) for k, v in kwargs.items()})
         return self._restack(data, out)
 
-    _refuse = lambda self, *args, **kwargs: NotImplemented  # the refusal of a Stack (N81): numpy and Python raise their TypeError
+    _refuse = lambda self, *args, **kwargs: NotImplemented  # the refusal of a Stack: numpy and Python raise their TypeError
 
-    # A STACK IS NOT AN ARRAY (N81, GKB U5): the class defines no operator or comparison; a binary operator finds no method on
+    # A STACK IS NOT AN ARRAY: the class defines no operator or comparison; a binary operator finds no method on
     # the Stack and its partner returns NotImplemented for it (BatchCore._is_operand). numpy refuses it by its own protocol:
     # __array_ufunc__ is None (a ufunc raises TypeError) and __array_function__ returns NotImplemented (a function raises
     # TypeError). Without them numpy reads the Stack as a sequence of its keys (np.add(stack, stack) returned an array) and
-    # np.sum(stack) reaches stack.sum() (measured, GKB U5).
+    # np.sum(stack) reaches stack.sum() (measured).
     __array_ufunc__ = None
     __array_function__ = _refuse
     __eq__ = object.__eq__
@@ -607,7 +569,7 @@ class Stack:
 
     def _restack(self, data, out):
         """The result of a data operation (`out`, computed on `data` =
-        BatchComplex(self)) as the caller gets it (N81).
+        BatchComplex(self)) as the caller gets it.
 
         A BatchComplex on the stack's own grid -- the same bursts, y and x --
         is a stack again: every variable BatchComplex(self) left out (the
@@ -655,7 +617,6 @@ class Stack:
     trend2d.__doc__ = BatchComplex.trend2d.__doc__
 
     def predict(self, model, baseline: 'str | None' = 'BPR', ref=None, vars=None, strict: bool = True) -> 'Batch':
-        BatchCore._require_model(model, 'predict')
         # an insardev_polsar trend3d() FIELD is evaluated by its predict3d() at the stack's pixels and elevation,
         # as stack.predict3d(field) does: `ele` is on the stack, BatchComplex(self) leaves it out
         if BatchComplex._trend3d_field(model, list(model.keys())):
@@ -670,7 +631,7 @@ class Stack:
     predict.__doc__ = BatchComplex.predict.__doc__
 
     def _trend2d_covariates(self, trend, vars):
-        """The covariates of a trend2d() model when none are given (GKB U4): the stack's transform, as trend2d() and predict()
+        """The covariates of a trend2d() model when none are given: the stack's transform, as trend2d() and predict()
         read them, when every burst of the stack holds the model's trend2d_vars. Any other argument is returned as it is."""
         if vars is None and self.keys() and all(k in trend and 'trend2d_vars' in trend[k].attrs for k in self.keys()):
             return self.transform()
@@ -748,8 +709,8 @@ class Stack:
         --------
         Link components in already unwrapped phase:
 
-        >>> # First unwrap without linking
-        >>> unwrapped = phase.unwrap2d_irls(weight=corr)
+        >>> # First unwrap without linking: unwrap2d_irls returns the phase and the labels
+        >>> unwrapped, conncomp = phase.unwrap2d_irls(weight=corr)
         >>>
         >>> # Then link components separately
         >>> linked = stack.unwrap2d_link(unwrapped, conncomp_size=10_000, debug=True)
@@ -887,8 +848,8 @@ class Stack:
         Each pair of each burst is one raster and one task with unwrap_threads(rasters) numba threads: one
         raster takes every core, 8 take 2 each on 16 cores, 16 and more take one each. The result depends
         neither on the threads nor on the chunks.
-        Disconnected components (separated by NaN regions) are unwrapped independently and aligned to the
-        input's circular mean. See `utils_unwrap2d.irls_unwrap_2d` for the algorithm.
+        Disconnected components (separated by NaN regions) are unwrapped independently and each is shifted by
+        the circular mean of the difference input - unwrapped. See `utils_unwrap2d.irls_unwrap_2d` for the algorithm.
 
         Parameters
         ----------
@@ -920,7 +881,7 @@ class Stack:
             Tuple-like container with (Batch, Batch):
             - unwrapped: Batch of unwrapped phase (float32)
             - conncomp: Batch of component labels (uint16, 0=invalid, 1=largest, 2=second, ...);
-              labels, not units (a BatchUnit holds float units only, N81)
+              labels, not units (a BatchUnit holds float units only)
 
         Examples
         --------
@@ -1093,7 +1054,7 @@ class Stack:
         if 'date' not in sample_ds.dims:
             raise ValueError("Input Batch must have 'date' dimension for STL decomposition")
 
-        # ONE (y, x) VARIABLE per burst, a DataArray or a Dataset's one grid (N81): the
+        # ONE (y, x) VARIABLE per burst, a DataArray or a Dataset's one grid: the
         # outputs are named by component alone, so two variables would collide
         results = {}
         for key, ds in data.items():
@@ -1111,14 +1072,14 @@ class Stack:
             stl_ds = self._stl(da, freq=freq, periods=periods, robust=robust)
 
             # THREE NAMED OUTPUTS, a Dataset whatever the input form; a DataArray's
-            # own attributes describe the input, not the result (N81)
+            # own attributes describe the input, not the result
             result_ds = xr.Dataset({var: stl_ds[var] for var in ('trend', 'seasonal', 'residual')})
             if isinstance(ds, xr.Dataset):
                 result_ds.attrs = ds.attrs
-            # Preserve CRS if available
-            if hasattr(ds, 'rio') and ds.rio.crs is not None:
-                import rioxarray
-                result_ds = result_ds.rio.write_crs(ds.rio.crs)
+            # Preserve CRS if available, read from the input's coordinates alone (BatchCore.crs)
+            crs = ds.coords.to_dataset().rio.crs
+            if crs is not None:
+                result_ds = utils_xarray.write_crs(result_ds, crs)
             results[key] = result_ds
 
         graph_check('stl', results, data)
@@ -1266,7 +1227,7 @@ class Stack:
             if debug:
                 print(f'DEBUG: psfunction for {key}: shape={slc_data.shape}, chunks={slc_data.chunks}')
 
-            # ONE TASK PER OUTPUT CHUNK (the per-output-chunk rule; the user 2026-11-04): the date chunks of a block reach one
+            # ONE TASK PER OUTPUT CHUNK (the per-output-chunk rule): the date chunks of a block reach one
             # task as they are, (date, y, x)
             slc_dyx = slc_data.transpose('date', 'y', 'x')
             psf = dask.array.blockwise(psfunction_block, 'yx', slc_dyx.data, 'dyx', concatenate=False,
@@ -1295,9 +1256,15 @@ class Stack:
         df = self.to_dataframe().reset_index()
         df['date'] = df['startTime'].dt.date
 
-        # Create group key for orbit direction + path number
+        # Create group key for orbit direction + path number; a path number read from a store is a float,
+        # printed as the integer orbit number when it is finite
+        def path_label(value):
+            if isinstance(value, (int, float, np.integer, np.floating)) and np.isfinite(value):
+                return int(value)
+            return value
+
         df['orbit_path'] = df.apply(
-            lambda rec: f"{rec['flightDirection'].replace('E','')[:3]} [{rec['pathNumber']}]", axis=1
+            lambda rec: f"{rec['flightDirection'].replace('E','')[:3]} [{path_label(rec['pathNumber'])}]", axis=1
         )
 
         # Get unique orbit/path combinations and assign colors
@@ -1456,7 +1423,7 @@ class Stack:
         ds = next(iter(self.values()))
         if 'radar_wavelength' in ds:
             val = ds['radar_wavelength']
-            return float(val.values.flat[0]) if val.ndim >= 1 else float(val.item())
+            return float(val.values.flat[0]) if val.ndim >= 1 else float(val.values.item())
         if 'radar_wavelength' in ds.attrs:
             return float(ds.attrs['radar_wavelength'])
         return None
@@ -1556,12 +1523,12 @@ class Stack:
             # Has temporal dimension but not complex - return Stack
             return type(self)(subset)
         if isinstance(key, str) and key not in self:
-            # not a burst: the variable or coordinate of that name (N81)
+            # not a burst: the variable or coordinate of that name
             return self._select_var(key)
         return self._merged(key)
 
     def _select_var(self, key):
-        """The variable or coordinate `key` of each burst (N81); a gridded one keeps the burst's attributes."""
+        """The variable or coordinate `key` of each burst; a gridded one keeps the burst's attributes."""
         subset = {k: ds[key] for k, ds in self.items() if key in ds.data_vars or key in ds.coords}
         if not subset:
             raise KeyError(key)
@@ -1579,7 +1546,7 @@ class Stack:
 
     def __getattr__(self, name: str):
         """A variable: `stack.ele` is `stack['ele']`, a Batch of DataArrays, as xarray's ds.ele is ds['ele']. Nothing else is
-        forwarded to BatchComplex (GKB U4): any other name raises AttributeError."""
+        forwarded to BatchComplex: any other name raises AttributeError."""
         if not name.startswith('_') and self:
             try:
                 return self._select_var(name)
@@ -1590,7 +1557,7 @@ class Stack:
     def complex(self) -> BatchComplex:
         """Return the complex data of this Stack as a BatchComplex, without the transform:
         stack.complex() is BatchComplex(stack). numpy and math on the data go through it,
-        as a Stack itself is not an array (N81).
+        as a Stack itself is not an array.
 
         >>> stack.complex().abs()
         """
@@ -1646,17 +1613,19 @@ class Stack:
         The model's tables are computed once at this call and held for the stack (the dates and tiles of the bursts); each
         pixel takes the model's delay at its own ellipsoidal height (transform().ele) and incidence, by the kernel of the
         Stack (utils_atmosphere): the zenith delay bilinear at the pixel's lat/lon, the mapping at the pixel's incidence, for the
-        date minus the reference. A pixel outside the model grid is NaN, with one warning per block.
+        date minus the reference. A pixel outside the model grid, or whose height is outside the held rows, is NaN, with one
+        warning per block.
 
-        Lazy, as the Tiles reprojection: no phase is computed and no model file is read at the call beyond the held tables (ref=None reads only the per-date baseline, 1-D per burst); each chunk is computed when the result
-        is. The chunks are the burst's (date, y, x) chunks. Returns a Batch of Datasets with the variable 'phase'
-        (date, y, x), float32.
+        At the call the held tables are computed; the height rows of every chunk's tables span the burst's ele
+        actual_range (the transform's attribute), so no height of the raster is read; ref=None also reads the per-date
+        baseline, 1-D per burst. No phase is computed at the call: each chunk is computed when the result is. The chunks are
+        the burst's (date, y, x) chunks. Returns a Batch of Datasets with the variable 'phase' (date, y, x), float32.
 
         Chunking the dates of the stack (k dates per chunk) makes the phase cheaper per date: each stored block is one task for its
         k dates, and the work that does not depend on the date is done once for them (the default, one date per chunk, repeats it
         for every date).
 
-        >>> stack = Stack().load('gas.zarr', tropo='dem_tiles/VMF3_OP')
+        >>> stack = Stack().load('gas.zarr', tropo='vmf3_tiles')
         >>> phase = stack.chunk({'date': 8}).troposphere_phase()
         """
         return _atmosphere_phase(self, 'tropo', None, 'troposphere_phase', baseline=baseline, ref=ref)
@@ -1668,16 +1637,18 @@ class Stack:
 
         The folder is the iono= of load() (a folder of the CODE IONEX maps). Each pixel takes the TEC at its pierce
         point: the point of the single-layer shell (R + H, 450 km above the earth sphere of the maps) where the line of
-        sight from the satellite to the pixel crosses it (TN-200 step 2), from the burst's geometry at its terrain height
-        (the midpoint of its ele actual_range). The TEC is bilinear over the 4 nodes around each pierce point, times the
-        mapping at the pierce point (TN-200 Eq. 21 and 22, R = the pixel's distance from the earth centre) and factor. factor
+        sight from the satellite to the pixel crosses it (TN-200 step 2), from the burst's geometry at the pixel's own
+        ellipsoidal height (transform().ele): the pierce point is tabulated at height rows spanning the burst's ele range and
+        taken linear between the two rows around the pixel's height. The TEC is bilinear over the 4 nodes around each
+        pierce point, times the mapping at the pierce point (TN-200 Eq. 21 and 22, R = the pixel's distance from the earth
+        centre) and factor. factor
         is the ionospheric factor of the mapping: the delay is factor times the slant TEC, so it scales the correction
         linearly. Proposed values: 0.78 for Sentinel-1
         (MPC 2025, at solar maximum; the default used here), 0.90 for Sentinel-1 with the older products (TN-200 and
         ETAD before 2025, which changes with the Sun's state), 0.76 for ALOS-2 (published), about 0.79 for NISAR (from
         the profile model's altitude slope anchored at Sentinel-1; not measured). The L-band accuracy is well below
-        Sentinel-1's, so the single default 0.78 is used for all of them. A pixel outside the model grid, or an
-        incidence outside [0, 90) degrees, raises one ERROR line.
+        Sentinel-1's, so the single default 0.78 is used for all of them. A pixel whose pierce point is outside the model
+        grid, or whose height is outside the held rows, is NaN, with one warning per block.
 
         geocentric=True (default) maps each pixel at the geocentric zenith of the exact ray at its pierce point (ETAD ATBD
         2.7 Eq. 45-46). geocentric=False maps it at the ellipsoid-normal zenith of the pixel (FRM4SAR TN-200 Eq. 22), for
@@ -1686,11 +1657,12 @@ class Stack:
         baseline : str or None, default 'BPR': per-date baseline whose |value| picks the reference date; None: absolute phase.
         ref : None, int, str or datetime: the date whose phase is subtracted at each pixel (NaN there gives NaN); None: each burst's own smallest |baseline| date (a burst without the baseline takes its first date), so the bursts may differ; ref= names one date for all bursts (a burst without it raises one ERROR line).
 
-        Lazy, as troposphere_phase(): the held tables are computed at the call; the chunks are the burst's (date, y, x) chunks.
+        As troposphere_phase(): the held tables are computed at the call, the height rows span the burst's ele actual_range
+        and no height of the raster is read; the chunks are the burst's (date, y, x) chunks.
         Returns a Batch of Datasets with the variable 'phase' (date, y, x), float32. Chunking the dates of the stack (k dates per chunk)
         makes the phase cheaper per date, as for troposphere_phase().
 
-        >>> stack = Stack().load('gas.zarr', iono='dem_tiles')
+        >>> stack = Stack().load('gas.zarr', iono='ionex_tiles')
         >>> phase = stack.chunk({'date': 8}).ionosphere_phase(factor=0.78)
         """
         return _atmosphere_phase(self, 'iono', float(factor), 'ionosphere_phase', geocentric=bool(geocentric),
@@ -1729,7 +1701,7 @@ class Stack:
         -------
         Stack
             The filtered stack, same grid, same chunking, same variables. The
-            data grids are filtered (N81: BatchComplex(stack)); the transform
+            data grids are filtered (BatchComplex(stack)); the transform
             grids and the non-gridded variables ride along untouched.
 
         Examples
@@ -1743,7 +1715,7 @@ class Stack:
         from . import utils_xarray
         from .utils_dask import overlap_check
 
-        # THE DATA, NOT THE TRANSFORM (N81): azi, ele and rng were median-filtered too
+        # THE DATA, NOT THE TRANSFORM: azi, ele and rng were median-filtered too
         data = BatchComplex(self)
         BatchCore._require_lazy(data, 'median')
 
@@ -1845,7 +1817,7 @@ class Stack:
 
     def to_vtks(self, path: str, data: BatchCore | dict | None = None,
                transform: Batch | None = None, overlay: "xr.DataArray" | None = None, mask: bool = True):
-        """Export to VTK from a Batch.
+        """Export to VTK per burst: ``BatchCore.to_vtks()`` of ``data`` (default: this stack).
 
         Parameters
         ----------
@@ -1860,119 +1832,10 @@ class Stack:
         mask : bool, optional
             If True, mask topography by valid data pixels.
         """
-        import os
-        import numpy as np
-        import xarray as xr
-        from tqdm.auto import tqdm
-        from vtk import vtkStructuredGridWriter, VTK_BINARY
-        from .utils_vtk import as_vtk
-
         target = data if data is not None else self
         if not isinstance(target, (BatchCore, Stack)):
             target = Batch(target)
-        tfm = transform
-        if tfm is not None and not isinstance(tfm, (BatchCore, Stack)):
-            tfm = Batch(tfm)
-
-        if not target:
-            return
-
-        def _interp_to_grid(source: xr.DataArray, target_da: xr.DataArray) -> xr.DataArray:
-            if {'y', 'x'}.issubset(source.dims):
-                return source.interp(y=target_da.y, x=target_da.x, method='linear')
-            if {'lat', 'lon'}.issubset(source.dims):
-                if {'lat', 'lon'}.issubset(target_da.coords):
-                    return source.interp(lat=target_da.lat, lon=target_da.lon, method='linear')
-                return source.rename({'lat': 'y', 'lon': 'x'}).interp(y=target_da.y, x=target_da.x, method='linear')
-            return source
-
-        def _format_pair(val):
-            if isinstance(val, (list, tuple)) and len(val) == 2:
-                return f"{utils_xarray.format_date(val[0])}_{utils_xarray.format_date(val[1])}"
-            return utils_xarray.format_date(val)
-
-        os.makedirs(path, exist_ok=True)
-
-        # the one exported grid of each burst: its integer nodata is not drawn, ONE WARNING
-        from .BatchCore import _skip_nodata, _warn_int_nodata
-        _first = BatchCore._grids_of(next(iter(target.values())))
-        if _first:
-            _warn_int_nodata('to_vtks', dict([next((n, a.dtype) for n, a in _first.items())]))
-        with tqdm(total=len(target), desc='Exporting VTK') as pbar:
-            for burst, ds in target.items():
-                if not ds.data_vars:
-                    pbar.update(1)
-                    continue
-
-                # THE GRID is exported, and its own dims say whether there are pairs:
-                # after mean('pair') the carried metadata still has its pairs, and
-                # reading them off the Dataset wrote <burst>_19700101.vtk once per pair
-                data_var = BatchCore._grid_vars(ds)[0]
-                base_da = ds[data_var]
-
-                if 'pair' in base_da.dims:
-                    pair_coord = ds.coords.get('pair')
-                    pair_values = pair_coord.values if pair_coord is not None else range(ds.sizes.get('pair', 0))
-                    export_items = []
-                    for i, pair_val in enumerate(pair_values):
-                        ds_slice = ds.isel(pair=i)
-                        if 'pair' in ds_slice.dims:
-                            ds_slice = ds_slice.squeeze('pair', drop=True)
-                        else:
-                            ds_slice = ds_slice.squeeze(drop=True)
-                        export_items.append((pair_val, ds_slice))
-                else:
-                    export_items = [(None, ds)]
-
-                for pair_val, ds_item in export_items:
-                    # an integer grid's nodata is not drawn, as to_dataset() sets it (_skip_nodata)
-                    base_da_item = _skip_nodata(ds_item[data_var])
-                    layers = [base_da_item.rename(data_var)]
-
-                    if tfm is not None and burst in tfm:
-                        tfm_ds = tfm[burst]
-                        topo_da = tfm_ds.get('ele') if 'ele' in tfm_ds else tfm_ds.get('z') if 'z' in tfm_ds else None
-                        if topo_da is not None:
-                            topo_da = _interp_to_grid(topo_da, base_da_item)
-                            if mask:
-                                topo_da = topo_da.where(np.isfinite(base_da_item))
-                            layers.append(topo_da.rename('z'))
-
-                    if overlay is not None:
-                        if not isinstance(overlay, xr.DataArray):
-                            raise TypeError("overlay must be an xarray.DataArray (e.g., an RGB raster)")
-
-                        ov = overlay
-                        if 'band' not in ov.dims:
-                            ov = ov.expand_dims('band')
-                        try:
-                            ov = ov.sel(y=slice(float(base_da_item.y.min()), float(base_da_item.y.max())),
-                                        x=slice(float(base_da_item.x.min()), float(base_da_item.x.max())))
-                        except Exception:
-                            try:
-                                ov = ov.sel(lat=slice(float(base_da_item.lat.min()), float(base_da_item.lat.max())),
-                                            lon=slice(float(base_da_item.lon.min()), float(base_da_item.lon.max())))
-                            except Exception:
-                                pass
-                        ov = _interp_to_grid(ov, base_da_item)
-                        layers.append(ov.rename('colors'))
-
-                    ds_out = xr.merge(layers, compat='override', join='left')
-                    vtk_grid = as_vtk(ds_out)
-
-                    pair_suffix = ''
-                    if pair_val is not None:
-                        pair_suffix = f"_{_format_pair(pair_val)}"
-
-                    filename = os.path.join(path, f"{burst}{pair_suffix}.vtk")
-
-                    writer = vtkStructuredGridWriter()
-                    writer.SetFileName(filename)
-                    writer.SetInputData(vtk_grid)
-                    writer.SetFileType(VTK_BINARY)
-                    writer.Write()
-
-                pbar.update(1)
+        BatchCore.to_vtks(target, path, transform=transform, overlay=overlay, mask=mask)
 
     def compute(self, *batches: BatchCore) -> tuple:
         """Compute multiple Batch objects together efficiently.
@@ -2188,20 +2051,38 @@ class Stack:
         """
         Return a Pandas DataFrame for all Stack scenes.
 
+        One row per burst and date, indexed by (fullBurstID, startTime), with the bursts' per-date attributes
+        and the burst footprint as the geometry. The footprints are stored in WGS84 and reprojected to `crs`.
+
+        Parameters
+        ----------
+        datas : dict of xarray.Dataset or None, optional
+            The bursts to list, keyed by burst. Default None lists the stack's own.
+        crs : str, int or None, optional
+            The CRS of the footprints. Default 'auto' is the stack's CRS (`stack.crs`, a projected CRS for a
+            geocoded stack), not EPSG:4326. None keeps the stored WGS84 (EPSG:4326) footprints, and so does an
+            engineering CRS (radar coordinates), to which no footprint can be reprojected.
+        attr_start : str, optional
+            A per-date variable listed as a column beside the default ones. Default 'BPR'.
+        debug : bool, optional
+            Print the burst and row counts and the timing.
+
         Returns
         -------
-        pandas.DataFrame
-            The DataFrame containing Stack scenes.
+        geopandas.GeoDataFrame
+            The DataFrame containing Stack scenes, its footprints in `crs`.
 
         Examples
         --------
         df = stack.to_dataframe()
         """
+        import time
         import geopandas as gpd
         from shapely import wkt
         import pandas as pd
         import numpy as np
 
+        t0 = time.monotonic()
         if datas is not None and not isinstance(datas, dict):
             raise ValueError(f'ERROR: datas is not None or a dict: {type(datas)}')
     
@@ -2271,6 +2152,9 @@ class Stack:
         df = df.sort_values(by=[group_col, burst_col]).set_index([group_col, burst_col])
         # move geometry to the end of the dataframe to be the most similar to insar_pygmtsar output
         df = df.loc[:, df.columns.drop("geometry").tolist() + ["geometry"]]
+        if debug:
+            print(f'DEBUG: to_dataframe(): {len(datas)} burst(s), {len(df):,} row(s)'
+                  f'   {time.monotonic() - t0:.1f}s', flush=True)
 
         # Skip CRS transformation for Engineering CRS (radar coordinates mode)
         # since burst geometry is always in WGS84 from metadata
@@ -2817,8 +2701,9 @@ class Stack:
         (a data variable such as VV or azi, polarization, a null or a dict): it raises a ValueError naming it;
         attrs that is not a list raises a TypeError.
 
-        The arguments tropo and iono are the folders of the atmosphere model fields (e.g. dem_tiles, where the
-        ERA5, VMF3 and IONEX downloads were stored). Given, the model of each folder is detected from its VRT index,
+        The arguments tropo and iono are the folders of the atmosphere model fields, one folder per model (e.g.
+        vmf3_tiles, where the VMF3 download was stored, and ionex_tiles for IONEX); troposphere_phase() and
+        ionosphere_phase() refuse a folder that holds IONEX and a tropospheric index. Given, the model of each folder is detected from its VRT index,
         every scene time of the bursts is verified against it (utils_tropo.verify and utils_iono.verify: the stored
         epochs and their tile files; no model value is read here), and each burst keeps the absolute folder path
         as its attribute 'tropo' or 'iono'. A folder that holds no such model, or misses a scene time, raises one
@@ -2826,7 +2711,7 @@ class Stack:
 
         Examples
         --------
-        >>> stack = Stack().load('gas.zarr', tropo='dem_tiles/VMF3_OP', iono='dem_tiles')
+        >>> stack = Stack().load('gas.zarr', tropo='vmf3_tiles', iono='ionex_tiles')
         """
         if attrs is not None and (not isinstance(attrs, list) or not all(isinstance(a, str) for a in attrs)):
             raise TypeError(f'Stack.load: attrs must be a list of attribute names (str), not {type(attrs).__name__}')
@@ -2847,7 +2732,7 @@ class Stack:
         # distributed's UserWarning "Sending large graph of size ..." (distributed/client.py): dask warns by the pickled
         # size of a graph alone (over distributed.admin.large-graph-warning-threshold, 10 MB), also for a correct graph of
         # many small tasks (Stack.trend2d: 58,866 tasks, 19 MB, 325 B per task, measured 2026-12-13). The warning comes at
-        # compute time, after load() has returned, so this filter is session-wide on purpose (user 2026-12-13)
+        # compute time, after load() has returned, so this filter is session-wide on purpose
         warnings.filterwarnings(
             'ignore',
             category=UserWarning,
@@ -2860,7 +2745,7 @@ class Stack:
                 # numpy's RuntimeWarning of a ufunc that dask runs as a task of its own (the warning's module is
                 # dask._task_spec) on a NaN pixel: 'invalid value encountered in wrap_phase' (NaN in, NaN out: no phase
                 # to wrap; the notebooks' goldstein().angle() and unwrap2d() chains, measured 2026-12-13: the only message
-                # this plugin hides). Registered on the user's cluster on purpose (user 2026-12-13): the filter stays on
+                # this plugin hides). Registered on the user's cluster on purpose: the filter stays on
                 # its workers after load()
                 warnings.filterwarnings('ignore', message='invalid value encountered in wrap_phase',
                                         category=RuntimeWarning, module=r'dask\._task_spec')
@@ -2913,7 +2798,7 @@ class Stack:
             'alpha_end',           # reader: utils_geometry TRIPLES, read by Batch._stack_geometry
             # Reference height for elevation computation
             'ref_height',          # reader: Batch._stack_geometry (subscript)
-            # The gain formula of the azimuth alignment (align3d, G4w U2; reports/g4p_U1_gain_source.md section 2):
+            # The gain formula of the azimuth alignment (align3d):
             # no reader in the stack files yet, the preprocessors read them too
             'PRF',                 # reader: the gain formula (align3d, planned)
             'SC_vel',              # reader: the gain formula (align3d, planned)
@@ -3081,7 +2966,7 @@ class Stack:
             if spatial_ref is None:
                 raise KeyError('spatial_ref')
             ds.attrs['spatial_ref'] = spatial_ref
-            ds.rio.write_crs(spatial_ref, inplace=True)
+            ds = utils_xarray.write_crs(ds, spatial_ref)
 
             # Close the transform (metadata only, no lazy data references)
             transform.close()
@@ -3265,7 +3150,7 @@ class Stack:
                 if spatial_ref is None:
                     raise KeyError('spatial_ref')
                 ds.attrs['spatial_ref'] = spatial_ref
-                ds.rio.write_crs(spatial_ref, inplace=True)
+                ds = utils_xarray.write_crs(ds, spatial_ref)
                 transform.close()
                 notes_all.extend(notes)
 
@@ -3338,11 +3223,17 @@ class Stack:
         offset 0 (the angle of a noise sum is not an offset).
         The residual of a date is taken over its significant overlaps; a date
         with none has residual NaN (not 0, the value of a perfectly aligned date).
+        The significant overlaps of a date can split its bursts into separate
+        groups (a burst without one is a group of its own): each group is
+        solved on its own, anchored at 0, so the offsets between the groups are
+        not corrected and the residual does not show them. One WARNING names
+        these dates.
 
         Parameters
         ----------
         ref : int or str, optional
-            Reference date index or date string. Default is 0 (first date).
+            Reference date: a position in the dates (negative counts from the end) or a date string,
+            matched to the day as in predict(). Default is 0 (first date).
             The reference date gets zero correction.
         polarization : str, optional
             Polarization to use for offset estimation. Auto-detected if
@@ -3392,11 +3283,8 @@ class Stack:
         n_dates = sample_da.sizes['date']
         dates = sample_da.coords['date'].values
 
-        # Resolve reference date index
-        if isinstance(ref, str):
-            ref_idx = list(dates).index(np.datetime64(ref))
-        else:
-            ref_idx = int(ref)
+        # Resolve reference date index: a date is matched to the day (the dates carry the time of day)
+        ref_idx = Batch._ref_index(ref, dates)
 
         def with_residual(stack, residuals):
             """Every burst with the per-date 'residual' variable (rad, float32); the grids untouched."""
@@ -3479,14 +3367,14 @@ class Stack:
         # ONE OVERLAP PAIR PER DASK WORKER in each dask.compute(), its double differences of every repeat date, returning
         # only scalars: a pair needs the overlap strips of its two bursts. One call for all pairs held most of the stack in
         # the workers at once, and one call per pair left all the workers but one idle (Türkiye 2023, 76 bursts: 2.2 s
-        # against 15.5 s). Batches of the worker count (user, 2026-10-07: "when we have say 8 workers its reasonable to
-        # process 8 at once (overlaps differ by size but maybe we can ignore it)"); without a Client, one pair at a time.
+        # against 15.5 s). Batches of the worker count, whatever the sizes of the overlaps; without a Client, one pair at a time.
         print('WARNING: Stack.align() is not lazy: it computes the burst overlaps of the stack now; '
               'later changes to the input stack do not reach its corrections.', flush=True)
         from distributed import get_client
         try:
             n_workers = max(len(get_client().nthreads()), 1)
         except ValueError:
+            print('WARNING: Stack.align(): no dask Client, the overlap pairs are computed one at a time.', flush=True)
             n_workers = 1
         n = len(dd_keys)
         sums, counts, abss, abs2s = [None] * n, [None] * n, [None] * n, [None] * n
@@ -3505,6 +3393,7 @@ class Stack:
 
         # Solve per-date global least-squares
         corrections = np.zeros((n_bursts, n_dates))
+        split = {}      # date index: groups, for the dates whose overlap graph is not connected
 
         for d_rep in rep_dates:
             rows_data = []
@@ -3524,7 +3413,9 @@ class Stack:
             if not rows_data:
                 continue
 
-            corrections[:, d_rep] = utils_align.solve_offsets(rows_data, n_bursts)
+            corrections[:, d_rep], groups = utils_align.solve_offsets(rows_data, n_bursts)
+            if len(groups) > 1:
+                split[d_rep] = groups
 
         if debug:
             for line in utils_align.correction_lines(ids, corrections):
@@ -3572,6 +3463,14 @@ class Stack:
             print(f'WARNING: Stack.align(): the residual rose on {len(rose)} date(s): '
                   + ', '.join(f'{str(dates[d])[:10]} {residuals_before[d]:.3f} -> {residuals[d]:.3f}' for d in rose)
                   + ' rad. Skip them with stack.sel(date=stack.residual < t).', flush=True)
+
+        # a date whose overlap graph falls apart is solved group by group, each group anchored at 0 on its own: the
+        # offsets between the groups are not corrected, and its residual does not show it
+        if split:
+            print(f'WARNING: Stack.align(): the overlaps of {len(split)} date(s) split into separate groups, each aligned '
+                  f'on its own (the offsets between the groups are not corrected): '
+                  + ', '.join(f'{str(dates[d])[:10]} ({len(g)} groups)' for d, g in sorted(split.items()))
+                  + '. Rerun with debug=True for the overlaps of each date.', flush=True)
 
         graph_check('align', aligned._data, self._data)
         if return_residuals:
@@ -3654,7 +3553,7 @@ class Stack:
                 refs = _atmosphere_reference(self, baseline, None, 'pairs')
             return 0 if refs is None else refs[k]
 
-        # EACH BURST its own index pairs (N121): a None or [] names the burst's own reference
+        # EACH BURST its own index pairs: a None or [] names the burst's own reference
         idx = {k: utils_baseline.pair_indices(pairs, bursts[k].sizes['date'], lambda k=k: reference(k), _index)
                for k in keys}
 
@@ -3682,7 +3581,7 @@ class Stack:
         # DataArray arithmetic, not Dataset: a Dataset operation applies to the
         # grids only, so `data2[['BPR']] - data1[['BPR']]` would carry data2's
         # BPR through unchanged and every baseline would come back 0. A Batch of
-        # these DataArrays, as they are (N81): assign_coords() takes it directly.
+        # these DataArrays, as they are: assign_coords() takes it directly.
         bpr = Batch({k: data2[k]['BPR'] - data1[k]['BPR'] for k in data1.keys()})
 
         # THE GMTSAR BASELINE TRIPLES the same way, rep - ref, as VECTORS: each date's baseline (length m, angle to
@@ -3702,7 +3601,7 @@ class Stack:
             triples[k] = {f'baseline_{n}': ('pair', vec[n][0]) for n in vec}
             triples[k].update({f'alpha_{n}': ('pair', vec[n][1]) for n in vec})
 
-        # EACH BURST ITS OWN ref/rep (N121): a burst's dates are its own startTimes, seconds apart
+        # EACH BURST ITS OWN ref/rep: a burst's dates are its own startTimes, seconds apart
         # between bursts. The first burst's for every burst broke each per-burst match of pairs to
         # dates (rmse() of a per-date solution raised KeyError on multi-burst stores)
         ref_values = {k: np.asarray(bursts[k].coords['date'].values)[idx[k][:, 0]] for k in keys}
@@ -3711,7 +3610,7 @@ class Stack:
         def add_pair_coords(batch):
             out = {}
             for k, ds in batch.items():
-                # A PAIR'S startTime IS THE EARLIER OF ITS TWO DATES (decided 2026-10-01), the burst's
+                # A PAIR'S startTime IS THE EARLIER OF ITS TWO DATES, the burst's
                 # own, on both sides: whichever leads a product, it carries the time bursts are ordered by
                 if 'startTime' in ds.data_vars:
                     earlier = xr.DataArray(ref_values[k] <= rep_values[k], dims='pair')
@@ -3802,7 +3701,7 @@ class Stack:
             raise ValueError('ERROR: elevation() of grids takes no baseline or transform: the stack gives them. '
                              'Use stack.elevation(phase).')
         # ONE conversion, Batch.elevation(): the grids are converted and every other variable (the burst names
-        # the unwrapped phase carries) passes through (N81); a Batch of DataArrays is converted directly. This
+        # the unwrapped phase carries) passes through; a Batch of DataArrays is converted directly. This
         # loop used to be a copy without the grid filter, and raised TypeError on the burst names.
         return Batch.elevation(phase, self)
 
@@ -3836,7 +3735,7 @@ class Stack:
         """Internal helper to scale LOS displacement by an incidence-based function (e.g., cos/sin).
 
         Delegates like displacement_los(): ONE conversion, Batch._displacement_component(transform, func), which converts the
-        grids, passes every other variable through (N81) and takes a Batch of DataArrays directly, so
+        grids, passes every other variable through and takes a Batch of DataArrays directly, so
         stack.displacement_vertical(phase) is phase.displacement_vertical(stack). This used to be a copy without
         the grid filter, and raised TypeError on the burst names an unwrapped phase carries."""
         self._unwrapped_phase(phase, 'displacement_los')
@@ -3912,8 +3811,8 @@ class Stack:
             to max_connections, dropping the longest-duration ones first.
             Applied before cleanup. Default None (no limit).
         cleanup : bool, optional
-            If True (default), iteratively remove hanging dates and dates
-            connected only to predecessors or only to successors.
+            If True (default), iteratively remove the dates with fewer than
+            ``min_connections`` pairs.
             Set to False to keep the raw network for testing.
 
         Returns
@@ -3976,7 +3875,7 @@ class Stack:
             df[name] = df[f'rep_{name}'] - df[f'ref_{name}']
         return Baseline(df, burst_id=first_key, dates=dates)
 
-    # THE INHERITED NAMES OUTSIDE THE REGISTRY (GKB U4): each is written here, as a plain forward to the stack's data (_data_op)
+    # THE INHERITED NAMES OUTSIDE THE REGISTRY: each is written here, as a plain forward to the stack's data (_data_op)
     # or as a wrapper with its own checks. The views of the held parts: crs, data, to_dataset(), map(), pipe().
     @property
     def crs(self):
@@ -4171,7 +4070,7 @@ class Stack:
         return self._batch_view().to_geojson(*args, **kwargs)
     to_geojson.__doc__ = BatchCore.to_geojson.__doc__
 
-    # THE REGISTRY (GKB U4): each name of _ON_DATA forwards to BatchComplex(self) on the stack's data and restacks the result;
+    # THE REGISTRY: each name of _ON_DATA forwards to BatchComplex(self) on the stack's data and restacks the result;
     # each name of PART_SELECTORS runs on both parts (_on_parts); each name of _ON_MERGED runs once on the merged bursts (_on_merged).
     # The loops run once, at the end of the class body.
     for _name in _ON_DATA:

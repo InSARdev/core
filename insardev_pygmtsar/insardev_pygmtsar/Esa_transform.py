@@ -19,7 +19,7 @@ class Esa_transform(Stripmap_transform, Esa_align):
     The stripmap transform (Stripmap_transform) with the Envisat-format hooks and the default resolution of its transform.
     """
 
-    # value = int16 x 0.25 (measured, unit E0 of the SLC preprocessor plan, item 3, by the ALOS-2 rule: the round scale whose
+    # value = int16 x 0.25 (measured, by the ALOS-2 rule: the round scale whose
     # clipped fraction of |I| or |Q| is well below 1e-5; it clips at most 3.6e-6 of the samples (Naples) and 0 at Wells, and
     # puts the median amplitude at 206-526 quanta; the source is int16 with a quantum of 1)
     _int16_scale = 0.25
@@ -63,8 +63,8 @@ class Esa_transform(Stripmap_transform, Esa_align):
         has none. The per-date azimuth offsets of the image against its zero-Doppler geometry, measured at -2.78 .. +0.18
         line between Envisat dates and up to 18.4 lines between ERS dates, are absorbed by the rank-1 xcorr shift. The stack
         attribute 'mission' is the record's own (ENVISAT, ERS-1 or ERS-2). The closest-approach search of
-        the baselines spans the whole duration of the repeat record (a crop does not carry its scene's duration; decision
-        D3), so every pair whose records overlap along track is solved (utils_satellite.stripmap_record_half_window).
+        the baselines spans the whole duration of the repeat record (a crop does not carry its scene's duration), so
+        every pair whose records overlap along track is solved (utils_satellite.stripmap_record_half_window).
 
         What cannot be used is skipped with a NOTE, as Sentinel-1 skips a burst (scene and crop footprints vary between
         dates): a scene whose reference misses the bbox (its footprint or its output grid) is skipped; a repeat date too
@@ -84,7 +84,7 @@ class Esa_transform(Stripmap_transform, Esa_align):
             With None, each scene uses the UTM zone of its own centroid.
             Geocoding is always enabled: epsg=0 (radar coordinates) is not supported and raises ValueError.
         resolution : tuple[int, int], optional
-            The resolution to use in meters per pixel (y, x). Default (4, 16) (decision D-D): Envisat's azimuth pixel spacing
+            The resolution to use in meters per pixel (y, x). Default (4, 16): Envisat's azimuth pixel spacing
             is 4.045 m (ground speed 6,685 m/s over the PRF 1,652.4 Hz) and the IS2 ground range 23.9 m at near, 19.8 m at
             mid and 17.5 m at far swath (slant range spacing 7.80 m at 19.21 MHz range sampling, incidence 19.0 .. 26.5 deg);
             ERS's 3.98 m (6,682 m/s over 1,679.9 Hz) and 23.3, 19.7 and 17.6 m (7.90 m at 18.96 MHz, incidence 19.3 .. 26.4

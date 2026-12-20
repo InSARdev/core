@@ -20,7 +20,7 @@ class Alos1_transform(Stripmap_transform, Alos1_align):
     The stripmap transform (Stripmap_transform) with the ALOS-1 hooks and the default resolution of its transform.
     """
 
-    # value = int16 x 100 (measured, unit A0a of the SLC preprocessor plan, by the ALOS-2 rule: the round scale whose clipped
+    # value = int16 x 100 (measured, by the ALOS-2 rule: the round scale whose clipped
     # fraction of |I| or |Q| is well below 1e-5; HH clips 2.8e-6 .. 3.9e-6 of the samples on the four Rosamond dates; GMTSAR's
     # ALOS-1 SLC_factor 0.01 too)
     _int16_scale = 100.0
@@ -58,8 +58,8 @@ class Alos1_transform(Stripmap_transform, Alos1_align):
         covers the reference image's own lines. The SLC is demodulated about the date's centroid for the interpolation
         (_doppler_centroid). The polarizations of a date share ONE alignment, defined by HH (geometry, xcorr, tide): HV (and
         VH, VV of a PLR date) is resampled on it, all in one pass over the date's chunks. The closest-approach search of the
-        baselines spans the whole duration of the repeat record (a crop does not carry its scene's duration; decision
-        D3), so every pair whose records overlap along track is solved (utils_satellite.stripmap_record_half_window).
+        baselines spans the whole duration of the repeat record (a crop does not carry its scene's duration), so
+        every pair whose records overlap along track is solved (utils_satellite.stripmap_record_half_window).
 
         Parameters
         ----------

@@ -45,21 +45,17 @@ stays within 5 mm).
 The functions are pure (no file access) except ``orbit_vectors``, which reads the repository over HTTP through a session that
 never reads ~/.netrc (``_NetrcFreeSession``).
 
-Facts for a future switch of orbit source (2026-11-23; the reports are in session/patches/esa_alos1/reports):
+Facts for a future switch of orbit source (2026-11-23):
 - The repository: https://ersorbits.insar.dev/, one set per satellite and UTC day; a scene takes the set of its first line's
-  day only, with arcs of other days used only if they belong to that set (``select_orbit``; U2bO_round2_report.md).
-- ``no_orbit.csv`` per satellite lists the windows no set gives a verified orbit for; an overlapping window is refused
-  (U2bO_round3_report.md).
-- A cut window keeps the scene EDGE seconds from the cut by the format's measured one-sided interpolation error (EDGE;
-  U2bD4_round2_report.md).
+  day only, with arcs of other days used only if they belong to that set (``select_orbit``).
+- ``no_orbit.csv`` per satellite lists the windows no set gives a verified orbit for; an overlapping window is refused.
+- A cut window keeps the scene EDGE seconds from the cut by the format's measured one-sided interpolation error (EDGE).
 - A scene keeps JUMP_EDGE seconds (1020 for D-PAF PRC) from a joint of its set's arcs above JUMP, by the measured distance from
-  which the arcs at such joints agree with the other producers within the repository's confirmation threshold, 10 m (JUMP_EDGE;
-  U2bD5_round2_report.md).
+  which the arcs at such joints agree with the other producers within the repository's confirmation threshold, 10 m (JUMP_EDGE).
 - The D-PAF PRC positions and velocities are rotated by the CTS-to-IERS pole offsets (45, 286 mas, ERS-D-GPM-31200) into the
-  IERS frame of the other sets (U2bO_report.md).
+  IERS frame of the other sets.
 - Leap seconds: PRC TDT is converted to UTC with LEAP_SECONDS (IERS Bulletin C); the Delft ODR node labelled 00:00:00 of a leap
-  date is the inserted second and is dropped; a window whose interpolation nodes include a leap second is refused
-  (U2bO_report.md 3.3, U2bO_round2_report.md 3, U2bO_round3_report.md 2).
+  date is the inserted second and is dropped; a window whose interpolation nodes include a leap second is refused.
 """
 import hashlib
 import io
@@ -80,23 +76,23 @@ MARGIN = 840
 # cut end the interpolation is one-sided twice: ``interpolate`` shifts its 9-point stencil inside the arc's nodes, and the crop's
 # reader (utils_alos2_orbit.orbit_state, 8 points) shifts its stencil inside the window. Measured on real arcs of the repository
 # (50 D-PAF PRC, 20 Delft ODR, 10 DORIS; 10 interior nodes of each taken as the cut end, both sides; the cut window from the
-# nodes on one side against the whole window from all nodes, through the crop's reader; scene times 0-300 s from the cut end;
-# session/patches/esa_alos1/reports/U2bD4_round2_report.md): PRC (30 s nodes in mm, on the 30 s grid) differs by at most
+# nodes on one side against the whole window from all nodes, through the crop's reader; scene times 0-300 s from the cut end):
+# PRC (30 s nodes in mm, on the 30 s grid) differs by at most
 # 4.6 mm at any distance; Delft ODR (60 s nodes in 1e-7 degree) by up to 51 mm, 5 mm from 159 s on; DORIS (60 s nodes at
 # hh:mm:27-28) by up to 17 mm, 5 mm from 85 s on. Each EDGE is that distance rounded up to 10 s.
 EDGE = {'PRC_': 0, 'ODR_': 160, 'DOR_VOR': 90}
 # consecutive arcs of a set are joined only where their positions at the joint differ by at most JUMP metres (see
 # ``cut_at_jumps``). Measured on the 5,847 joints of the repository (every kept arc and its successor by the chain rule of
-# ``select_arcs``; the difference of the two arcs at the joint, session/patches/esa_alos1/reports/U2bO_round3_report.md): the
+# ``select_arcs``; the difference of the two arcs at the joint): the
 # bulk has medians 0.07-0.35 m (Delft and ERS-2 PRC), 0.81 m (ERS-1 PRC), 0.0 m (DORIS) and no gap above it, a heavy tail runs
 # from about 1 m to 100 km. 2 m is above the 99.9 % point of the Rayleigh bulk of every Delft set (0.77-1.09 m) and of ERS-2 PRC
-# (0.22 m), and is the threshold ORB2 used for a stretch where two sets disagree.
+# (0.22 m).
 JUMP = 2.0
 # a scene keeps at least JUMP_EDGE seconds from a joint of two consecutive arcs of its set whose positions differ there by more than
 # JUMP metres (``check_jumps``), by the format of the arcs (the prefix of the zip name); a format not listed has no such distance (its
 # window is cut at the jump, ``cut_at_jumps``). At such a joint one of the arcs is wrong near its end. The criterion is the
 # repository's own: an arc is confirmed where another producer agrees with it within 10 m. Measured on the 138 D-PAF PRC joints of
-# the repository above JUMP (75 ERS-1, 63 ERS-2; session/patches/esa_alos1/reports/U2bD5_round2_report.md): the 30 s nodes of each
+# the repository above JUMP (75 ERS-1, 63 ERS-2): the 30 s nodes of each
 # arc out to 1800 s from the joint, those outside no_orbit.csv, against the nearest other producer (Delft ODR of every set, GFZ
 # VER13); on the 121 sides with such nodes (72 ERS-1, 49 ERS-2) every node from at most 720 s from the joint on agrees within 10 m
 # (ERS-2: worst 720 s, 90 % 240 s; ERS-1: worst 210 s, 90 % 0 s). 1020 s is the worst case, 720 s, with a margin of 300 s.
@@ -1340,7 +1336,7 @@ def own_arc(satellite, start, stop, chosen, joints):
 
     ``cut_at_jumps`` leaves arcs joined where they differ by at most JUMP metres; the 9-point interpolation then reads
     nodes of both arcs near the joint, which moves the orbit near the joint by up to 1.35 m and 12 mm/s from the arc that
-    covers the scene (325 PRC joints, session/patches/esa_alos1/reports/FABLE_ESA_review.md F2). Arc k holds the times
+    covers the scene (325 PRC joints). Arc k holds the times
     from the joint before it (the first record of arc k) to the joint after it (the first record of arc k + 1), the ends of
     the joined span at the ends. A scene inside the holding of one arc takes it alone, with the window cut to that holding
     however few steps remain beyond the scene: the interpolation near the joint is one-sided, its 9-point stencil shifted

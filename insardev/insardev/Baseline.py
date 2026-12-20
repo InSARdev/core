@@ -13,53 +13,11 @@ import pandas as pd
 import numpy as np
 
 
-def _segment_ends(df):
-    """The first and the last date of every connected segment of a baseline network (the dates joined by its pairs).
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Must have 'ref' and 'rep' columns (datetime).
-
-    Returns
-    -------
-    tuple of set
-        (the first dates, the last dates), one of each per segment.
-
-    Examples
-    --------
-    >>> t = pd.to_datetime(['2020-01-01', '2020-01-13', '2021-06-01', '2021-06-13'])
-    >>> _segment_ends(pd.DataFrame({'ref': [t[0], t[2]], 'rep': [t[1], t[3]]}))[0] == {t[0], t[2]}
-    True
-    """
-    parent = {}
-
-    def find(d):
-        while parent.setdefault(d, d) != d:
-            parent[d] = parent[parent[d]]
-            d = parent[d]
-        return d
-    for ref, rep in zip(df['ref'], df['rep']):
-        parent[find(ref)] = find(rep)
-    segments = {}
-    for d in list(parent):
-        segments.setdefault(find(d), []).append(d)
-    return {min(dates) for dates in segments.values()}, {max(dates) for dates in segments.values()}
-
-
 def _cleanup_network(df, min_connections=2):
-    """Iteratively remove degraded dates from a baseline network.
+    """Iteratively remove the dates with fewer than ``min_connections`` pairs from a baseline network.
 
-    Removes:
-    1. Dates with fewer than ``min_connections`` pairs
-    2. Internal dates connected only as ref (not rep) — except the first date
-    3. Internal dates connected only as rep (not ref) — except the last date
-
-    A network that no pair spans at an acquisition gap is several connected segments of dates. The first and the last
-    date of each segment are its ends, as the first and the last date of the network are: the first date of a segment
-    cannot be a rep and its last date cannot be a ref, so rules 2 and 3 leave them. Each segment is cleaned on its own
-    (with the ends of the whole network alone exempt, the dates on both sides of a gap were removed round after round
-    until the shorter segment was gone).
+    A removed date takes its pairs with it, which lowers the pair counts of the dates it was paired with, so the rule
+    is applied again until no date falls below ``min_connections``.
 
     Parameters
     ----------
@@ -77,12 +35,8 @@ def _cleanup_network(df, min_connections=2):
         all_dates = sorted(set(df['ref']) | set(df['rep']))
         if len(all_dates) < 2:
             break
-        first_dates, last_dates = _segment_ends(df)
         counts = pd.concat([df['ref'], df['rep']]).value_counts()
-        hanging = set(counts[counts < min_connections].index)
-        ref_only = set(df['ref'].unique()) - set(df['rep'].unique()) - first_dates
-        rep_only = set(df['rep'].unique()) - set(df['ref'].unique()) - last_dates
-        bad_dates = hanging | ref_only | rep_only
+        bad_dates = set(counts[counts < min_connections].index)
         if not bad_dates:
             break
         df = df[~df['ref'].isin(bad_dates) & ~df['rep'].isin(bad_dates)]
@@ -383,8 +337,8 @@ class Baseline(pd.DataFrame):
         min_connections : int, optional
             Minimum pairs per date for cleanup. Default is 2.
         cleanup : bool, optional
-            If True (default), iteratively remove hanging and single-side
-            connected dates. Set to False for raw network.
+            If True (default), iteratively remove the dates with fewer than
+            ``min_connections`` pairs. Set to False for raw network.
 
         Returns
         -------

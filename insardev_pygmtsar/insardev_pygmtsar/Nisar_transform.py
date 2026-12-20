@@ -7,7 +7,7 @@
 #
 # See the LICENSE file in the insardev_pygmtsar directory for license terms.
 # ----------------------------------------------------------------------------
-# N140: two bbox crops of one NISAR frame can differ on the REFERENCE date by at most 0.0036 rad
+# two bbox crops of one NISAR frame can differ on the REFERENCE date by at most 0.0036 rad
 # on 0.049 % of the common pixels (2,157 of 4,423,870 measured). The one quantity on this path that
 # depends on the crop is the Doppler centroid, taken at the centre of the crop's own radar extent
 # (nisar_doppler_centroid, called in _nisar_date_prepare). The link between it and the
@@ -723,8 +723,10 @@ class Nisar_transform(Nisar_align):
             and 4x at most 1/4 (never closer than half the window); each accepted patch is re-centred 3 times,
             and a patch whose re-centring stops early is skipped. The correction is bilinear on a full frame
             (over 1/2 of the frame on both axes) and a constant shift on a crop. When that area is too small for
-            the window (fewer than 8 accepted patches), a RuntimeError asks for a smaller window, e.g.
-            xcorr=192 or xcorr=128. None disables the refinement: the geometry alone is not accurate for NISAR.
+            the window (fewer than 8 accepted patches), the repeat date is skipped with a NOTE, nothing of it
+            written; a smaller window, e.g. xcorr=192 or xcorr=128, may keep it; a scene with every repeat date
+            skipped keeps its reference date. None disables the refinement: the geometry alone is not accurate for
+            NISAR.
         bbox : list | tuple | None, optional
             Bounding box [lon_min, lat_min, lon_max, lat_max] in WGS84 to crop
             output grid. Useful when input data was downloaded for a subregion.
@@ -796,7 +798,7 @@ class Nisar_transform(Nisar_align):
                 reference_height = 0.0
 
             # Control library threading
-            # and put back when the transform ends, also on an error (N156)
+            # and put back when the transform ends, also on an error
             thread_vars = ['OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
                            'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS']
             thread_vars_before = {var: os.environ.get(var) for var in thread_vars}
@@ -975,7 +977,10 @@ class Nisar_transform(Nisar_align):
                             # the reference item of the group's defining polarization (the xcorr reads it on both dates)
                             scene_ref = [s for s in scene_refs if s[:2] == scene_item[:2]][0]
                             infos.append(dict(group=group, is_reference=scene_item in scene_refs,
-                                              scene_name=scene_item[-1], scene_ref_name=scene_ref[-1]))
+                                              scene_name=scene_item[-1], scene_ref_name=scene_ref[-1],
+                                              # the date of the group (its co-pol's record), as the NOTEs name it
+                                              date=pd.Timestamp(self.get_record(scene_item[-1]).startTime.iloc[0]
+                                                                ).strftime('%Y-%m-%d')))
 
                         # Pass A carries the mission object (self), which loky sends with cloudpickle: a mission subclass
                         # defined in a function or a notebook can be sent by value, the standard library's pickle cannot.
@@ -997,10 +1002,17 @@ class Nisar_transform(Nisar_align):
                             print(text, end='')
                             for message, category, filename, lineno in caught:
                                 warnings.warn_explicit(message, category, filename, lineno, registry=shown)
-                            # NISAR's alignment errors are not XcorrAreaError and propagate from the pass: no date is skipped
-                            assert outcome[0] == 'ok', f'ERROR: unexpected alignment outcome {outcome[0]} of {info["scene_name"]}'
-                            _, info['prm'], info['baseline'] = outcome
+                            if outcome[0] == 'skip':
+                                # too few xcorr patches fit inside both SLCs or are accepted: the date is skipped, nothing
+                                # of it is written (scene and crop footprints vary between dates)
+                                print(f'NOTE: {sceneId} {info["date"]} skipped: too little overlap with the reference to '
+                                      f'align ({outcome[1]}).')
+                                info['skip'] = True
+                            else:
+                                _, info['prm'], info['baseline'] = outcome
                         del aligned
+                        # the skipped dates are not processed; the reference date is always kept
+                        infos = [info for info in infos if not info.get('skip')]
 
                         # Pass B: every item of every group (the reference groups included) is prepared in group order,
                         # then the chunks of all of them run in one pass

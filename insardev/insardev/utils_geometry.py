@@ -13,7 +13,7 @@ its x and y, and per-burst numbers only -- never azi, rng or ele; incidence() re
 
 PER-BURST NUMBERS (one date's: the stack's REFERENCE date): near_range, rng_samp_rate, earth_radius,
 SC_height_start/end, num_lines, num_rng_bins, radar_wavelength, PRF, lookdir, ref_height, the exact radar-extent polygon
-`geometry` (of the crop, N116), the CRS, and the `ele` actual_range ATTRIBUTE: its midpoint h_attr, and its ends, the heights of
+`geometry` (of the crop), the CRS, and the `ele` actual_range ATTRIBUTE: its midpoint h_attr, and its ends, the heights of
 incidence()'s nodes.
 
 MAPPING x, y -> radar, a satellite track rebuilt on WGS84 from those numbers and the polygon only:
@@ -55,7 +55,7 @@ E2_WGS = F_WGS * (2.0 - F_WGS)
 GM_WGS = 3.986004418e14
 # node spacing in metres (degrees of a geographic CRS: _lattice_step): the nodes are the absolute multiples of it from
 # zero, so a pixel's nodes never depend on the grid it is in; the geometry and the per-pair divisor at nodes, bilinear
-# in between (STEP_M chosen by measurement, GMH U4)
+# in between (STEP_M chosen by measurement)
 STEP_M = 225.0
 METRES_PER_DEGREE = 111320.0
 # the linearized joint solve: its slope by a central difference of +-250 m, three fixed-point steps
@@ -539,7 +539,7 @@ def _horn_gradient_2d_for_dask(block, dy=1.0, dx=1.0):
 
 
 # ------------------------------------------------------------------------------------------------ batch-free geometry
-# The algorithm of the geometry methods of Batch, BatchCore and Stack (group GKK, unit U5): the batch classes keep the
+# The algorithm of the geometry methods of Batch, BatchCore and Stack: the batch classes keep the
 # per-burst dispatch, the coordinates, the attributes and the argument checks, and call these functions on arrays.
 
 def centre_geometry(px, py, xc, yc, n_lines, n_rng, near_range, rng_rate, sc_height, ref_height, earth_radius):

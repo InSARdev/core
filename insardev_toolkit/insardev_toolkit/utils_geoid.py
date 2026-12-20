@@ -591,13 +591,19 @@ def geoid_coefficients(datum=DEFAULT_DATUM):
     Parameters
     ----------
     datum : str or int, optional
-        'EGM2008' (default) or 'EGM96'; see geoid_height().
+        'EGM2008' (default) or 'EGM96', or the EPSG code of either; see geoid_height().
 
     Returns
     -------
     xarray.DataArray
         float64 coefficients with dims (lat, lon), dask-backed. Index 0 of lat is -90 and index 0 of lon is -180, the
         grid step apart; the longitude is periodic, so a column past the last one is the first one again.
+
+    Raises
+    ------
+    ValueError
+        'ellipsoid' (or its EPSG code) has no geoid grid, so no coefficients ('ERROR: no geoid grid for ellipsoid'),
+        unlike geoid_height(), which returns zeros for it; an unknown datum is refused as datum_name() refuses it.
 
     Examples
     --------

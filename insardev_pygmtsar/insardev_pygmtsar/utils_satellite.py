@@ -14,6 +14,23 @@ Pure numpy implementation without disk I/O or external binaries.
 import numpy as np
 
 
+def short_id_list(ids, first=3):
+    """The IDs of a NOTE as one short text: the first `first` of them in their order, and the count of the rest.
+
+    A NOTE of a scan names the bursts or scenes it is about; a large scan holds hundreds of them, so the line names a few
+    and counts the others.
+
+    >>> short_id_list(['012_024512_IW1', '012_024512_IW2', '012_024513_IW1', '012_024513_IW2', '012_024514_IW1'])
+    '012_024512_IW1, 012_024512_IW2, 012_024513_IW1 and 2 more'
+    >>> short_id_list(['012_024512_IW1', '012_024512_IW2'])
+    '012_024512_IW1, 012_024512_IW2'
+    """
+    ids = [str(i) for i in ids]
+    if len(ids) <= first:
+        return ', '.join(ids)
+    return f'{", ".join(ids[:first])} and {len(ids) - first} more'
+
+
 def precise_transform_dir(outdir):
     """The precise transform of compute_conversion_chunked: azi, rng and ele as the tile workers compute them
     (float32, NaN outside the swath). The processing reads it; outdir/transform is only its rounded copy for the
@@ -1909,16 +1926,16 @@ def radar_extent_polygon(prm, native=None):
 
 # Default closest-approach search half window (s) of satellite_baseline around the repeat scene start (t21), used only when
 # the caller gives none. The window the callers should give: Sentinel-1, half the repeat burst's duration from its PRM;
-# NISAR, half the repeat granule's duration from the granule's own metadata (user QW, 2026-10-19), not a cropped scene;
-# stripmap (Envisat, ERS, ALOS-1, ALOS-2), the whole duration of the repeat record from its PRM (the user, 2026-12-15).
+# NISAR, half the repeat granule's duration from the granule's own metadata, not a cropped scene;
+# stripmap (Envisat, ERS, ALOS-1, ALOS-2), the whole duration of the repeat record from its PRM.
 # A closest approach outside the window means the records do not overlap along track or the orbits do not match the pair.
 SEARCH_HALF_WINDOW = 1.5
 
 
 def s1_burst_half_window(prm):
     """Closest-approach search half window (s) of satellite_baseline for a Sentinel-1 repeat PRM: half the duration of its
-    burst, num_patches x num_valid_az / PRF / 2 (GFD U38a). The window comes from the PRM, not from a constant.
-    NISAR: nisar_granule_half_window (U38b)."""
+    burst, num_patches x num_valid_az / PRF / 2. The window comes from the PRM, not from a constant.
+    NISAR: nisar_granule_half_window."""
     return float(prm.get('num_patches')) * float(prm.get('num_valid_az')) / float(prm.get('PRF')) / 2.0
 
 
@@ -1926,8 +1943,8 @@ def stripmap_record_half_window(prm):
     """Closest-approach search half window (s) of satellite_baseline for a stripmap repeat PRM (Envisat, ERS, ALOS-1, ALOS-2): the
     whole duration of the repeat record, num_patches x num_valid_az / PRF, so the closest approach of the reference start is found
     for every pair whose records overlap along track. Stripmap scenes are not on a burst grid: the Envisat scenes of one slot are
-    shifted by up to about 10 s along track (Rosamond, track 120 slot 0693, 39-47 % overlap, measured 2026-12-15), and GMTSAR's
-    half-record window, made for satellites with precise orbital control, refuses them (the user, 2026-12-15). Records that do not
+    shifted along track, and GMTSAR's
+    half-record window, made for satellites with precise orbital control, refuses them. Records that do not
     overlap and orbits that do not match are still refused (satellite_baseline). Sentinel-1: s1_burst_half_window; NISAR:
     nisar_granule_half_window."""
     return float(prm.get('num_patches')) * float(prm.get('num_valid_az')) / float(prm.get('PRF'))
@@ -1936,8 +1953,8 @@ def stripmap_record_half_window(prm):
 def nisar_granule_half_window(prm):
     """Closest-approach search half window (s) of satellite_baseline for a NISAR repeat PRM: half the duration of its
     granule, half of the PRM key granule_duration (the span of metadata/geolocationGrid/zeroDopplerTime in the granule's own
-    metadata, user QW 2026-10-19). Never the duration of a cropped scene: a crop is shorter than its granule, so half the
-    granule is always enough (U38b)."""
+    metadata). Never the duration of a cropped scene: a crop is shorter than its granule, so half the
+    granule is always enough."""
     return float(prm.get('granule_duration')) / 2.0
 
 
@@ -2109,9 +2126,9 @@ def satellite_baseline(orbit_df1: "pd.DataFrame", orbit_df2: "pd.DataFrame",
         Half width in s of the closest-approach search around the repeat scene start (t21). The window is derived per
         mission: Sentinel-1, half the repeat burst's duration, num_patches_rep x num_valid_az_rep / prf_rep / 2, from the
         repeat PRM; NISAR, half the repeat granule's duration from the granule's own metadata (the zeroDopplerTime span of
-        metadata/geolocationGrid, user QW 2026-10-19), never a cropped scene's duration; stripmap (Envisat, ERS, ALOS-1,
-        ALOS-2), the whole repeat record, num_patches_rep x num_valid_az_rep / prf_rep (stripmap_record_half_window, the user
-        2026-12-15). Default SEARCH_HALF_WINDOW (1.5 s) applies only when the caller gives none. The error
+        metadata/geolocationGrid), never a cropped scene's duration; stripmap (Envisat, ERS, ALOS-1,
+        ALOS-2), the whole repeat record, num_patches_rep x num_valid_az_rep / prf_rep (stripmap_record_half_window).
+        Default SEARCH_HALF_WINDOW (1.5 s) applies only when the caller gives none. The error
         (FileNotFoundError) names the window used.
 
     Returns
@@ -2760,7 +2777,7 @@ def satellite_llt2rat(lon: np.ndarray, lat: np.ndarray, elevation: np.ndarray,
             azimuth_pix = azimuth_pix - (ashift + sub_int_a)
             if fd1 != 0.0 and wavelength is not None and vel is not None and num_rng_bins is not None:
                 dr = range_pixel_size
-                dopc = fd1 + fdd1 * (near_range + dr * num_rng_bins / 2.0)
+                dopc = fd1 + fdd1 * (near_range + dr * (num_rng_bins - 1) / 2.0)
                 rng_abs = np.abs(range_m)
                 rdd = (vel * vel) / rng_abs
                 daa = -0.5 * (wavelength * dopc) / rdd
@@ -2922,42 +2939,6 @@ def save_transform(transform, outdir, scale_factor=2.0):
             for x0 in range(0, n_x, chunk_x):
                 arr[y0:y0 + chunk_y, x0:x0 + chunk_x] = _scaled_int32(src[y0:y0 + chunk_y, x0:x0 + chunk_x],
                                                                       scale, fill_value)
-
-
-def load_topo(outdir):
-    """Load topo from zarr with lazy loading.
-
-    Parameters
-    ----------
-    outdir : str
-        Directory containing the topo zarr store.
-
-    Returns
-    -------
-    xarray.DataArray
-        Topo array in radar coordinates (a, r) with lazy loading.
-    """
-    import xarray as xr
-    import os
-
-    topo_path = os.path.join(outdir, 'topo')
-    if not os.path.exists(topo_path):
-        return None
-
-    ds = xr.open_zarr(store=topo_path, consolidated=True, zarr_format=3, chunks='auto')
-
-    # Decode int32 to float32
-    topo = ds['topo']
-    fill_value = topo.attrs.get('_FillValue')
-    scale_factor = topo.attrs.get('scale_factor', 1.0)
-    if fill_value is not None:
-        data = topo.astype('float32')
-        data = data.where(ds['topo'] != fill_value)
-        topo = data * scale_factor
-    else:
-        topo = topo.astype('float32')
-
-    return topo
 
 
 def load_transform(outdir):
@@ -3325,8 +3306,8 @@ def native_doppler_shift(bins, native):
     alone. The term moves the line and adds no phase ('bistatic' does not enter native_doppler_phase: the ESA image is focused
     at zero Doppler; an Envisat date's phase holds only its range-linear 'range_phase_rate' term, utils_esa.ESA_LOD_RATE).
 
-    Measured on raw/alos1_rosamond (three dates, ground points of the GLO DEM over the whole swath; unit A3 of the SLC
-    preprocessor plan) against the exact solve (insardev_toolkit utils_alos2_orbit.geo2rdr at the leader's centroid minus at
+    Measured on raw/alos1_rosamond (three dates, ground points of the GLO DEM over the whole swath)
+    against the exact solve (insardev_toolkit utils_alos2_orbit.geo2rdr at the leader's centroid minus at
     zero Doppler): the shifts are -271 .. -279 lines and this form is within 0.026 lines of them with the velocity at the
     scene's median height (0.054 lines with the velocity at height 0); one velocity for the whole swath is off by 0.25 lines
     or more at the swath edges.
@@ -4044,7 +4025,6 @@ def compute_transform_inverse(prm, dem, dem_path,
         (topo, transform) where topo is a DataArray on the radar grid (a, r), its values NaN and backed
         by no memory if compute_topo=False, and transform is a Dataset.
     """
-    import cv2
     import xarray as xr
     import time
     import gc
@@ -4521,7 +4501,6 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     import zarr
     import xarray as xr
     import joblib
-    import cv2
     from insardev_toolkit.utils_pool import loky_pool
 
     t0_total = time.perf_counter()

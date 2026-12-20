@@ -1098,7 +1098,7 @@ def trend2d_fit(acc, cells, k, axes=(), maxiter=1000, tol=1e-10, degree=1):
             g[d] = 0.0
             c[d] = float(np.angle(T0))
             coh[d] = coh0[d]
-            # THE NOISE LEVEL AT DEGREE 0 TOO (the user, 2026-10-27): no covariate, M = 1
+            # THE NOISE LEVEL AT DEGREE 0 TOO: no covariate, M = 1
             if coh[d] <= trend2d_noise_level(cells, 0, n[d]):
                 why[d] = 6
             continue
@@ -1606,8 +1606,8 @@ def trend2d_accumulate(data_blk, transform_blk, stats, cells, dims=None,
 # A DIFFERENT ESTIMATOR FROM trend2d_* above: those solve one gradient per
 # variable on the phasors, this fits a least-squares polynomial surface per
 # pair. BatchCore.trend2d() drives these; BatchComplex.trend2d() drives the
-# gradient solve. Restored from 14180b7 (2026-08-29); since then the
-# variables are centred and scaled BEFORE the terms are built (N40).
+# gradient solve. The variables are centred and scaled BEFORE the terms
+# are built.
 # ---------------------------------------------------------------------------
 
 def _n_poly_features(n_vars, degree):
@@ -1627,10 +1627,9 @@ def _build_poly_features(var_flat_list, n_pixels, degree, feature_mean, feature_
     functions in v and in (v - mean) / std, so the fitted surface is the same;
     but raw map coordinates (northing ~4.4e6 m) make y, y^2, y^3 nearly
     collinear: at degree 3 the Tuerkiye bursts accumulated cond(A^T W A)
-    3.6e13-1.5e15 and the solve left the least-squares fit by up to 15.5 rad
-    (N40); centred, 1.0e3-2.0e3 and the fit is the least-squares one
-    (tests/test_n40_trend2d_centre). At degree 1 the columns are the same
-    numbers as before.
+    3.6e13-1.5e15 and the solve left the least-squares fit by up to 15.5 rad;
+    centred, 1.0e3-2.0e3 and the fit is the least-squares one. At degree 1 the
+    columns are the same numbers as before.
 
     Parameters
     ----------
@@ -2204,7 +2203,8 @@ def _trend2d_join(*blocks):
 def trend2d_model_join(coef):
     """The model's coefficients (dates, columns) in ONE chunk over the dates: one task per column
     block joins the date chunks in date order; one date chunk is returned as it is. No rechunk layer.
-    >>> one = trend2d_model_join(coef)
+    >>> import dask.array as da
+    >>> one = trend2d_model_join(da.zeros((4, 3), chunks=(2, 3)))
     """
     if len(coef.chunks[0]) == 1:
         return coef
@@ -2375,9 +2375,9 @@ def trend2d_poly_dask(phase, weight, variables, degree, is_complex, detrend,
     """
     import dask.array as da
     from .utils_dask import align_secondary, warn_secondary
-    # The phase is the PRIMARY input, its chunks are the output's. The weight and the covariates are SECONDARY (GMT U3, user
-    # ruling 2026-11-02): their (y, x) chunks go to the phase's with ONE WARNING for the call, other date chunks of the weight
-    # raise one line. Judged against the phase as given, before the per-pair layout below (which moves phase and weight alike).
+    # The phase is the PRIMARY input, its chunks are the output's. The weight and the covariates are SECONDARY: their (y, x)
+    # chunks go to the phase's with ONE WARNING for the call, other date chunks of the weight raise one line. Judged against
+    # the phase as given, before the per-pair layout below (which moves phase and weight alike).
     moved = []
     if weight is not None:
         weight, changed = align_secondary(phase, weight, 'trend2d', 'weight')

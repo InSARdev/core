@@ -87,8 +87,8 @@ def _computed(ds, names) -> dict:
 
 
 def _crs_wkt(ds) -> str:
-    """The CRS of a burst Dataset or DataArray as WKT."""
-    return ds.rio.crs.to_wkt()
+    """The CRS of a burst Dataset or DataArray as WKT, read from its coordinates alone (BatchCore.crs)."""
+    return ds.coords.to_dataset().rio.crs.to_wkt()
 
 
 def _ele_range(ds) -> tuple | None:
@@ -121,9 +121,9 @@ def _stack_geometry(ds, key, where, action, no_range) -> tuple:
     """THE GEOMETRY OF ONE BURST FROM THE STACK (or its transform() view): the per-date variables and the `ele`
     actual_range attribute, never a raster. Returns (burst model, b_h (date, 2), b_v (date, 2), dates).
 
-    The REFERENCE date's numbers (BPR 0, N55): never a mean over the dates, never a pair's first date. Each date's
+    The REFERENCE date's numbers (BPR 0): never a mean over the dates, never a pair's first date. Each date's
     baseline triple is its own baseline vector to the reference satellite. A stack without its reference date
-    raises (N137): the geometry has no date to be the reference.
+    raises: the geometry has no date to be the reference.
 
     `no_range` is the caller's list: a burst without an `ele` actual_range is appended to it (the terrain height
     is taken as 0) and the caller warns ONCE with _warn_no_actual_range() after its loop."""
@@ -498,7 +498,7 @@ class Batch(BatchCore):
 
         Real data (Batch): standard polynomial, returns Batch. Complex data
         have their own BatchComplex.trend2d(): a per-date table without (y, x)
-        grids, which no operator takes (N81); detrend() removes it.
+        grids, which no operator takes; detrend() removes it.
 
         Parameters
         ----------
@@ -539,7 +539,7 @@ class Batch(BatchCore):
         from .utils_dask import align_secondary, warn_secondary
 
         phase = self
-        # a BatchUnit (N81); a DataArray one weights every grid
+        # a BatchUnit; a DataArray one weights every grid
         weight = BatchCore._weight(weight, phase)
 
         # Validate lazy data
@@ -555,7 +555,7 @@ class Batch(BatchCore):
         moved = []
         for key in phase.keys():
             ds = phase[key]
-            # the grids of a Dataset, or a DataArray as its own one (N81); none is _form's
+            # the grids of a Dataset, or a DataArray as its own one; none is _form's
             # short error, not an IndexError
             grids = BatchCore._grids_of(ds)
             if not grids:
@@ -626,7 +626,7 @@ class Batch(BatchCore):
                 if trans_ds is not None:
                     var_dask_list = []
                     for v in var_names:
-                        # a covariate is a SECONDARY input (GMT U3): its (y, x) chunks go to the phase's, one WARNING per call
+                        # a covariate is a SECONDARY input: its (y, x) chunks go to the phase's, one WARNING per call
                         var_dask, changed = align_secondary(phase_dask, trans_ds[v].data, 'trend2d', f"covariate '{v}'",
                                                             check_dates=False)
                         if changed:
@@ -648,7 +648,7 @@ class Batch(BatchCore):
                     weight_dask = weight_da.data
                     if squeeze_pair:
                         weight_dask = weight_dask[np.newaxis, ...]
-                    # a SECONDARY weight (GMT U3): other date chunks raise one line, other (y, x) chunks go to the phase's
+                    # a SECONDARY weight: other date chunks raise one line, other (y, x) chunks go to the phase's
                     weight_dask, changed = align_secondary(phase_dask, weight_dask, 'trend2d', 'weight')
                     if changed:
                         moved.append('weight')
@@ -667,7 +667,7 @@ class Batch(BatchCore):
 
                 result_ds[pol] = trend_da
 
-            # a DataArray in, a DataArray out (N81)
+            # a DataArray in, a DataArray out
             result[key] = BatchCore._form(ds, result_ds, attrs=ds.attrs)
 
         warn_secondary('trend2d', moved)
@@ -803,8 +803,10 @@ class Batch(BatchCore):
             how much rather than letting the split look decided.
         debug : bool
             Print the design report of every burst: the pair and parameter
-            counts and the per-radian sigma_velocity and sigma_height. Without
-            it the report is printed only when sigma_velocity is not finite or
+            counts and the per-radian sigma_velocity and sigma_height, once
+            per radian of per-date noise and once per radian of pair-only
+            (closure) noise. Without it the report is printed only when
+            sigma_velocity is not finite or
             the annual inflates the rate by more than x3. Default False.
 
         Returns
@@ -855,10 +857,10 @@ class Batch(BatchCore):
         from . import utils_fit1d
         from .utils_dask import align_secondary, warn_secondary
 
-        # the radar geometry is the Dataset's (N81): a DataArray batch raises here;
+        # the radar geometry is the Dataset's: a DataArray batch raises here;
         # baseline=None reads radar_wavelength alone (the pair baselines are coordinates)
         BatchCore._needs_dataset(self, 'fit1d', BatchCore._GEOMETRY if baseline else ('radar_wavelength',))
-        # a BatchUnit (N81); a DataArray one weights every grid
+        # a BatchUnit; a DataArray one weights every grid
         weight = BatchCore._weight(weight, self)
         BatchCore._require_lazy(self, 'fit1d')
         model_result = {}
@@ -986,14 +988,20 @@ class Batch(BatchCore):
             # are independent. A short stack fitted with an annual returns an
             # UNBIASED rate with a huge variance while the fit looks excellent:
             # the rate is meaningless and no residual statistic can say so.
-            # Var(theta) = sigma^2 M M' (utils_fit1d.fit1d_precision), so
-            # sigma_velocity = rmse * `rate` below, per pixel, in mm/yr.
-            s_v, s_h, vif = utils_fit1d.fit1d_precision(pair_dates, G, has_h, fit_seasonal, meter2rad)
+            # The factor depends on the noise (utils_fit1d.fit1d_precision):
+            # noise independent per pair gives Var(theta) = sigma^2 M M', noise
+            # shared by every pair of a date (atmosphere) gives
+            # sigma^2 (Gc' Gc)^-1, and the network moves the two apart in
+            # either direction, so both are printed, each named by its noise.
+            s_v, s_h, vif, d_v, d_h = utils_fit1d.fit1d_precision(pair_dates, G, has_h, fit_seasonal, meter2rad)
             terms = 'velocity' + (', height' if has_h else '') \
                 + (', seasonal' if fit_seasonal else '')
             msg = (f"fit1d('{key}'): {A.shape[0]} pairs, {k} parameters "
                    f"({terms})\n"
-                   f"  per radian of residual the design gives "
+                   f"  per radian of per-date noise the design gives "
+                   f"sigma_velocity {d_v:.3f} mm/yr"
+                   + (f", sigma_height {d_h:.3f} m" if has_h else "")
+                   + f"\n  per radian of pair-only (closure) noise the design gives "
                    f"sigma_velocity {s_v:.3f} mm/yr"
                    + (f", sigma_height {s_h:.3f} m" if has_h else "")
                    + (f"; the annual inflates the rate by x{vif:.2f}"
@@ -1129,8 +1137,7 @@ class Batch(BatchCore):
         import xarray as xr
         from . import utils_fit1d
 
-        BatchCore._require_model(model, 'predict')
-        # radar_wavelength and the radar geometry are the Dataset's (N81)
+        # radar_wavelength and the radar geometry are the Dataset's
         BatchCore._needs_dataset(self, 'predict', BatchCore._GEOMETRY)
         out = {}
         _ep_all = None  # computed on first use: once per call, so a missing ref_height warns once and not once per burst
@@ -1323,8 +1330,7 @@ class Batch(BatchCore):
         >>> disp  = phase.mix(model)
         >>> disp.displacement_los(stack.transform())
         """
-        BatchCore._require_model(model, 'mix')
-        # predict() reads the Dataset's radar geometry (N81)
+        # predict() reads the Dataset's radar geometry
         BatchCore._needs_dataset(self, 'mix', BatchCore._GEOMETRY)
         for key, ds in self.items():
             if 'pair' not in ds.dims:
@@ -1405,7 +1411,7 @@ class Batch(BatchCore):
         full pixelwise geometry.
 
         WHY THE BURST CENTRE AND NOT THE PROCESSED AREA'S. The limit is a constant the user sets, so it is one
-        number per burst, not a value per pixel (the user, 2026-11-27); a centre that follows the processed area
+        number per burst, not a value per pixel; a centre that follows the processed area
         turned the same metres into different radians for a crop and the frame (3.6-4.2 % between the summit
         crop and the frame of Kilauea), and a limit in radians decides which pixels pass. THE VALUE DOES NOT
         DEPEND ON THE CROP: it is taken from the burst's metadata alone (`geometry`, `num_lines`, `num_rng_bins`,
@@ -1458,10 +1464,10 @@ class Batch(BatchCore):
             wavelength = g('radar_wavelength')
 
             # The stack's burst `geometry` and CRS are the stored numbers of every real product: there is no
-            # fallback to a burst centre (N138: none of 66 real calls on the pygmtsar and ecef stores reached one)
+            # fallback to a burst centre
             poly = _wkt.loads(str(np.asarray(ds['geometry'].values).ravel()[0]))
             lon, lat = (np.asarray(v) for v in poly.exterior.coords.xy)
-            px, py = _Tr.from_crs('EPSG:4326', ds.rio.crs, always_xy=True).transform(lon[:4], lat[:4])
+            px, py = _Tr.from_crs('EPSG:4326', ds.coords.to_dataset().rio.crs, always_xy=True).transform(lon[:4], lat[:4])
             if burst_centre:
                 # P0 + t (P2 - P0) = P1 + s (P3 - P1): the image of the middle of the radar rectangle
                 p = np.stack([np.asarray(px, float), np.asarray(py, float)])
@@ -1503,7 +1509,7 @@ class Batch(BatchCore):
             inc = _geometry_grid(ug.incidence_block, geo, ds.y.values, ds.x.values, chunks, **kw)
             result_ds = xr.Dataset({'incidence': xr.DataArray(inc, dims=('y', 'x'), coords={'y': ds.y, 'x': ds.x})})
             result_ds.attrs = ds.attrs
-            result_ds = result_ds.rio.write_crs(crs)
+            result_ds = utils_xarray.write_crs(result_ds, crs)
             out[key] = result_ds
         _warn_no_actual_range('incidence()', no_range)
         return Batch(out)
@@ -1536,7 +1542,7 @@ class Batch(BatchCore):
             look = _geometry_grid(ug.look_block, geo, ds.y.values, ds.x.values, chunks, **kw)
             result_ds = xr.Dataset({'look': xr.DataArray(look, dims=('y', 'x'), coords={'y': ds.y, 'x': ds.x})})
             result_ds.attrs = ds.attrs
-            result_ds = result_ds.rio.write_crs(crs)
+            result_ds = utils_xarray.write_crs(result_ds, crs)
             out[key] = result_ds
         _warn_no_actual_range('look()', no_range)
         return Batch(out)
@@ -1583,7 +1589,7 @@ class Batch(BatchCore):
 
         out: dict[str, xr.Dataset] = {}
         for key, tfm in self.items():
-            # the transform's `ele`, or a DataArray batch of it, stack.ele (N81)
+            # the transform's `ele`, or a DataArray batch of it, stack.ele
             if isinstance(tfm, xr.DataArray):
                 z = tfm if tfm.name == 'ele' else None
             else:
@@ -1627,14 +1633,14 @@ class Batch(BatchCore):
             aspect = grad.map_blocks(_aspect_block, dtype=np.float32)
 
             # TWO NAMED OUTPUTS, a Dataset whatever the input form; a DataArray's own
-            # attributes describe `ele`, not the result (N81)
+            # attributes describe `ele`, not the result
             result_ds = xr.Dataset({
                 'slope': xr.DataArray(slope, dims=z.dims, coords=z.coords),
                 'aspect': xr.DataArray(aspect, dims=z.dims, coords=z.coords)})
             if isinstance(tfm, xr.Dataset):
                 result_ds.attrs = tfm.attrs
             # Preserve CRS
-            result_ds = result_ds.rio.write_crs(crs)
+            result_ds = utils_xarray.write_crs(result_ds, crs)
             out[key] = result_ds
         graph_check('aspect', out, self)
         return Batch(out)
@@ -1694,7 +1700,7 @@ class Batch(BatchCore):
             if name in ds:
                 var = ds[name]
                 if var.ndim == 0:
-                    return var.item()
+                    return var.values.item()
                 elif var.ndim >= 1:
                     values = var.values.flatten()
                     unique = np.unique(values)
@@ -1716,19 +1722,19 @@ class Batch(BatchCore):
             # radar_wavelength, burst ids and the rest ride along and are
             # carried through untouched; multiplying a <U43 burst name by
             # a float is the UFuncTypeError this prevents. A Dataset without
-            # any (y, x) grid RAISES (N81): passed through, its phase came
+            # any (y, x) grid RAISES: passed through, its phase came
             # back in radians labelled metres.
-            # A DATAARRAY IS PROCESSED AS IT IS (N81): with or without (y, x)
+            # A DATAARRAY IS PROCESSED AS IT IS: with or without (y, x)
             # -- a point's series, an area mean -- it is phase, converted by
             # the same scale.
             grids = BatchCore._grid_vars(phase_ds) if isinstance(phase_ds, xr.Dataset) else None
-            # a Dataset's variables, or a DataArray as its own one (N81)
+            # a Dataset's variables, or a DataArray as its own one
             for var_name, data in BatchCore._vars_of(phase_ds).items():
                 if grids is not None and var_name not in grids:
                     disp_vars[var_name] = data
                     continue
                 disp_vars[var_name] = ug.phase_to_los(data, wavelength)
-            # a DataArray in, a DataArray out (N81)
+            # a DataArray in, a DataArray out
             out[key] = BatchCore._form(phase_ds, disp_vars, coords=phase_ds.coords, attrs=phase_ds.attrs)
 
         return Batch(out)
@@ -1746,7 +1752,7 @@ class Batch(BatchCore):
         import xarray as xr
         from . import utils_geometry as ug
         from .Stack import Stack
-        # a Stack is its transform() here (GKB U5): the grids are read through the Batch API, never as a dict
+        # a Stack is its transform() here: the grids are read through the Batch API, never as a dict
         if isinstance(transform, Stack):
             transform = transform.transform()
 
@@ -1773,9 +1779,9 @@ class Batch(BatchCore):
             geo = _stack_geometry(dict.__getitem__(transform, key), key, f'displacement_{suffix}()',
                                   f'Pass the stack: x.displacement_{suffix}(stack).', no_range)[0]
             comp_vars: dict[str, xr.DataArray] = {}
-            # a Dataset's variables, or a DataArray as its own one (N81)
+            # a Dataset's variables, or a DataArray as its own one
             los_vars = BatchCore._vars_of(los_ds)
-            # the naming counts the GRIDS: the radar metadata a Dataset carries are not results (N133)
+            # the naming counts the GRIDS: the radar metadata a Dataset carries are not results
             n_grids = sum(1 for d in los_vars.values() if "y" in d.dims and "x" in d.dims)
 
             for var_name, data in los_vars.items():
@@ -1804,7 +1810,7 @@ class Batch(BatchCore):
 
                 comp_vars[name] = comp
 
-            # a DataArray in, a DataArray out (N81), named as a one-variable Dataset names it
+            # a DataArray in, a DataArray out, named as a one-variable Dataset names it
             out[key] = BatchCore._form(los_ds, comp_vars, coords=los_ds.coords, attrs=los_ds.attrs)
 
         _warn_no_actual_range(f'displacement_{suffix}()', no_range)
@@ -1901,7 +1907,7 @@ class Batch(BatchCore):
                              'For a scalar phase use stack.elevation(2*np.pi, baseline).')
         joint = isinstance(stack, Stack)
         if not joint:
-            # the workaround reads the phase Dataset's own numbers, which a DataArray does not carry (N81)
+            # the workaround reads the phase Dataset's own numbers, which a DataArray does not carry
             if BatchCore._is_dataarray_batch(self):
                 raise TypeError('ERROR: elevation() without the stack needs the phase Dataset. Pass the stack: '
                                 'x.elevation(stack).')
@@ -1925,7 +1931,7 @@ class Batch(BatchCore):
                 geos, pairs = _pair_geometry(phase_ds, key, 'elevation()', 0.0 if h_attr is None else h_attr)
 
             elev_vars: dict[str, xr.DataArray] = {}
-            # a Dataset's variables, or a DataArray as its own one (N81): the pair dates are coordinates of the
+            # a Dataset's variables, or a DataArray as its own one: the pair dates are coordinates of the
             # pairs, which a DataArray carries
             for var_name, data in BatchCore._vars_of(phase_ds).items():
                 # A DATASET OPERATION APPLIES TO THE GRIDS AND NOTHING ELSE.
@@ -1937,7 +1943,7 @@ class Batch(BatchCore):
                     continue
                 elev_vars[var_name] = _elevation_grid(data, geos, pairs, joint, floors)
 
-            # a DataArray in, a DataArray out (N81)
+            # a DataArray in, a DataArray out
             out[key] = BatchCore._form(phase_ds, elev_vars, coords=phase_ds.coords, attrs=phase_ds.attrs)
 
         warn_floor('elevation', floors)
@@ -2033,7 +2039,7 @@ class Batch(BatchCore):
             conncomp_ds = conncomp_labels[key] if conncomp_labels is not None and key in conncomp_labels else None
             # THE GRIDS ONLY, as unwrap2d_irls() takes them; the metadata rides along through _carry_meta().
             # Linked too, the metadata came back as float32 arrays: the strings ones that fail on compute,
-            # most numbers NaN. A DataArray burst is its own one grid (N81)
+            # most numbers NaN. A DataArray burst is its own one grid
             grids = BatchCore._grids_of(ds)
             conncomp_grids = BatchCore._vars_of(conncomp_ds) if conncomp_ds is not None else {}
 
@@ -2042,7 +2048,7 @@ class Batch(BatchCore):
                 # Use da.blockwise for efficient dask integration
                 dask_data = dask.array.asarray(data_arr.data)
                 dim_str = ''.join(chr(ord('a') + i) for i in range(dask_data.ndim))
-                # THE WHOLE PAIR IN ONE BLOCK (N183): the components are sized, filtered and offset on one raster,
+                # THE WHOLE PAIR IN ONE BLOCK: the components are sized, filtered and offset on one raster,
                 # as unwrap2d_irls() solves them, so the linked phase does not depend on the block grid of the input.
                 # The result goes back to the input block grid below (lazily); one task holds one whole pair.
                 orig_chunks = dask_data.chunks
@@ -2083,7 +2089,7 @@ class Batch(BatchCore):
                 linked_vars[var] = linked_da
 
             if isinstance(ds, xr.DataArray):
-                # a DataArray in, a DataArray out (N81): no metadata to carry
+                # a DataArray in, a DataArray out: no metadata to carry
                 result[key] = BatchCore._form(ds, linked_vars)
                 continue
             result[key] = xr.Dataset(Stack._carry_meta(ds, linked_vars),
@@ -2121,8 +2127,8 @@ class Batch(BatchCore):
 
         Examples
         --------
-        >>> # First unwrap without linking
-        >>> unwrapped = phase.unwrap2d_irls(weight=corr)
+        >>> # First unwrap without linking: unwrap2d_irls returns the phase and the labels
+        >>> unwrapped, conncomp = phase.unwrap2d_irls(weight=corr)
         >>>
         >>> # Then link components separately
         >>> linked = unwrapped.unwrap2d_link(conncomp_size=10_000, debug=True)
