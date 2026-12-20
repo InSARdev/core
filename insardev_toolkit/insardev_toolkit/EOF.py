@@ -51,26 +51,6 @@ class EOF(progressbar_joblib):
     # the requests of the orbit server, shared by the Sentinel-1 burst downloaders and ASF.update, CDSE.update
 
     @staticmethod
-    def _unreachable(error):
-        """
-        Private helper of the Sentinel-1 downloaders: whether the orbit server was not reached.
-
-        Parameters
-        ----------
-        error : Exception
-            The error of a request.
-
-        Returns
-        -------
-        bool
-            True for no connection, a DNS failure, a proxy that is not reached or a timeout. A proxy that answers
-            with an HTTP status is reached, as a server with an HTTP error is.
-        """
-        import requests
-        from .HTTP import answer
-        return isinstance(error, (requests.ConnectionError, requests.Timeout)) and answer(error) is None
-
-    @staticmethod
     def _named(e, text, **kwargs):
         """
         Private helper of the Sentinel-1 downloaders: the same exception type, with a plain message that names the
