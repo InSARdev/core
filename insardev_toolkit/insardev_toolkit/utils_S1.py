@@ -34,6 +34,7 @@ The Sentinel-1 RAW (level-0) bursts: their IDs (`raw_parse()`), files (`raw_path
 (`download_raw()`).
 """
 import os
+from datetime import datetime as _datetime
 import numpy as np
 
 SLC_CHUNKS = (256, 256, 2)
@@ -568,6 +569,67 @@ def platform_names(platform):
     """The platform names of one name, a comma-separated string or a list, e.g. 'SENTINEL-1C,SENTINEL-1D' or
     ['SENTINEL-1C', 'SENTINEL-1D'], without surrounding spaces."""
     return [name.strip() for name in (platform.split(',') if isinstance(platform, str) else platform)]
+
+
+# The relative orbit (track) of a Sentinel-1 product from its absolute orbit, ESA's SAR Mission Performance Cluster,
+# https://sar-mpc.eu/about/faq/ "How to get the relative orbit number of a product?": mod(orbit - K, 175) + 1, with K per
+# satellite and period: S1C changes K on 2026-06-24 (the transition from S1A+S1C to S1C+S1D operation). Per platform
+# (the names of S1_PLATFORMS), a list of (start, K), start a UTC datetime or None (the whole mission). Measured on the
+# catalog 2026-12-21: S1A 73, S1B 27, S1C 172 through 2026-06-08 and 99 from 2026-06-25, S1D 42.
+S1_RELATIVE_ORBIT = {
+    'SENTINEL-1A': [(None, 73)],
+    'SENTINEL-1B': [(None, 27)],
+    'SENTINEL-1C': [(None, 172), (_datetime(2026, 6, 24), 99)],
+    'SENTINEL-1D': [(None, 42)],
+}
+
+
+def relative_orbit(platform, orbit, time):
+    """
+    The relative orbit (track, 1-175) of a Sentinel-1 product from its absolute orbit: mod(orbit - K, 175) + 1 with the
+    K of its satellite valid at its time (S1_RELATIVE_ORBIT, ESA's SAR Mission Performance Cluster formula).
+
+    Parameters
+    ----------
+    platform : str
+        The satellite as the catalog names it, e.g. 'Sentinel-1A' or 'SENTINEL-1C' (any case).
+    orbit : int or str
+        The absolute orbit.
+    time : str or datetime.datetime or None
+        The acquisition time, UTC: an ISO string such as the catalog startTime '2026-06-25T05:57:12Z' or a datetime (a
+        naive one is UTC). Needed only where K changes (S1C).
+
+    Returns
+    -------
+    int or None
+        The relative orbit, or None for a platform not in the table, no orbit, or no time where K changes.
+
+    Examples
+    --------
+    >>> relative_orbit('Sentinel-1A', 64735, '2026-05-29T17:25:00Z')
+    88
+    >>> relative_orbit('Sentinel-1A', 64734, '2026-05-29T17:00:00Z')
+    87
+    >>> relative_orbit('Sentinel-1A', 64741, '2026-05-30T05:00:00Z')
+    94
+    >>> relative_orbit('SENTINEL-1C', 8258, '2026-06-25T05:57:00Z')
+    110
+    >>> relative_orbit('Sentinel-1C', 8258, None) is None
+    True
+    >>> relative_orbit('NISAR', 1, '2026-06-25T05:57:00Z') is None
+    True
+    """
+    from datetime import datetime, timezone
+    periods = S1_RELATIVE_ORBIT.get((platform or '').strip().upper())
+    if periods is None or orbit is None or (time is None and len(periods) > 1):
+        return None
+    if isinstance(time, str):
+        time = datetime.fromisoformat(time)
+    if time is not None and time.tzinfo is not None:
+        time = time.astimezone(timezone.utc).replace(tzinfo=None)
+    # the K of the latest period started at the time
+    K = [K for start, K in periods if start is None or start <= time][-1]
+    return (int(orbit) - K) % 175 + 1
 
 
 def polarizations(polarization, example="'VV' or ['VV', 'VH']"):

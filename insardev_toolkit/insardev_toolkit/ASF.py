@@ -7176,9 +7176,15 @@ class ASF(progressbar_joblib):
         Search the ASF catalog for the products that intersect an AOI.
 
         Sentinel-1 (the default): one row per burst (processingLevel 'auto' is the burst level, beamMode 'auto' is IW),
-        with the column fullBurstID. The pathNumber of a burst row (and of a RAW row) is the track of its fullBurstID
-        (its first field), the path the preprocessors read from the burst name; the catalog's pathNumber of some whole
-        passes differs (measured 2026-12-20), and one WARNING counts the rows where it does, naming the first.
+        with the column fullBurstID. The track of the fullBurstID (its first field) of a burst is checked against the
+        relative orbit of its absolute orbit (utils_S1.relative_orbit, ESA's SAR Mission Performance Cluster formula),
+        from the fields of the catalog answer only: the catalog's pathNumber and the track of the fullBurstID each are
+        wrong on some passes (measured 2026-12-21). The track is accepted when it is the relative orbit or the next one:
+        the catalog gives a burst the absolute orbit of its slice, which does not change at the ascending node, while
+        the bursts after the node name the next track. An accepted burst row (and its RAW row) takes pathNumber = the
+        track of its fullBurstID; a burst whose fullBurstID names another track is dropped, with one WARNING naming up to
+        10 of them; one WARNING counts the kept rows whose catalog pathNumber differs, naming the first; a burst without
+        a relative orbit (an unknown platform, no orbit) keeps the track of its fullBurstID, with one WARNING.
 
         Sentinel-1 RAW (processingLevel='RAW', searched alone): one row per burst, its RAW scene (slice) found
         (utils_S1.raw_rows). The bursts are searched at the burst level with the given polarization, one request per
@@ -7410,23 +7416,48 @@ class ASF(progressbar_joblib):
         )] for part in parts]
         features = merge(requests)
         if sentinel1:
-            # the path of a Sentinel-1 burst is the track of its fullBurstID, as the preprocessors read it (S1_slc takes
-            # the path from the burst name); the catalog's pathNumber of some whole passes differs (measured 2026-12-20)
-            differ = []
-            for k, feature in enumerate(features):
+            # the track of a Sentinel-1 burst is checked against the relative orbit of its absolute orbit
+            # (utils_S1.relative_orbit, ESA's SAR Mission Performance Cluster formula, https://sar-mpc.eu/about/faq/).
+            # The catalog's pathNumber and the track of its fullBurstID each are wrong on some passes (measured
+            # 2026-12-21): S1A orbits 64734, 64735 and 64741 (2026-05-29/30) carry the pathNumber of another track, and
+            # S1C orbit 8258 (2026-06-25) lists two track-110 bursts with track-37 fullBurstIDs, besides their own.
+            # The catalog gives a burst the absolute orbit of its slice, which does not change at the ascending node,
+            # while the burst ID does: the bursts after the node in a slice name the next track (measured 2026-12-21,
+            # S1A orbit 61368 of 2025-10-10: 046_098804, then 047_098805 to 047_098813, all with orbit 61368 and
+            # pathNumber 46). A burst whose fullBurstID track is its relative orbit or the next one is kept and takes
+            # pathNumber = that track; any other is dropped. Without a relative orbit (an unknown platform, no orbit) a
+            # burst keeps the track of its fullBurstID, unchecked.
+            from .utils_S1 import relative_orbit
+            kept, dropped, differ, unchecked = [], [], [], []
+            for feature in features:
                 props = feature['properties']
                 burst = props.get('burst')
                 fullBurstID = burst.get('fullBurstID') if isinstance(burst, dict) else None
                 if not fullBurstID:
+                    kept.append(feature)
                     continue
                 track = int(fullBurstID.split('_')[0])
-                if props.get('pathNumber') is not None and int(props['pathNumber']) != track:
+                rel = relative_orbit(props.get('platform'), props.get('orbit'), props.get('startTime'))
+                if rel is None:
+                    unchecked.append(props.get('sceneName'))
+                elif track not in (rel, rel % 175 + 1):
+                    dropped.append(props.get('sceneName'))
+                    continue
+                elif props.get('pathNumber') is not None and int(props['pathNumber']) != track:
                     differ.append((props.get('sceneName'), props['pathNumber'], track))
-                features[k] = dict(feature, properties=dict(props, pathNumber=track))
+                kept.append(dict(feature, properties=dict(props, pathNumber=track)))
+            features = kept
+            if dropped:
+                shown = ', '.join(dropped[:10]) + (' ...' if len(dropped) > 10 else '')
+                print(f'WARNING: {len(dropped)} Sentinel-1 bursts are dropped: their fullBurstID names another track '
+                      f'than the relative orbit of their absolute orbit (ESA MPC formula) or the next one ({shown}).')
             if differ:
                 name, catalog, track = differ[0]
                 print(f'WARNING: {len(differ)} Sentinel-1 bursts have a catalog pathNumber unlike the track of their '
                       f'fullBurstID, which is taken ({name}: pathNumber {catalog}, fullBurstID track {track} ...).')
+            if unchecked:
+                print(f'WARNING: {len(unchecked)} Sentinel-1 bursts keep the track of their fullBurstID unchecked: no '
+                      f'relative orbit of their platform and absolute orbit ({unchecked[0]} ...).')
         if nisarraw:
             import pandas as pd
             features = ASF._nisar_latest(features)
