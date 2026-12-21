@@ -8,7 +8,7 @@ selected and combined as `pgPccParamsList` says.
 | File | Source | Layout | Bytes | SHA-256 |
 |---|---|---|---|---|
 | `s1cal.json` | https://sar-mpc.eu/api/v1/?product_type=AUX_CAL, fetched 2026-12-18: 131 AUX_CAL products | `units`: per unit the intervals, each from `start` until the next one, mapping each TOPS swath (IW1-IW3, EW1-EW5) and polarisation to the keys of its patterns and its two constants; `patterns`: each distinct pattern once; `checksums`: MD5 of every product zip | 5770525 | `71fa7b15af105cbd0090064097de77dd45232c8329bdf43f8b5c01105960a648` |
-| `s1aux.json` | https://sar-mpc.eu/api/v1/?product_type=AUX_INS and AUX_ITC, fetched 2026-12-19: 100 AUX_INS and 12 AUX_ITC products | `units`: per unit (S1A..S1D) the intervals, each from `start` until the next one; `checksums`: MD5 of every product zip | 160773 | `ed27a6e15f8c66e76ab260600d55f7e1b035e027e082f8b52c65db807c7c77d1` |
+| `s1aux.json` | https://sar-mpc.eu/api/v1/?product_type=AUX_INS and AUX_ITC, fetched 2026-12-19: 100 AUX_INS and 12 AUX_ITC products | `units`: per unit (S1A..S1D) the intervals, each from `start` until the next one; `ins_timing`: per AUX_INS product name the `swstBias` and `azimuthTimeBias` (null where the product lacks it); `checksums`: MD5 of every product zip | 172515 | `850aafbcdf771eabb85accc00747d5ddd8c57c79bc32b68a19fdde48ce494e8b` |
 | `s1pp1.json` | https://sar-mpc.eu/api/v1/?product_type=AUX_PP1, fetched 2026-12-21: 175 AUX_PP1 products | `units`: per unit the applicable products, each row from `start` until `stop` with the product's name `aux_pp1` and `generation`, and `gains`: per TOPS swath (IW1-IW3, EW1-EW5) and polarisation (HH, HV, VV, VH) the SLC processing gain; `checksums`: MD5 of every product zip | 36972 | `664af965703b52e2185710f079c48937ea7f7c142464694096f6a1eea1152979` |
 
 Each interval keeps the source's decimal strings (seconds): AUX_INS `swstBias`, `azimuthTimeBias`, `deltaTGuard1`,
@@ -87,6 +87,9 @@ annotated `elevationPattern` exactly on S1C, and within 0.001 rad (sd 0.011 rad)
 MD5 checked against the listing), reads each `data/s1?-aux-ins.xml` or `s1?-aux-itc.xml` and writes `s1aux.json`:
 
     python3.13 -I s1aux_table.py <download folder>
+
+`units` keeps only the applicable (newest) generation per interval; `ins_timing` keeps the two timing biases of
+every listed AUX_INS generation, so the timing an SLC's IPF applied is read from the AUX_INS its manifest names.
 
 `s1cal_table.py` does the same for AUX_CAL (`data/s1?-aux-cal.xml`) and writes `s1cal.json`:
 

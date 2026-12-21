@@ -26,6 +26,9 @@ AUX_ITC product of the SAR Mission Performance Cluster archive (https://sar-mpc.
    and an interval starts where any kept value changes. itc_applied: the AUX_ITC values count only when the AUX_INS
    carries no timing calibration of its own (azimuthTimeBias zero); an AUX_INS with a nonzero azimuthTimeBias holds the
    calibration that ESA moved there from AUX_ITC (S1C, S1D), so adding the AUX_ITC would count it twice.
+4. ins_timing: swstBias and azimuthTimeBias of every listed AUX_INS product by name (null where the product lacks the
+   value), older generations included, so that the timing an SLC's IPF applied is found from the AUX_INS named in its
+   manifest.
 Usage: python3.13 -I s1aux_table.py <download folder> [outdir]   (outdir defaults to this folder)
 Sources and their terms: README.md and LICENSE in this folder. insardev_toolkit does not import this file.
 """
@@ -198,6 +201,8 @@ def main():
                  rule='newest generation among the products with validity_start <= t < validity_stop',
                  products={k: sum(p['kind'] == k for p in products) for k in KINDS},
                  units=intervals(products),
+                 ins_timing={p['product_name']: {k: p['values'][k] for k in ('swstBias', 'azimuthTimeBias')}
+                             for p in products if p['kind'] == 'AUX_INS'},
                  checksums={p['product_name']: p['md5'] for p in products})
     with open(os.path.join(outdir, 's1aux.json'), 'w') as f:
         json.dump(table, f, indent=1)
