@@ -2,7 +2,7 @@
  "notice": "Contains modified Copernicus Sentinel data 2014-2026",
  "licence": "https://cds.climate.copernicus.eu/licences/ec-sentinel",
  "source": "https://sar-mpc.eu/api/v1/",
- "fetched": "2026-12-19",
+ "fetched": "2026-12-21",
  "rule": "newest generation among the products with validity_start <= t < validity_stop",
  "products": {
   "AUX_INS": 100,
@@ -7404,6 +7404,17 @@
   "S1D_AUX_INS_V20260319T000000_G20260603T113743": {
    "swstBias": "-6.4576909e-009",
    "azimuthTimeBias": "-6.6299000e-005"
+  },
+  "S1A_AUX_INS_V20231201T000000_G20250116T092837": {
+   "swstBias": "-8.2256909e-009",
+   "azimuthTimeBias": "0"
+  }
+ },
+ "ins_timing_unlisted": {
+  "S1A_AUX_INS_V20231201T000000_G20250116T092837": {
+   "timing_of": "S1A_AUX_INS_V20231201T000000_G20251015T084505",
+   "source": "SAR-MPC Annual Performance Report 2025 (DI-MPC-APR-0870 v1.1, 2026-05-07), section 3.5.1 AUX_INS: https://sentiwiki.copernicus.eu/__attachments/a_545cfd6f892e85e75053452297286fa45942e227b34f227a5ca43a804ff438e7/DI-MPC-APR-0870%20Annual%20Performance%20Report%202025.pdf",
+   "reason": "timing as in its predecessor (S1A_AUX_INS_V20190228T092500_G20211103T111906, the AUX_INS of the S1A products of 2023-12..2025-01), since the update changed the PG model only (\"On 16th January 2025, S-1A AUX_INS was updated in order to review PgModel for EW1 to EW5 and IW1 to EW3 for all polarization configurations for S1A ICID 7 from Decembre 2023\"); unchanged by G20251015, whose change was the IPF 4.00 format (\"this version of IPF requiring a change of format of the AUX_INS\")"
   }
  },
  "checksums": {
@@ -7518,6 +7529,7 @@
   "S1D_AUX_INS_V20260319T000000_G20260603T113743": "f0abc6494ce595e285f3266909faf15e",
   "S1D_AUX_ITC_V20251104T000000_G20251029T104247": "d534be1f8ee00e08a455a383c168b4bf",
   "S1D_AUX_ITC_V20251110T000000_G20251105T150457": "b38f8724d5a2176f9696c725876c6110",
-  "S1D_AUX_ITC_V20260319T000000_G20260318T105930": "b99639e13a0740ac73d3dc63b2fed3b6"
+  "S1D_AUX_ITC_V20260319T000000_G20260318T105930": "b99639e13a0740ac73d3dc63b2fed3b6",
+  "S1A_AUX_INS_V20231201T000000_G20250116T092837": null
  }
 }

@@ -29,6 +29,12 @@ AUX_ITC product of the SAR Mission Performance Cluster archive (https://sar-mpc.
 4. ins_timing: swstBias and azimuthTimeBias of every listed AUX_INS product by name (null where the product lacks the
    value), older generations included, so that the timing an SLC's IPF applied is found from the AUX_INS named in its
    manifest.
+5. ins_timing also holds each AUX_INS of UNLISTED_INS: a product that SLC manifests name but the archive no longer lists,
+   with the timing of the listed product that the published record shows it shares (asserted: the name is not listed,
+   that product is, and every listed product of the unit with a timing carries the same swstBias and azimuthTimeBias,
+   so a change of the unit's timing or a relisted name fails here and the entry is reviewed); ins_timing_unlisted
+   records each entry's timing_of, source and reason, and checksums holds its name with null, the one documented case of
+   a product without an md5. The intervals of 3 use the listed products only.
 Usage: python3.13 -I s1aux_table.py <download folder> [outdir]   (outdir defaults to this folder)
 Sources and their terms: README.md and LICENSE in this folder. insardev_toolkit does not import this file.
 """
@@ -47,6 +53,30 @@ API = 'https://sar-mpc.eu/api/v1/?product_type={}'
 KINDS = ('AUX_INS', 'AUX_ITC')
 FIELDS = ('product_name', 'physical_name', 'validity_start', 'validity_stop', 'creation_date', 'hash', 'size',
           'remote_url')
+
+# The S1A SLC products of 2025-01..2025-10 name S1A_AUX_INS_V20231201T000000_G20250116T092837 in their manifest, but the
+# archive (the SAR-MPC API, CDSE and ASF s1qc) no longer lists that generation: for validity V20231201 it lists only
+# G20251015T084505. Its predecessor, the AUX_INS that the S1A SLC products of 2023-12..2025-01 name in their manifest
+# (measured on the ASF burst manifests of 2023-12-15, 2024-06-14, 2024-12-10 and 2025-01-10), is
+# S1A_AUX_INS_V20190228T092500_G20211103T111906, which is listed, with validity V20190228: the archive lists no
+# generation of validity V20231201 older than G20250116. The SAR-MPC Annual Performance Report 2025, section 3.5.1, says:
+# "On 16th January 2025, S-1A AUX_INS was updated in order to review PgModel for EW1 to EW5 and IW1 to EW3 for all
+# polarization configurations for S1A ICID 7 from Decembre 2023" and "On 15th October 2025, linked to IPF 4.00, this
+# version of IPF requiring a change of format of the AUX_INS, the AUX_INS for all units (S-1A, S-1B, S-1C) were upgrade to
+# support the introductions of pulseParams by polarization and the onBoardDecimationFilterParams for WV and SM to compute
+# inoutbandratio for these modes." So G20250116 carries the timing of its predecessor, and G20251015 left it unchanged.
+UNLISTED_INS = {
+    'S1A_AUX_INS_V20231201T000000_G20250116T092837': dict(
+        timing_of='S1A_AUX_INS_V20231201T000000_G20251015T084505',
+        source='SAR-MPC Annual Performance Report 2025 (DI-MPC-APR-0870 v1.1, 2026-05-07), section 3.5.1 AUX_INS: '
+               'https://sentiwiki.copernicus.eu/__attachments/a_545cfd6f892e85e75053452297286fa45942e227b34f227a5ca43a804ff438e7/'
+               'DI-MPC-APR-0870%20Annual%20Performance%20Report%202025.pdf',
+        reason='timing as in its predecessor (S1A_AUX_INS_V20190228T092500_G20211103T111906, the AUX_INS of the S1A '
+               'products of 2023-12..2025-01), since the update changed the PG model only ("On 16th January 2025, S-1A '
+               'AUX_INS was updated in order to review PgModel for EW1 to EW5 and IW1 to EW3 for all polarization '
+               'configurations for S1A ICID 7 from Decembre 2023"); unchanged by G20251015, whose change was the IPF 4.00 '
+               'format ("this version of IPF requiring a change of format of the AUX_INS")'),
+}
 
 
 def listing(session):
@@ -194,6 +224,20 @@ def main():
                              generation=re.search(r'_G(\d{8}T\d{6})', row['product_name']).group(1), md5=md5,
                              values=ins_values(root, row['product_name']) if row['kind'] == 'AUX_INS'
                              else itc_values(root)))
+    timing = {p['product_name']: {k: p['values'][k] for k in ('swstBias', 'azimuthTimeBias')}
+              for p in products if p['kind'] == 'AUX_INS'}
+    listed = dict(timing)
+    for name, entry in sorted(UNLISTED_INS.items()):
+        source = entry['timing_of']
+        # a relisted name fails: the entry is removed
+        assert name not in listed, (name, 'listed again')
+        assert source in listed, (name, source, 'not listed')
+        # a listed product of the unit with another timing fails: the entry is reviewed
+        unit = [p for p in products if p['kind'] == 'AUX_INS' and p['unit'] == name[:3]
+                and p['values']['azimuthTimeBias'] is not None]
+        assert all(timing[p['product_name']] == listed[source] for p in unit), \
+            (name, sorted({json.dumps(timing[p['product_name']]) for p in unit}))
+        timing[name] = dict(listed[source])
     years = sorted({p['validity_start'][:4] for p in products} | {p['generation'][:4] for p in products})
     table = dict(notice=f'Contains modified Copernicus Sentinel data {years[0]}-{years[-1]}',
                  licence='https://cds.climate.copernicus.eu/licences/ec-sentinel',
@@ -201,9 +245,9 @@ def main():
                  rule='newest generation among the products with validity_start <= t < validity_stop',
                  products={k: sum(p['kind'] == k for p in products) for k in KINDS},
                  units=intervals(products),
-                 ins_timing={p['product_name']: {k: p['values'][k] for k in ('swstBias', 'azimuthTimeBias')}
-                             for p in products if p['kind'] == 'AUX_INS'},
-                 checksums={p['product_name']: p['md5'] for p in products})
+                 ins_timing=timing,
+                 ins_timing_unlisted={name: dict(entry) for name, entry in sorted(UNLISTED_INS.items())},
+                 checksums={p['product_name']: p['md5'] for p in products} | {name: None for name in sorted(UNLISTED_INS)})
     with open(os.path.join(outdir, 's1aux.json'), 'w') as f:
         json.dump(table, f, indent=1)
         f.write('\n')
