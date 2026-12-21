@@ -1879,8 +1879,11 @@ def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
 def radar_extent_polygon(prm, native=None):
     """The radar extent of a PRM's SLC grid as a closed lon/lat polygon (WKT), the 'geometry' of S1 and NISAR
     stores: its four corner pixel centres, the 0-based (line, bin) (0, 0), (0, N - 1), (M - 1, N - 1), (M - 1, 0),
-    by satellite_rat2llt() without a DEM (the earth_radius sphere). The polygon is continuous in its canonical frame,
-    -180..180, or 0..360 when it crosses 180 (insardev_toolkit.utils_grid.normalize_geometry).
+    on the WGS84 ellipsoid (height 0). Each corner is solved by satellite_rat2llt() without a DEM on a sphere of its own
+    radius: first the PRM's earth_radius, then the geocentric radius of the ellipsoid point, |ECEF(lon, lat, 0)|, at the
+    corner's last solution, until no radius changes by more than 0.01 m (2 to 3 solves; ValueError after 10). The
+    returned height of the last solve is 0 within its float32 rounding. The polygon is continuous in its canonical
+    frame, -180..180, or 0..360 when it crosses 180 (insardev_toolkit.utils_grid.normalize_geometry).
 
     An image focused at its Doppler centroid (ALOS-1 L1.1, native given) holds the zero-Doppler lines
     k - native_doppler_shift(j) at its line k and bin j: the corners are its image corners on those zero-Doppler lines,
@@ -1909,14 +1912,26 @@ def radar_extent_polygon(prm, native=None):
         # image line k at bin j is the zero-Doppler line k - shift(j)
         corner_azi = corner_azi - native_doppler_shift(corner_rng, native)
     lookdir = prm.get('lookdir')
-    # 'clock' (day * 86400 + isec), the units of 86400 * clock_start
-    lon, lat, _ = satellite_rat2llt(
-        corner_azi, corner_rng,
-        orbit['clock'].values, orbit[['px', 'py', 'pz']].values, orbit[['vx', 'vy', 'vz']].values,
-        86400.0 * prm.get('clock_start'),
-        prm.get('PRF'), prm.get('near_range'), prm.get('rng_samp_rate'),
-        prm.get('earth_radius'), dem=None, max_iter=1, tol=1.0, lookdir=lookdir
-    )
+    # one sphere radius per corner (the no-DEM solve is elementwise in it), moved to the ellipsoid's radius at the corner
+    radius = np.full(4, float(prm.get('earth_radius')), dtype=np.float64)
+    for _ in range(10):
+        # 'clock' (day * 86400 + isec), the units of 86400 * clock_start
+        lon, lat, _ = satellite_rat2llt(
+            corner_azi, corner_rng,
+            orbit['clock'].values, orbit[['px', 'py', 'pz']].values, orbit[['vx', 'vy', 'vz']].values,
+            86400.0 * prm.get('clock_start'),
+            prm.get('PRF'), prm.get('near_range'), prm.get('rng_samp_rate'),
+            radius, dem=None, max_iter=1, tol=1.0, lookdir=lookdir
+        )
+        radius_new = np.linalg.norm(np.stack(_geodetic_to_ecef(np.asarray(lon, dtype=np.float64),
+                                                                np.asarray(lat, dtype=np.float64), 0.0)), axis=0)
+        change = float(np.max(np.abs(radius_new - radius)))
+        radius = radius_new
+        if change <= 0.01:
+            break
+    else:
+        raise ValueError(f'ERROR: the corners of the radar extent are not on the WGS84 ellipsoid after 10 solves '
+                         f'(radius change left {change:.3f} m)')
     coords = list(zip(lon.tolist(), lat.tolist()))
     coords.append(coords[0])
     # continuous corners into the canonical frame: -180..180, or 0..360 across 180 (an extent not crossing is unchanged)

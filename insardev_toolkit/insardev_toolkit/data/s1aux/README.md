@@ -9,6 +9,7 @@ selected and combined as `pgPccParamsList` says.
 |---|---|---|---|---|
 | `s1cal.json` | https://sar-mpc.eu/api/v1/?product_type=AUX_CAL, fetched 2026-12-18: 131 AUX_CAL products | `units`: per unit the intervals, each from `start` until the next one, mapping each TOPS swath (IW1-IW3, EW1-EW5) and polarisation to the keys of its patterns and its two constants; `patterns`: each distinct pattern once; `checksums`: MD5 of every product zip | 5770525 | `71fa7b15af105cbd0090064097de77dd45232c8329bdf43f8b5c01105960a648` |
 | `s1aux.json` | https://sar-mpc.eu/api/v1/?product_type=AUX_INS and AUX_ITC, fetched 2026-12-19: 100 AUX_INS and 12 AUX_ITC products | `units`: per unit (S1A..S1D) the intervals, each from `start` until the next one; `checksums`: MD5 of every product zip | 160773 | `ed27a6e15f8c66e76ab260600d55f7e1b035e027e082f8b52c65db807c7c77d1` |
+| `s1pp1.json` | https://sar-mpc.eu/api/v1/?product_type=AUX_PP1, fetched 2026-12-21: 175 AUX_PP1 products | `units`: per unit the applicable products, each row from `start` until `stop` with the product's name `aux_pp1` and `generation`, and `gains`: per TOPS swath (IW1-IW3, EW1-EW5) and polarisation (HH, HV, VV, VH) the SLC processing gain; `checksums`: MD5 of every product zip | 36972 | `664af965703b52e2185710f079c48937ea7f7c142464694096f6a1eea1152979` |
 
 Each interval keeps the source's decimal strings (seconds): AUX_INS `swstBias`, `azimuthTimeBias`, `deltaTGuard1`,
 `deltaTSuppr`, `deltaTXLatch` (one value over all swaths and polarisations), `pgPccParamsList` per polarisation
@@ -59,7 +60,17 @@ Notes from the products and the measurements:
   S1A to S1D); the AUX_ITC range and azimuth constants are not applied to the SLC timing (they are ETAD's).
 
 Licence: Copernicus Sentinel data licence (rev. 1), https://cds.climate.copernicus.eu/licences/ec-sentinel; see
-`LICENSE`. `s1aux.json` carries the notice it requires for modified data in its `notice` field.
+`LICENSE`. `s1aux.json`, `s1cal.json` and `s1pp1.json` carry the notice it requires for modified data in their `notice` field.
+
+`s1pp1.json` keeps the source's decimal strings: the `gain` of slcProcParams/swathParamsList/swathParams of the products
+IW_SLC__1 (IW1-IW3) and EW_SLC__1 (EW1-EW5), four values in the order HH HV VV VH (S1-RS-MDA-52-7443 Table 4-14,
+slcSwathParamsType: the gain applied to each output sample in the azimuth processing; the procGain of DI-MPC-IPFDPM
+6.3.4.1.2 step 10, an amplitude). The S1A products generated in 2014 hold one gain per swath without a count, taken for
+every polarisation; none of them is applicable. A row starts at a validity start where the applicable product changes;
+`stop` is the next row's start, or the product's validity stop for the last row. The selection rule is the one above.
+ESA balances the level of each unit's AUX_CAL elevation antenna pattern with this gain: S1A's IW gains are about 1e6
+(every applicable S1A product from 2014-04-06T13:30 on has the same gains), S1B's 1.0e6 to 1.1e6, and S1C's and S1D's about
+1e7, with patterns about 100 to 180 times S1A's (measured 2026-12-21).
 
 `s1cal.json` keeps the source's decimal strings: per swath and polarisation the `elevationAntennaPattern`
 (`beamNominalNearRange`, `beamNominalFarRange`, `elevationAngleIncrement`, `count` and `values`; `form` `iq`: I Q pairs of
@@ -80,6 +91,10 @@ MD5 checked against the listing), reads each `data/s1?-aux-ins.xml` or `s1?-aux-
 `s1cal_table.py` does the same for AUX_CAL (`data/s1?-aux-cal.xml`) and writes `s1cal.json`:
 
     python3.13 -I s1cal_table.py <download folder>
+
+`s1pp1_table.py` does the same for AUX_PP1 (`data/s1?-aux-pp1.xml`) and writes `s1pp1.json`:
+
+    python3.13 -I s1pp1_table.py <download folder>
 
 A new product (a new validity or a new generation) appears in the listing: rerunning the script and comparing the
 `units` of the new `s1aux.json` with this one shows whether a constant changed. The API gives some validity times with a `Z` and some without (all UTC): the

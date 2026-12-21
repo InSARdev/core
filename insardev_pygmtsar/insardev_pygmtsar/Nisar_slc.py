@@ -16,8 +16,9 @@ class Nisar_slc(Satellite):
 
     # Pattern for subdirectories: track_frame (e.g., 172_008)
     pattern_prefix: str = '[0-9]*_[0-9]*'
-    # Pattern for Nisar HDF5 files: NSR_{track}_{frame}_{datetime}_{pol}.h5
-    pattern_nisar: str = 'NSR_*.h5'
+    # Pattern for Nisar HDF5 files: NSR_{track}_{frame}_{datetime}_{pol}.h5, pol any two letters (HH, HV, VH, VV and the
+    # compact-pol RH, RV); the raw files, NSR_..._{pol}-RRSD.h5, are not matched
+    pattern_nisar: str = 'NSR_*_??.h5'
 
     def __init__(self, datadir: str, DEM: str | xr.DataArray | xr.Dataset | None = None,
                  frequency: str = None):

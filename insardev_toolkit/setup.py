@@ -46,7 +46,7 @@ setup(
                                                   'egm96_7.5min.py'],
                   'insardev_toolkit.data.mapping': ['*.txt', 'README.md', 'LICENSE', 'mapping_tables.py'],
                   'insardev_toolkit.data.s1aux': ['s1aux.json', 's1cal.json', 'README.md', 'LICENSE', 's1aux_table.py',
-                                                 's1cal_table.py']},
+                                                 's1cal_table.py', 's1pp1.json', 's1pp1_table.py']},
     install_requires=['xarray>=2024.1.0',
                       'numpy',
                       'numba',

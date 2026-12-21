@@ -10,3 +10,5 @@ include insardev_toolkit/data/s1aux/LICENSE
 include insardev_toolkit/data/s1aux/s1aux_table.py
 include insardev_toolkit/data/s1aux/s1cal.json
 include insardev_toolkit/data/s1aux/s1cal_table.py
+include insardev_toolkit/data/s1aux/s1pp1.json
+include insardev_toolkit/data/s1aux/s1pp1_table.py

@@ -1856,9 +1856,10 @@ class ASF(progressbar_joblib):
         RSLC fileID is not a NISAR product name raises a one-line ValueError before anything is downloaded. Per frame and
         polarization one file is stored: the crop of the RRSD granule that holds the frame, its echo cubes cut to the
         pulses and columns that hold the echoes of the frame (with a bbox, of the bbox inside the frame) as their stored
-        chunks, and every metadata dataset cut to them (utils_nisar.download_raw). Its files are named as the RSLC files of
-        the frame, <basedir>/019_011/NSR_019_011_20251229T120541_HH.h5: raw and SLC frames are downloaded into different
-        base folders. The frequency is required as for NISAR. The catalog entries of the frames (the RSLC frame and the
+        chunks, and every metadata dataset cut to them, with the RSLC's orbit (MOE or POE, its orbitType) added as
+        science/LSAR/RRSD/metadata/orbit (utils_nisar.download_raw). Its files are named as the RSLC files of the frame
+        with -RRSD before .h5 (utils_nisar.raw_path), <basedir>/019_011/NSR_019_011_20251229T120541_HH-RRSD.h5: raw and
+        SLC files do not collide and may share a base folder. The frequency is required as for NISAR. The catalog entries of the frames (the RSLC frame and the
         RRSD granule, utils_nisar.raw_catalog) are looked up before the download of any mission starts. The account is
         optional, as for NISAR: with one the granules are read directly from ASF, without one through the cache proxy
         nisar-cache-asf.insar.dev.
@@ -2001,8 +2002,9 @@ class ASF(progressbar_joblib):
             annotation/<ID>.safe) and the two of its datatake's calibration preamble (datatake/measurement/
             <S1x>_<DTID>_<POL>.dat and datatake/annotation/<S1x>_<DTID>_<POL>.safe, the key read from the burst's stored
             manifest, utils_S1.raw_exists): a burst whose files all exist is skipped without network access.
-            The files of a NISAR RRSD frame are those of its RSLC fileID, as for NISAR (utils_nisar.raw_complete): a frame
-            whose files all exist is skipped without network access.
+            The files of a NISAR RRSD frame are those of its RSLC fileID with -RRSD before .h5 (utils_nisar.raw_path,
+            utils_nisar.raw_complete), apart from its SLC files: a frame whose files all exist is skipped without network
+            access.
         retries : int, optional
             Number of attempts of each request, the first one included; 0 makes one attempt, as 1 does
             (HTTP.attempts). For the byte ranges of NISAR, ALOS-2, ALOS-1 and S1 RAW (direct and cache proxy) the attempts

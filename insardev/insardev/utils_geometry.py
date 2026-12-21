@@ -17,8 +17,8 @@ SC_height_start/end, num_lines, num_rng_bins, radar_wavelength, PRF, lookdir, re
 incidence()'s nodes.
 
 MAPPING x, y -> radar, a satellite track rebuilt on WGS84 from those numbers and the polygon only:
-  corners T_k (k = 0 near-early, 1 far-early, 2 far-late, 3 near-late) are the polygon's vertices, computed on the
-  earth_radius sphere: T = WGS84(lat, lon, h_T) with |T| = earth_radius;
+  corners T_k (k = 0 near-early, 1 far-early, 2 far-late, 3 near-late) are the polygon's vertices, points of the
+  WGS84 ellipsoid: T = WGS84(lat, lon, 0), each with its own radius |T|;
   zero-Doppler planes n . x = c at lines 0 and L - 1 through that line's near and far corners: the satellite position Rs s (s
   on the plane through the Earth centre and the corners, normal t) is moved along t by the length k (T_near . s - Rs),
   k = v_r / v, and normalised to the new s; n . s = v_r / |V| (|V| = sqrt(v^2 + v_r^2), v_r = (SC_height_end -
@@ -123,12 +123,10 @@ def _track(P, lat, lon):
     k (T_near . s - Rs), k = v_r / v, and normalised: s = unit(Rs s + k (T_near . s - Rs) t). The zero-Doppler plane n . x = c
     through the near and far corners has n = cos(ph) t + sin(ph) e2 (e2 normal to T_far - T_near and t) with
     n . s = k / sqrt(1 + k^2) = v_r / |V|, and c = n . T_near. The satellite is not on its plane: Rs s is 43.2 m (Gastein)
-    and 46.4 m (Turkiye) off it (measured). Om is the angle between s0 and s3."""
+    and 46.2-46.3 m (Turkiye) off it (measured). Om is the angle between s0 and s3."""
     Re = P['Re']
-    h = np.zeros(4)
-    for _ in range(4):
-        h = h + (Re - np.linalg.norm(_geo2ecef(lat, lon, h), axis=-1))
-    T = _geo2ecef(lat, lon, h)
+    # the polygon's corners are WGS84 ellipsoid points (height 0); each corner's own radius |T| enters beta below
+    T = _geo2ecef(lat, lon, np.zeros(4))
     # the corner pixel centres: bins 0 and NR - 1 (near_range is the range of sample 0)
     rn = P['near']
     L = P['L']
@@ -543,10 +541,11 @@ def _horn_gradient_2d_for_dask(block, dy=1.0, dx=1.0):
 # per-burst dispatch, the coordinates, the attributes and the argument checks, and call these functions on arrays.
 
 def centre_geometry(px, py, xc, yc, n_lines, n_rng, near_range, rng_rate, sc_height, ref_height, earth_radius):
-    """The slant range (m) and sin(incidence) at the centre of the PROCESSED area of one burst, on the sphere of
-    earth_radius at ref_height. px, py: the four corners of the burst's radar extent (line and bin (0, 0), (0, n_rng-1),
-    (n_lines-1, n_rng-1), (n_lines-1, 0)) in the burst CRS; xc, yc: the centre of the burst's grid. The centre's range bin
-    comes from the inverse of the corner mapping and is kept only when it falls inside the burst; else the middle bin."""
+    """The slant range (m) and sin(incidence) at the centre of the PROCESSED area of one burst, on the PRM's earth_radius
+    sphere (the ellipsoid's local curvature) at ref_height, with the satellite at SC_height over it. px, py: the four
+    corners of the burst's radar extent (line and bin (0, 0), (0, n_rng-1), (n_lines-1, n_rng-1), (n_lines-1, 0)) in the
+    burst CRS; xc, yc: the centre of the burst's grid. The centre's range bin comes from the inverse of the corner mapping
+    and is kept only when it falls inside the burst; else the middle bin."""
     c_light = 299792458.0
     rng_c = n_rng / 2.0
     a_c = np.array([0.0, 0.0, n_lines - 1, n_lines - 1])

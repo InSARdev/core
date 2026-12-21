@@ -23,8 +23,9 @@ its constants, imported inside each function: ASF imports this module, so a modu
 The NISAR raw (L0B RRSD) granules: raw_rows joins the RSLC frames of ASF.search to the RRSD granules that hold them,
 raw_catalog finds the frames and granules of RRSD IDs, raw_frame reads the Doppler centroid LUT and the outline of an
 RSLC frame for its raw crop, metadata_walk fetches a granule's HDF5 structure block by block (breadth first, one
-request per dependency step) before h5py reads it, and raw_metadata and raw_writer make the crop file of one
-polarization.
+request per dependency step) before h5py reads it, in both formats of the granules (superblock version 0 with symbol
+table groups, and superblock version 2 with version 2 object headers, compact and dense links and dense attributes),
+and raw_metadata and raw_writer make the crop file of one polarization.
 
 The crop of a NISAR raw (L0B RRSD) granule: the chunk index of an echo cube and the pulses and columns that hold the
 echoes of a region.
@@ -38,7 +39,8 @@ keys meet the chunk rows wanted (one read per level; a node is ``24 + (2K + 1) *
 2616 bytes for K = 32 and rank 2).
 
 The column c of a pulse holds the echo from the slant range ``R(c) = near_range + (c - column_offset) * spacing``
-(column_offset 19.0, measured), and a target at the slant range R fills the columns c(R) .. c(R) + chirp_samples - 1.
+(column_offset 18.133 at 40 MHz, the atmosphere removed, measured 2026-12-20 at the Rosamond reflectors), and a target at
+the slant range R fills the columns c(R) .. c(R) + chirp_samples - 1.
 NISAR's beam points forward (Doppler centroid about 950-973 Hz): a target is at beam centre about 2.1 s before its
 zero-Doppler time. raw_window maps a region on height layers to its beam-centre times (geo2rdr at the Doppler centroid
 that doppler_line fits to the RSLC's dopplerCentroid LUT), widens them by half the synthetic aperture as the ALOS-1 raw
@@ -594,6 +596,20 @@ _WALK_GAP = 64 * 1024
 _VALUES_GAP = 1024 * 1024
 # The merge gap of the direct route's read_ranges for the RRSD granule (direct_reader(..., gap=)): each region one Range request
 _RAW_DIRECT_GAP = 64 * 1024
+# The column offset of raw_window (column c holds the echo from near_range + (c - column_offset) * spacing) of a frequency, by its
+# swaths/frequency{F}/tx{T}/rangeBandwidth in Hz, used by download_raw: the radar's timing constant without the atmosphere and
+# without the range-Doppler coupling of the chirp, the values as measured, not rounded. Measured 2026-12-20 with a coherent
+# one-point focus at the Rosamond corner reflectors 13-27 (three dates of track 034 frame 019, P05036, mode 4005): each
+# reflector's peak refined below the 0.25 column trial step (a parabola through the three trials about the largest score), the
+# range-Doppler coupling compensated as insardev_ecef utils_raw.backproject compensates it (each pulse read at the delay minus
+# f / kr, f the target's Doppler at the pulse, kr the chirp slope), the troposphere (ERA5) and the ionosphere (IONEX) removed;
+# the median over the dates: rangeBandwidth 40 MHz (frequency A) 18.133 columns, 5 MHz (frequency B) 0.573 columns. The raw
+# readings (about 20.24 and 0.82 columns, the coupling compensated) include the troposphere and the ionosphere, about +2.1 columns
+# at 40 MHz and +0.25 at 5 MHz on these dates; the coupling is +0.038 and +0.005 columns at the 960 Hz Doppler of these data. An
+# earlier raw reading (2026-12-17, track 009 frame 019, P05023) was 19.0 +-1 at 40 MHz. Modes measured: 4005 (A 40 MHz, B 5 MHz).
+# Not measured, for later: 2005 (A 20 MHz), the 77 MHz modes and the quad-pol modes; a delay counted in samples can change with the
+# sample rate and the filter, so a bandwidth not listed keeps the frequency's whole width
+_RAW_COLUMN_OFFSETS = {40000000.0: 18.133, 5000000.0: 0.573}
 
 # The data layout classes and the chunk index types of the layout message (version 4 and later), as HDF5 names them
 _LAYOUT_CLASSES = {0: 'compact', 1: 'contiguous', 2: 'chunked', 3: 'virtual'}
@@ -907,33 +923,370 @@ def _attribute_heaps(data):
     return heaps
 
 
+def _link(data):
+    """
+    The name and the object header address of a link message.
+
+    Parameters
+    ----------
+    data : bytes
+        The message data (type 0x06, version 1): flags, the optional link type, creation order and character set, the
+        name length (1, 2, 4 or 8 bytes by the flags), the name, then the link information.
+
+    Returns
+    -------
+    tuple
+        ``(name, address)``: the address of the object header a hard link names, None for a soft, external or
+        user-defined link (it names no object of the file).
+
+    Examples
+    --------
+    >>> _link(bytes([1, 0, 2]) + b'HH' + (4096).to_bytes(8, 'little'))
+    ('HH', 4096)
+    """
+    flags = data[1]
+    position = 2
+    kind = 0
+    if flags & 0x08:
+        kind = data[position]
+        position += 1
+    if flags & 0x04:
+        position += 8
+    if flags & 0x10:
+        position += 1
+    width = 1 << (flags & 0x03)
+    size = int.from_bytes(data[position:position + width], 'little')
+    position += width
+    name = bytes(data[position:position + size]).decode()
+    position += size
+    if kind != 0:
+        return name, None
+    return name, struct.unpack('<Q', data[position:position + 8])[0]
+
+
+def _fractal_heap(block, address):
+    """
+    The fields of a fractal heap header (``FRHP``, 146 bytes for 8-byte offsets and lengths and no I/O filters) that
+    locate its blocks and objects.
+
+    Parameters
+    ----------
+    block : bytes
+        The header's bytes.
+    address : int
+        Its address (named in the errors).
+
+    Returns
+    -------
+    dict
+        'address', 'id' (the heap ID length), 'width' (of the doubling table), 'start' (the starting block size),
+        'direct' (the maximum direct block size), 'managed' (the maximum size of managed objects), 'bits' (the maximum
+        heap size, log2), 'space' (the address of the free-space manager header ``FSHD`` of its managed blocks), 'root'
+        (the root block's address), 'rows' (the current rows of the root indirect block, 0 when the root is a direct
+        block), 'direct_rows' (the rows of direct blocks of an indirect block: ``log2(direct) - log2(start) + 2``),
+        'offset' (the bytes of a block offset and of a managed object's offset in its heap ID: the maximum heap size
+        divided by 8, rounded up) and 'length' (the bytes of a managed object's length in its heap ID, as HDF5 sets it:
+        the smaller of ``(log2(direct) + 7) // 8`` and ``log2(managed) // 8 + 1``, with the integer log2; one byte
+        fewer than the fewest bytes that hold ``min(direct, managed)`` when the maximum direct block size is that
+        minimum, as 65536 is in the example).
+
+    Raises
+    ------
+    ValueError
+        A signature other than ``FRHP``, or a heap with I/O filters (its encoded length above 0).
+
+    Examples
+    --------
+    >>> _fractal_heap(remote_bytes(3846, 146), 3846)
+    >>> _fractal_heap(b'FRHP' + bytes(6) + (65536).to_bytes(4, 'little') + bytes(96) + (4).to_bytes(2, 'little') + (512).to_bytes(8, 'little') + (65536).to_bytes(8, 'little') + (32).to_bytes(2, 'little') + bytes(16), 0)['length']
+    2
+    """
+    if bytes(block[:4]) != b'FRHP':
+        raise ValueError(f'HDF5 structure at {address}: signature {bytes(block[:4])!r}, not {b"FRHP"!r}')
+    identifier, filters = struct.unpack('<HH', block[5:9])
+    if filters:
+        raise ValueError(f'HDF5 fractal heap at {address}: I/O filters ({filters} bytes encoded), metadata_walk reads '
+                         f'unfiltered heaps')
+    managed = struct.unpack('<I', block[10:14])[0]
+    space = struct.unpack('<Q', block[38:46])[0]
+    width = struct.unpack('<H', block[110:112])[0]
+    start, direct = struct.unpack('<QQ', block[112:128])
+    bits = struct.unpack('<H', block[128:130])[0]
+    root = struct.unpack('<Q', block[132:140])[0]
+    rows = struct.unpack('<H', block[140:142])[0]
+    # HDF5 (H5HF__hdr_finish_init_phase1): MIN(H5HF_SIZEOF_OFFSET_LEN(direct), H5VM_limit_enc_size(managed))
+    length = min(((direct.bit_length() - 1) + 7) // 8, (managed.bit_length() - 1) // 8 + 1)
+    return {'address': address, 'id': identifier, 'width': width, 'start': start, 'direct': direct, 'managed': managed,
+            'bits': bits, 'space': space, 'root': root, 'rows': rows,
+            'direct_rows': (direct.bit_length() - 1) - (start.bit_length() - 1) + 2,
+            'offset': (bits + 7) // 8, 'length': length}
+
+
+def _heap_indirect_size(heap, rows):
+    """
+    The bytes of a fractal heap indirect block (``FHIB``) of rows rows (no I/O filters): signature, version, heap header
+    address, block offset, the addresses of its child direct blocks (``min(rows, direct_rows) * width``) and child
+    indirect blocks (``(rows - direct_rows) * width`` when more rows), checksum.
+
+    Parameters
+    ----------
+    heap : dict
+        _fractal_heap's fields.
+    rows : int
+        The rows of the indirect block.
+
+    Returns
+    -------
+    int
+        Its size in bytes.
+
+    Examples
+    --------
+    >>> _heap_indirect_size({'offset': 4, 'width': 4, 'direct_rows': 9}, 1)
+    53
+    """
+    entries = (min(rows, heap['direct_rows']) + max(0, rows - heap['direct_rows'])) * heap['width']
+    return 4 + 1 + 8 + heap['offset'] + 8 * entries + 4
+
+
+def _heap_children(block, heap, rows):
+    """
+    The child blocks of a fractal heap indirect block (``FHIB``): its direct blocks, each of the size of its row of the
+    doubling table (the starting block size in rows 0 and 1, doubled in each next row), then its indirect blocks, each of
+    the rows that cover its row's block size (``log2(size) - log2(start) - log2(width) + 1``: the heap address space of
+    those rows is the block size).
+
+    Parameters
+    ----------
+    block : bytes
+        The indirect block's bytes.
+    heap : dict
+        _fractal_heap's fields.
+    rows : int
+        The rows of the indirect block.
+
+    Returns
+    -------
+    list of tuple
+        ``(address, size, rows)`` per child entry in order: rows None for a direct block; the undefined address for an
+        entry not allocated.
+
+    Examples
+    --------
+    >>> _heap_children(bytes(13 + 4) + (8192).to_bytes(8, 'little') + bytes(28), {'offset': 4, 'width': 4, 'direct_rows': 9, 'start': 512}, 1)[0]
+    (8192, 512, None)
+    """
+    width, start = heap['width'], heap['start']
+    position = 13 + heap['offset']
+    children = []
+    for i in range(min(rows, heap['direct_rows']) * width):
+        address = struct.unpack('<Q', block[position:position + 8])[0]
+        position += 8
+        children.append((address, start << max(0, i // width - 1), None))
+    for i in range(max(0, rows - heap['direct_rows']) * width):
+        address = struct.unpack('<Q', block[position:position + 8])[0]
+        position += 8
+        size = start << (heap['direct_rows'] + i // width - 1)
+        child = (size.bit_length() - 1) - (start.bit_length() - 1) - (width.bit_length() - 1) + 1
+        children.append((address, _heap_indirect_size(heap, child), child))
+    return children
+
+
+def _heap_object(heap, heap_id, direct, read):
+    """
+    The bytes of a fractal heap object from its heap ID.
+
+    A managed ID (type 0) holds the object's offset in the heap address space ('offset' bytes) and its length ('length'
+    bytes); the object is the bytes at that offset of the direct block whose range ``[block offset, block offset +
+    size)`` holds it (the offset counted from the block's first byte). A tiny ID (type 2) holds the object: its length
+    less 1 in the low 4 bits of the first byte (heap IDs of at most 18 bytes), or in those bits and the next byte
+    (longer IDs), then the data.
+
+    Parameters
+    ----------
+    heap : dict
+        _fractal_heap's fields.
+    heap_id : bytes
+        The heap ID.
+    direct : list of tuple
+        ``(block offset, address, size)`` of the heap's direct blocks.
+    read : callable
+        ``read(offset, length)`` gives the bytes of the file at offset.
+
+    Returns
+    -------
+    bytes
+        The object.
+
+    Raises
+    ------
+    ValueError
+        A huge object (type 1) or another ID version or type, or a managed object outside the direct blocks.
+
+    Examples
+    --------
+    >>> _heap_object({'id': 7}, bytes([0x21]) + b'ab' + bytes(4), [], None)
+    b'ab'
+    """
+    version, kind = heap_id[0] >> 6, (heap_id[0] >> 4) & 0x03
+    if version == 0 and kind == 2:
+        if heap['id'] <= 18:
+            size, position = (heap_id[0] & 0x0F) + 1, 1
+        else:
+            size, position = ((heap_id[0] & 0x0F) << 8 | heap_id[1]) + 1, 2
+        return bytes(heap_id[position:position + size])
+    if version != 0 or kind != 0:
+        name = 'a huge object' if kind == 1 else f'ID version {version} type {kind}'
+        raise ValueError(f"HDF5 fractal heap at {heap['address']}: {name}, metadata_walk reads managed and tiny objects")
+    offset = int.from_bytes(heap_id[1:1 + heap['offset']], 'little')
+    length = int.from_bytes(heap_id[1 + heap['offset']:1 + heap['offset'] + heap['length']], 'little')
+    for start, address, size in direct:
+        if start <= offset and offset + length <= start + size:
+            return read(address + offset - start, length)
+    raise ValueError(f"HDF5 fractal heap at {heap['address']}: object at offset {offset} ({length} bytes) is in no "
+                     f"direct block")
+
+
+def _btree2(block, address):
+    """
+    The fields of a version 2 B-tree header (``BTHD``, 38 bytes for 8-byte offsets and lengths), with the sizes of the
+    child pointer fields of its internal nodes.
+
+    The number of records of a child is held in the fewest bytes that hold the most records of a leaf
+    (``(node - 10) // record``, the largest node). The total number of records of a child, in the nodes of depth 2 and
+    more, is held in the fewest bytes that hold the most records below a node of the child's depth: for depth d
+    ``(most_d + 1) * below_{d-1} + most_d``, where most_d is the most records of an internal node of depth d,
+    ``(node - 10 - pointer_d) // (record + pointer_d)``, and pointer_d its child pointer's bytes (the address, the
+    number of records and, from depth 2, the total).
+
+    Parameters
+    ----------
+    block : bytes
+        The header's bytes.
+    address : int
+        Its address (named in the errors).
+
+    Returns
+    -------
+    dict
+        'type' (the record type), 'node' (the node size), 'record' (the record size), 'depth', 'root' (the root node's
+        address), 'records' (in the root node), 'count' (the bytes of a child's number of records) and 'totals' (per
+        depth d, the bytes of the total number of records of a child of a node of depth d + 1).
+
+    Raises
+    ------
+    ValueError
+        A signature other than ``BTHD``.
+
+    Examples
+    --------
+    >>> _btree2(remote_bytes(8848, 38), 8848)
+    """
+    if bytes(block[:4]) != b'BTHD':
+        raise ValueError(f'HDF5 structure at {address}: signature {bytes(block[:4])!r}, not {b"BTHD"!r}')
+    node, record, depth = struct.unpack('<IHH', block[6:14])
+    root, records = struct.unpack('<QH', block[16:26])
+    leaf = (node - 10) // record
+    count = (leaf.bit_length() - 1) // 8 + 1
+    totals, below = [0], leaf
+    for level in range(1, depth + 1):
+        pointer = 8 + count + (totals[level - 1] if level > 1 else 0)
+        most = (node - 10 - pointer) // (record + pointer)
+        below = (most + 1) * below + most
+        totals.append((below.bit_length() - 1) // 8 + 1)
+    return {'type': block[5], 'node': node, 'record': record, 'depth': depth, 'root': root, 'records': records,
+            'count': count, 'totals': totals}
+
+
+def _btree2_node(block, tree, depth, records):
+    """
+    The records and the child pointers of a version 2 B-tree node (``BTIN`` internal, ``BTLF`` leaf).
+
+    Parameters
+    ----------
+    block : bytes
+        The node's bytes (the header's node size).
+    tree : dict
+        _btree2's fields.
+    depth : int
+        The node's depth (0 a leaf).
+    records : int
+        Its number of records (from its parent's pointer, or the header for the root).
+
+    Returns
+    -------
+    tuple
+        ``(records, children)``: the bytes of each record, and ``(address, records)`` of each child (none for a leaf).
+
+    Examples
+    --------
+    >>> _btree2_node(b'BTLF' + bytes([0, 5]) + bytes(11) + bytes(4), {'record': 11}, 0, 1)
+    ([b'\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'], [])
+    """
+    size = tree['record']
+    found = [bytes(block[6 + i * size:6 + (i + 1) * size]) for i in range(records)]
+    position = 6 + records * size
+    children = []
+    if depth > 0:
+        for _ in range(records + 1):
+            address = struct.unpack('<Q', block[position:position + 8])[0]
+            position += 8
+            count = int.from_bytes(block[position:position + tree['count']], 'little')
+            position += tree['count'] + (tree['totals'][depth - 1] if depth > 1 else 0)
+            children.append((address, count))
+    return found, children
+
+
 def metadata_walk(remote, skip, ahead=None, gap=None):
     """
     Fetch the HDF5 structure of a granule into its remote file, breadth first from the superblock, one prefetch per
     dependency step, so that h5py later reads the structure from kept bytes only.
 
-    The structure of the old file format (superblock version 0 or 1, as the NISAR raw granules have) is read: version 1
-    object headers and their continuation blocks (message 0x10), groups by their symbol table message (0x11: the group's
-    version 1 B-tree, ``TREE`` type 0, its symbol table nodes ``SNOD`` and its local heap ``HEAP`` with its data
-    segment, which holds the names), the version 1 chunk B-trees (``TREE`` type 1) of chunked datasets (data layout
-    message 0x08 version 3) down to their leaves, and the global heap collections (``GCOL``) that the variable-length
-    values of the attributes (message 0x0C) point to. A step's blocks are the ones the previous step's parsed blocks
-    name: the root's object header after the superblock; after a header, its continuation blocks, its group's B-tree
-    root and local heap, its chunk B-tree root and its attributes' collections; after a group B-tree node its children
+    Both formats of the NISAR raw granules are read. The old one (superblock version 0 or 1, processing version P05023):
+    version 1 object headers and their continuation blocks (message 0x10), groups by their symbol table message (0x11:
+    the group's version 1 B-tree, ``TREE`` type 0, its symbol table nodes ``SNOD`` and its local heap ``HEAP`` with its
+    data segment, which holds the names). The newer one (superblock version 2 or 3, processing version P05036): the
+    superblock extension's object header (the K values of the version 1 B-trees from its B-tree K values message 0x13,
+    else the defaults 32, 16 and 4), version 2 object headers (``OHDR``, continuation blocks ``OCHK``) beside version 1
+    ones, groups by their link messages (0x06, compact links: a hard link names a child, a soft or external link
+    nothing) or by their link info message (0x02) with a fractal heap (dense links: the heap header ``FRHP``, its
+    free-space manager header ``FSHD``, its indirect blocks ``FHIB`` and direct blocks ``FHDB``, and the name index, a
+    version 2 B-tree ``BTHD`` with its nodes
+    ``BTIN`` and ``BTLF``, records of type 5 whose heap IDs locate the link messages in the heap), and the dense
+    attributes of an attribute info message (0x15) the same way (records of type 8, attribute messages in the heap). In
+    both: the version 1 chunk B-trees (``TREE`` type 1) of chunked datasets (data layout message 0x08 version 3) down to
+    their leaves, and the global heap collections (``GCOL``) that the variable-length values of the attributes (message
+    0x0C, compact or dense) point to.
+
+    A step's blocks are the ones the previous step's parsed blocks name: the root's object header (and the superblock
+    extension's) after the superblock; after a header, its continuation blocks, its group's B-tree root and local heap
+    or its links' fractal heap and name index, its children's object headers (compact links), its chunk B-tree root,
+    its attributes' collections and its dense attributes' heap and name index; after a group B-tree node its children
     (nodes or SNODs); after a local heap its data segment; after the SNODs and the data segment of a group its
-    children's object headers; after a chunk B-tree node its child nodes (the chunks themselves are values, not
-    fetched). Each block is read with the size HDF5 reads at its address (measured 2026-12-17): an object
-    header 512 bytes (HDF5's speculative read; a header longer than that is completed with its whole length), a local
-    heap 512 bytes, a global heap collection 4096 bytes (a longer one completed with its whole length), the nodes and
-    blocks their exact sizes. Each block of a step is fetched ahead bytes further (cut at the end of the file): HDF5
-    writes a group's B-tree, local heap and names right after its object header, so the next blocks often arrive with
-    it. The bytes not kept of a step's blocks are fetched as ranges joined where they lie at most gap bytes apart, in
-    ONE remote.prefetch (a step whose blocks are all kept fetches nothing). After the prefetch the step's blocks are
-    parsed, and so is every block they name whose bytes are kept already (in the head, or arrived ahead or in a gap),
-    and so on, before the next step: only the blocks not kept wait for the next step's prefetch. The values of the
-    datasets are not fetched (raw_metadata prefetches them). A version 2 object header (``OHDR``) raises ValueError
-    (Raises): it is not walked, and there is no fallback to h5py's own reads (the RRSD granules hold version 1 headers
-    only). Other structures (link messages, dense attributes) are not walked: h5py reads them as before.
+    children's object headers; after a fractal heap header its free-space manager header and its root block, after an
+    indirect block its children; after
+    a version 2 B-tree header its root node, after an internal node its children; after all the B-tree nodes and heap
+    direct blocks of a dense group its children's object headers (of dense attributes their collections); after a chunk
+    B-tree node its child nodes (the chunks themselves are values, not fetched). The version 1 B-tree nodes wait for
+    the superblock extension to be read (their sizes depend on its K values). Each block is read with the size HDF5
+    reads at its address (measured 2026-12-17): an object header 512 bytes (HDF5's speculative read; a
+    header longer than that is completed with its whole length), a local heap 512 bytes, a global heap collection 4096
+    bytes (a longer one completed with its whole length), the other nodes and blocks their exact sizes (a fractal heap
+    header 146 bytes, a free-space manager header 82 bytes, a version 2 B-tree header 38 bytes, a direct block the size
+    of its row of the doubling table, an indirect block by its rows, a version 2 B-tree node the header's node size).
+    HDF5 reads a fractal heap's free-space manager header, of dense links and of dense attributes alike, whenever it
+    takes the object info of the heap's object (a lookup of a path through a dense group, as ``'group/name' in file``,
+    a visit, h5o.get_info), and never its free-space section list (``FSSE``), at lookups, iteration or attribute reads
+    (measured with HDF5 1.14.6, 2026-12-20); the walk fetches the header and not the list. Each block of
+    a step is fetched ahead
+    bytes further (cut at the end of the file): HDF5 writes a group's B-tree, local heap and names right after its object
+    header, so the next blocks often arrive with it. The bytes not kept of a step's blocks are fetched as ranges joined
+    where they lie at most gap bytes apart, in ONE remote.prefetch (a step whose blocks are all kept fetches nothing).
+    After the prefetch the step's blocks are parsed, and so is every block they name whose bytes are kept already (in
+    the head, or arrived ahead or in a gap), and so on, before the next step: only the blocks not kept wait for the next
+    step's prefetch. The values of the datasets are not fetched (raw_metadata prefetches them). The structures of Raises
+    raise ValueError: there is no fallback to h5py's own reads. Creation-order indexes and shared attribute messages,
+    which the granules do not hold, are not walked and do not raise (h5py reads them itself).
 
     Parameters
     ----------
@@ -957,8 +1310,10 @@ def metadata_walk(remote, skip, ahead=None, gap=None):
     Raises
     ------
     ValueError
-        A superblock other than version 0 or 1 or with addresses or lengths other than 8 bytes, an object header
-        other than version 1, or a block whose signature is not the one expected (each named with its address).
+        A superblock other than versions 0 to 3 or with addresses or lengths other than 8 bytes, an object header other
+        than version 1 or ``OHDR``, a block whose signature is not the one expected, a chunked data layout of version 4
+        or later (the text of _layout), a fractal heap with I/O filters, a huge heap object or an unknown heap ID, a
+        version 2 B-tree of another record type than its use (5 links, 8 attributes) (each named with its address).
 
     Examples
     --------
@@ -992,8 +1347,8 @@ def metadata_walk(remote, skip, ahead=None, gap=None):
             raise ValueError(f'HDF5 structure at {address}: signature {bytes(block[:4])!r}, not {name!r}')
 
     counts = {'steps': 0, 'ranges': 0, 'bytes': 0, 'requests': 0}
-    # the B-tree K values and the root's object header from the superblock (version 0: 96 bytes, version 1: 100; in
-    # the head, else fetched as a step of its own)
+    # the B-tree K values and the root's object header from the superblock (version 0: 96 bytes, version 1: 100,
+    # versions 2 and 3: 48; in the head, else fetched as a step of its own)
     if remote._missing(0, 100):
         requests = remote.requests
         remote.prefetch([(0, 100)])
@@ -1001,35 +1356,97 @@ def metadata_walk(remote, skip, ahead=None, gap=None):
         counts['requests'] = remote.requests - requests
     block = get(0, 100)
     version = block[8]
-    if version not in (0, 1):
-        raise ValueError(f'HDF5 superblock version {version}: metadata_walk reads versions 0 and 1')
-    if (block[13], block[14]) != (8, 8):
-        raise ValueError(f'HDF5 superblock: {block[13]}-byte addresses and {block[14]}-byte lengths, 8 and 8 needed')
-    leaf_k, group_k = struct.unpack('<HH', block[16:20])
-    chunk_k, position = (struct.unpack('<H', block[24:26])[0], 28) if version == 1 else (32, 24)
-    # the root's symbol table entry after the base, free-space, end-of-file and driver addresses
-    root = struct.unpack('<Q', block[position + 40:position + 48])[0]
-    group_node = 24 + (2 * group_k + 1) * 8 + 2 * group_k * 8
-    snod_size = 8 + 2 * leaf_k * 40
+    if version not in (0, 1, 2, 3):
+        raise ValueError(f'HDF5 superblock version {version}: metadata_walk reads versions 0 to 3')
+    if version < 2:
+        if (block[13], block[14]) != (8, 8):
+            raise ValueError(f'HDF5 superblock: {block[13]}-byte addresses and {block[14]}-byte lengths, 8 and 8 needed')
+        leaf_k, group_k = struct.unpack('<HH', block[16:20])
+        chunk_k, position = (struct.unpack('<H', block[24:26])[0], 28) if version == 1 else (32, 24)
+        # the root's symbol table entry after the base, free-space, end-of-file and driver addresses
+        root = struct.unpack('<Q', block[position + 40:position + 48])[0]
+        extension = _UNDEFINED
+    else:
+        if (block[9], block[10]) != (8, 8):
+            raise ValueError(f'HDF5 superblock: {block[9]}-byte addresses and {block[10]}-byte lengths, 8 and 8 needed')
+        # the base, superblock extension, end-of-file and root object header addresses; the K values of the version 1
+        # B-trees are the defaults unless the extension holds a B-tree K values message
+        extension, _, root = struct.unpack('<QQQ', block[20:44])
+        leaf_k, group_k, chunk_k = 4, 16, 32
+    # the K values, final once the superblock extension (if any) is read
+    k = {'leaf': leaf_k, 'group': group_k, 'chunk': chunk_k, 'final': extension in (0, _UNDEFINED)}
+
+    def node_size(kind, context):
+        """The bytes of a version 1 B-tree node or symbol table node by the K values (context: a chunk key's bytes).
+
+        Examples
+        --------
+        >>> node_size('chunk_node', 32)
+        """
+        if kind == 'group_node':
+            return 24 + (2 * k['group'] + 1) * 8 + 2 * k['group'] * 8
+        if kind == 'snod':
+            return 8 + 2 * k['leaf'] * 40
+        return 24 + (2 * k['chunk'] + 1) * context + 2 * k['chunk'] * 8
 
     seen = {('header', root)}
     groups = []
+    denses = []
+    # the version 1 B-tree nodes named before the superblock extension is read
+    held = []
 
     def schedule(out, kind, address, length, context):
-        """Add the block (kind, address, length, context) to out unless its address is undefined or already scheduled.
+        """Add the block (kind, address, length, context) to out unless its address is undefined or already scheduled
+        (a version 1 B-tree node or symbol table node with its size by the K values, held while they are not final).
+        Returns whether it was added (or held).
 
         Examples
         --------
         >>> schedule(following, 'header', 2048, 512, {'path': 'science', 'skip': False})
         """
         if address in (0, _UNDEFINED) or (kind, address) in seen:
-            return
+            return False
         seen.add((kind, address))
+        if kind in ('group_node', 'snod', 'chunk_node'):
+            if not k['final']:
+                held.append((kind, address, None, context))
+                return True
+            length = node_size(kind, context)
         out.append((kind, address, length, context))
+        return True
 
-    def header_messages(messages, context, out):
-        """Schedule into out the blocks the messages of an object header name (continuation, symbol table, chunked layout,
-        attributes with variable-length values).
+    def link(out, path, name, address):
+        """Schedule into out the object header of the child name (at address) of the group path, unless skip leaves it out.
+
+        Examples
+        --------
+        >>> link(following, 'science/LSAR', 'RRSD', 4096)
+        """
+        path = name if path == '/' else f'{path}/{name}'
+        rule = skip(path)
+        if rule is True:
+            return
+        schedule(out, 'header', address, 512, {'path': path, 'skip': rule})
+
+    def dense(out, path, what, heap, tree):
+        """Schedule into out the fractal heap header and the name index header of the dense links or attributes
+        (what) of the object path; nothing when the heap address is undefined (compact storage).
+
+        Examples
+        --------
+        >>> dense(following, 'science/LSAR/identification', 'links', 3528, 8848)
+        """
+        if heap in (0, _UNDEFINED):
+            return
+        structure = {'path': path, 'what': what, 'pending': 0, 'heap': None, 'tree': None, 'ids': [], 'direct': []}
+        denses.append(structure)
+        structure['pending'] += schedule(out, 'fractal_heap', heap, 146, (structure, None))
+        structure['pending'] += schedule(out, 'btree2', tree, 38, (structure, None))
+
+    def header_messages(messages, context, out, header=(1, False)):
+        """Schedule into out the blocks the messages of an object header name (continuation, symbol table, links, link
+        info, chunked layout, attributes with variable-length values, attribute info); header is the header's version and
+        whether its messages hold the creation order.
 
         Examples
         --------
@@ -1038,19 +1455,33 @@ def metadata_walk(remote, skip, ahead=None, gap=None):
         for kind, data in messages:
             if kind == 0x10:
                 offset, length = struct.unpack('<QQ', data[:16])
-                schedule(out, 'continuation', offset, length, context)
+                schedule(out, 'continuation', offset, length, context if header[0] == 1 else dict(context, header=header))
             elif kind == 0x11:
                 tree, heap = struct.unpack('<QQ', data[:16])
                 group = {'path': context['path'], 'nodes': 0, 'entries': [], 'names': None}
                 groups.append(group)
-                before = len(out)
-                schedule(out, 'group_node', tree, group_node, group)
-                group['nodes'] = len(out) - before
+                group['nodes'] += schedule(out, 'group_node', tree, None, group)
                 schedule(out, 'heap', heap, 512, group)
+            elif kind == 0x06:
+                name, address = _link(data)
+                if address is not None:
+                    link(out, context['path'], name, address)
+            elif kind == 0x02:
+                position = 2 + (8 if data[1] & 0x01 else 0)
+                heap, tree = struct.unpack('<QQ', data[position:position + 16])
+                dense(out, context['path'], 'links', heap, tree)
+            elif kind == 0x15:
+                position = 2 + (2 if data[1] & 0x01 else 0)
+                heap, tree = struct.unpack('<QQ', data[position:position + 16])
+                dense(out, context['path'], 'attributes', heap, tree)
+            elif kind == 0x13 and context.get('extension'):
+                k['chunk'], k['group'], k['leaf'] = struct.unpack('<HHH', data[1:7])
             elif kind == 0x08 and context['skip'] != 'tree' and len(data) >= 11 and data[0] == 3 and data[1] == 2:
                 dimensions, tree = data[2], struct.unpack('<Q', data[3:11])[0]
-                key = 8 + 8 * dimensions
-                schedule(out, 'chunk_node', tree, 24 + (2 * chunk_k + 1) * key + 2 * chunk_k * 8, key)
+                schedule(out, 'chunk_node', tree, None, 8 + 8 * dimensions)
+            elif kind == 0x08 and data[0] >= 4 and data[1] == 2:
+                # a chunk index other than the version 1 B-tree: _layout raises naming it
+                _layout(data)
             elif kind == 0x0C:
                 for address in _attribute_heaps(data):
                     schedule(out, 'collection', address, 4096, None)
@@ -1064,8 +1495,24 @@ def metadata_walk(remote, skip, ahead=None, gap=None):
         """
         block = get(address, length)
         if kind == 'header':
+            if bytes(block[:4]) == b'OHDR':
+                # version 2: flags, the optional times and attribute phase change values, the size of chunk 0 (1, 2, 4
+                # or 8 bytes), its messages, the checksum
+                flags = block[5]
+                position = 6 + (16 if flags & 0x20 else 0) + (4 if flags & 0x10 else 0)
+                width = 1 << (flags & 0x03)
+                size = int.from_bytes(block[position:position + width], 'little')
+                position += width
+                if position + size + 4 > len(block) and address + len(block) < remote.size:
+                    out.append((kind, address, position + size + 4, context))
+                    return
+                order = bool(flags & 0x04)
+                header_messages(_messages(block, position, min(len(block), position + size), 2, order), context, out,
+                                (2, order))
+                return
             if block[0] != 1:
-                raise ValueError(f"HDF5 object header at {address} ({context['path']}): version {block[0]}, not 1")
+                raise ValueError(f"HDF5 object header at {address} ({context['path']}): version {block[0]}, neither 1 "
+                                 f"nor OHDR")
             size = struct.unpack('<I', block[8:12])[0]
             if 16 + size > len(block) and address + len(block) < remote.size:
                 # longer than the speculative read: the whole header in the next step
@@ -1073,7 +1520,12 @@ def metadata_walk(remote, skip, ahead=None, gap=None):
                 return
             header_messages(_messages(block, 16, min(len(block), 16 + size), 1, False), context, out)
         elif kind == 'continuation':
-            header_messages(_messages(block, 0, len(block), 1, False), context, out)
+            header = context.get('header', (1, False))
+            if header[0] == 1:
+                header_messages(_messages(block, 0, len(block), 1, False), context, out)
+            else:
+                signature(block, b'OCHK', address)
+                header_messages(_messages(block, 4, len(block) - 4, 2, header[1]), context, out, header)
         elif kind == 'group_node':
             signature(block, b'TREE', address)
             if block[4] != 0:
@@ -1082,12 +1534,7 @@ def metadata_walk(remote, skip, ahead=None, gap=None):
             context['nodes'] -= 1
             for i in range(used):
                 child = struct.unpack('<Q', block[24 + 16 * i + 8:24 + 16 * i + 16])[0]
-                before = len(out)
-                if level > 0:
-                    schedule(out, 'group_node', child, group_node, context)
-                else:
-                    schedule(out, 'snod', child, snod_size, context)
-                context['nodes'] += len(out) - before
+                context['nodes'] += schedule(out, 'group_node' if level > 0 else 'snod', child, None, context)
         elif kind == 'snod':
             signature(block, b'SNOD', address)
             context['nodes'] -= 1
@@ -1116,10 +1563,56 @@ def metadata_walk(remote, skip, ahead=None, gap=None):
             if level > 0:
                 for i in range(used):
                     position = 24 + (i + 1) * context + i * 8
-                    schedule(out, 'chunk_node', struct.unpack('<Q', block[position:position + 8])[0], length, context)
+                    schedule(out, 'chunk_node', struct.unpack('<Q', block[position:position + 8])[0], None, context)
+        elif kind == 'free_space':
+            # a fractal heap's free-space manager header: kept for HDF5, which reads it, nothing named in it is read
+            signature(block, b'FSHD', address)
+        else:
+            # the blocks of dense links or attributes: context (structure, rows of an indirect block or (depth, records)
+            # of a B-tree node)
+            structure, value = context
+            if kind == 'fractal_heap':
+                heap = structure['heap'] = _fractal_heap(block, address)
+                # the free-space manager header (82 bytes for 8-byte offsets and lengths), which HDF5 reads at every
+                # object info of the heap's object (a path lookup through it, a visit); not its section list
+                schedule(out, 'free_space', heap['space'], 82, None)
+                if heap['rows'] == 0:
+                    structure['pending'] += schedule(out, 'heap_direct', heap['root'], heap['start'], (structure, None))
+                else:
+                    structure['pending'] += schedule(out, 'heap_indirect', heap['root'],
+                                                     _heap_indirect_size(heap, heap['rows']), (structure, heap['rows']))
+            elif kind == 'heap_indirect':
+                signature(block, b'FHIB', address)
+                for child, size, rows in _heap_children(block, structure['heap'], value):
+                    structure['pending'] += schedule(out, 'heap_direct' if rows is None else 'heap_indirect', child, size,
+                                                     (structure, rows))
+            elif kind == 'heap_direct':
+                signature(block, b'FHDB', address)
+                offset = int.from_bytes(block[13:13 + structure['heap']['offset']], 'little')
+                structure['direct'].append((offset, address, length))
+            elif kind == 'btree2':
+                tree = structure['tree'] = _btree2(block, address)
+                expected = 5 if structure['what'] == 'links' else 8
+                if tree['type'] != expected:
+                    raise ValueError(f"HDF5 version 2 B-tree at {address} ({structure['path']} {structure['what']}): "
+                                     f"record type {tree['type']}, {expected} expected")
+                structure['pending'] += schedule(out, 'btree2_node', tree['root'], tree['node'],
+                                                 (structure, (tree['depth'], tree['records'])))
+            elif kind == 'btree2_node':
+                depth, records = value
+                signature(block, b'BTIN' if depth > 0 else b'BTLF', address)
+                tree = structure['tree']
+                found, nodes = _btree2_node(block, tree, depth, records)
+                # the heap ID of a record: type 5 (links) after the 4-byte name hash, 7 bytes; type 8 (attributes) first,
+                # 8 bytes
+                structure['ids'] += [record[4:11] if tree['type'] == 5 else record[:8] for record in found]
+                for child, count in nodes:
+                    structure['pending'] += schedule(out, 'btree2_node', child, tree['node'], (structure, (depth - 1, count)))
+            structure['pending'] -= 1
 
     def children(out):
-        """Schedule into out the object headers listed by every group whose nodes and names are all read.
+        """Schedule into out the object headers listed by every group whose nodes and names are all read, and the
+        children (links) or collections (attributes) of every dense structure whose heap and name index are all read.
 
         Examples
         --------
@@ -1130,13 +1623,23 @@ def metadata_walk(remote, skip, ahead=None, gap=None):
             names = group['names']
             for offset, address in group['entries']:
                 name = bytes(names[offset:names.index(b'\0', offset)]).decode()
-                path = name if group['path'] == '/' else f"{group['path']}/{name}"
-                rule = skip(path)
-                if rule is True:
-                    continue
-                schedule(out, 'header', address, 512, {'path': path, 'skip': rule})
+                link(out, group['path'], name, address)
+        for structure in [s for s in denses if s['pending'] == 0]:
+            denses.remove(structure)
+            for heap_id in structure['ids']:
+                data = _heap_object(structure['heap'], heap_id, structure['direct'], get)
+                if structure['what'] == 'links':
+                    name, address = _link(data)
+                    if address is not None:
+                        link(out, structure['path'], name, address)
+                else:
+                    for address in _attribute_heaps(data):
+                        schedule(out, 'collection', address, 4096, None)
 
     step = [('header', root, 512, {'path': '/', 'skip': False})]
+    if not k['final']:
+        seen.add(('header', extension))
+        step.append(('header', extension, 512, {'path': 'superblock extension', 'skip': False, 'extension': True}))
     while step:
         # one prefetch of the step's blocks (each ahead bytes further) not kept, joined where they lie at most gap bytes apart
         parts = sorted(part for _, address, length, _ in step for part in remote._missing(address, length + ahead))
@@ -1161,11 +1664,19 @@ def metadata_walk(remote, skip, ahead=None, gap=None):
             named = []
             for kind, address, length, context in ready:
                 parse(kind, address, length, context, named)
-            # a group whose nodes and names are all read lists its children: their object headers
+            # a group whose nodes and names (or heap and name index) are all read lists its children: their object headers
             children(named)
             ready = []
             for block in named:
                 (following if remote._missing(block[1], block[2]) else ready).append(block)
+            if not k['final'] and not any(isinstance(block[3], dict) and block[3].get('extension')
+                                          for block in ready + following):
+                # the superblock extension is read: the K values are final, the held nodes get their sizes
+                k['final'] = True
+                for kind, address, _, context in held:
+                    block = (kind, address, node_size(kind, context), context)
+                    (following if remote._missing(address, block[2]) else ready).append(block)
+                held.clear()
         step = following
     return counts
 
@@ -1223,8 +1734,8 @@ def doppler_line(times, ranges, lut, t):
     return float(row.mean() - slope * ranges.mean()), slope
 
 
-def raw_window(orbit, utc, near_range, spacing, columns, bbox, wavelength, doppler, chirp_samples, column_offset=19.0,
-               heights=(-500.0, 9000.0), antenna_length=12.0, outline=None):
+def raw_window(orbit, utc, near_range, spacing, columns, bbox, wavelength, doppler, chirp_samples,
+               column_offset=_RAW_COLUMN_OFFSETS[40000000.0], heights=(-500.0, 9000.0), antenna_length=12.0, outline=None):
     """
     The pulses and columns of a NISAR RRSD echo cube that hold every echo of a region.
 
@@ -1269,8 +1780,12 @@ def raw_window(orbit, utc, near_range, spacing, columns, bbox, wavelength, doppl
         The samples of the transmitted chirp (``chirpWaveform``; 1571 for frequency A at 48 MHz).
     column_offset : float, optional
         The columns between a column's ``slantRange`` and the slant range of its echo: ``R(c) = slantRange[c] -
-        column_offset * spacing``. Default 19.0, measured (2026-12-17, +-1 column, the same at every pulse) on the
-        granule NISAR_L0_PR_RRSD_009_019_A_156S_20251229T120500_20251229T121145_P05023_F_J_001, frame 11.
+        column_offset * spacing``, without the atmosphere. Default _RAW_COLUMN_OFFSETS[40000000.0] (18.133), the
+        offset of rangeBandwidth 40 MHz, frequency A of the common modes: measured 2026-12-20 with a coherent one-point
+        focus at the Rosamond corner reflectors 13-27, the peaks refined below the trial step, the range-Doppler coupling
+        compensated as insardev_ecef utils_raw.backproject compensates it, the troposphere (ERA5) and the ionosphere
+        (IONEX) removed, the median over three dates of track 034 frame 019, P05036, mode 4005. It depends on the range
+        bandwidth: download_raw passes each frequency's offset from _RAW_COLUMN_OFFSETS (40 MHz: 18.133, 5 MHz: 0.573).
     heights : tuple of float, optional
         The lowest and highest heights above the WGS84 ellipsoid, metres.
     antenna_length : float, optional
@@ -2080,6 +2595,35 @@ def raw_writer(out_path, pol, entries, cubes):
     return contextlib.contextmanager(stream)()
 
 
+def raw_path(basedir, rslc_id, pol):
+    """
+    The file of one polarization of a NISAR raw (L0B RRSD) frame: the RSLC download's file name of the frame
+    (ASF._nisar_path) with -RRSD before .h5, so that raw and SLC files of a frame may share a base folder.
+
+    Parameters
+    ----------
+    basedir : str
+        The base folder of the raw files.
+    rslc_id : str
+        The RSLC fileID of the frame (its RRSD ID without '-RRSD').
+    pol : str
+        The polarization, e.g. 'HH'.
+
+    Returns
+    -------
+    str
+        <basedir>/<track>_<frame>/NSR_<track>_<frame>_<start>_<pol>-RRSD.h5.
+
+    Examples
+    --------
+    >>> raw_path('raw', 'NISAR_L1_PR_RSLC_009_019_A_011_4005_DHDH_A_20251229T120541_20251229T120616_P05023_N_F_J_002', 'HH')
+    'raw/019_011/NSR_019_011_20251229T120541_HH-RRSD.h5'
+    """
+    from .ASF import ASF
+    path = ASF._nisar_path(basedir, rslc_id, pol)
+    return path[:-len('.h5')] + '-RRSD.h5'
+
+
 def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, retries, timeout_second, min_rate,
                  min_rate_window, debug, catalog, origin=None, store=None, compress=False):
     """Internal: download NISAR raw (L0B RRSD) frames from ASF: per ID and polarization one crop file of the RRSD granule
@@ -2096,13 +2640,17 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     superblock); the RRSD granule's with a 16 MiB head (_NISAR_RAW_HEAD_BYTES), its structure then fetched by
     metadata_walk before any h5py read (left out what raw_metadata leaves out for the requested polarizations and
     frequencies, and the echo cubes' chunk B-trees: _raw_skip), and the values read before raw_metadata (pulse times,
-    orbit, wavelengths, receive polarizations, range spacing, first slant range) in one prefetch. On the direct route the
+    orbit, wavelengths, range bandwidths, receive polarizations, range spacing, first slant range) in one prefetch. On the
+    direct route the
     RRSD granule's reader joins the ranges of a read only across gaps of at most _RAW_DIRECT_GAP bytes (each region one
     Range request over the reader's one kept connection to the signed URL, direct_reader), the RSLC granule's across
     16 MiB as the RSLC download.
 
     The frame: raw_frame of the RSLC for each requested frequency it has; a requested frequency it lacks takes the frame of
-    A with the Doppler centroid LUT scaled by lambda_A / lambda_F (the wavelengths of the RRSD's centerFrequency).
+    A with the Doppler centroid LUT scaled by lambda_A / lambda_F (the wavelengths of the RRSD's centerFrequency). The
+    RSLC's orbit, science/LSAR/RSLC/metadata/orbit (MOE or POE, its orbitType; 10 s steps; the RRSD's own
+    lowRateTelemetry/orbit is FOE at 30 s, and the window is computed on it), is read there too, every dataset with its
+    attributes, dtype, chunks and compression.
 
     The RRSD granule: a requested frequency it lacks is left out (as the RSLC download leaves out a missing B). Every time
     (the pulses' UTCtime, the orbit lowRateTelemetry/orbit/time, the frame's LUT times, start and stop) is taken in seconds
@@ -2114,15 +2662,20 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     bbox window is the union of raw_window(..., region) over them, the region the transform processes for the bbox
     (utils_grid.transform_region: its grid rectangles plus 100 m, in every UTM zone of the frame outline's longitude
     span, as the ALOS-1 raw window), and the window is the frame window AND the bbox window
-    (the crop stays inside the frame, as the RSLC crop). Frequency A keeps its columns; frequency B keeps its whole width
-    (its column offset is not measured). The pulses of all frequencies are their union, rounded out to the cubes' chunk
-    rows and clipped to the pulses; the columns rounded out to the chunk columns and clipped.
+    (the crop stays inside the frame, as the RSLC crop). The column_offset of raw_window is the frequency's from
+    _RAW_COLUMN_OFFSETS by its rangeBandwidth (swaths/frequency{F}/tx{T}/rangeBandwidth of its first transmit group;
+    40 MHz: 18.133, 5 MHz: 0.573); a frequency whose bandwidth is not listed there, or without that dataset, keeps its whole
+    width (columns 0 to its columns) and a WARNING per ID and frequency names its bandwidth, whose column offset is not
+    measured. The pulses of all frequencies are their union, rounded out to the cubes' chunk rows and clipped to the
+    pulses; the columns rounded out to the chunk columns and clipped.
 
     Per polarization (T + R for each transmit group T and R of its listOfRxPolarizations whose echo cube exists): the
     chunks of the window from the cube's chunk index (chunk_btree, chunk_index: the B-tree nodes of the window's chunk
-    rows only), the metadata (raw_metadata) and the file written as its chunks arrive (raw_writer), named as the RSLC
-    download names its files (ASF._nisar_path of the RSLC fileID): <basedir>/<track>_<frame>/NSR_<track>_<frame>_<start>_<pol>.h5.
-    Raw and SLC files are named alike: download them into different base folders.
+    rows only), the metadata (raw_metadata) with the RSLC's orbit added as the group
+    science/LSAR/RRSD/metadata/orbit (its datasets unchanged: values, attributes, dtype, chunks, compression; the group's
+    attribute source the RSLC fileID), and the file written as its chunks arrive (raw_writer), named by raw_path of the
+    RSLC fileID: <basedir>/<track>_<frame>/NSR_<track>_<frame>_<start>_<pol>-RRSD.h5. Raw and SLC files do not collide:
+    they may share a base folder.
 
     Parameters
     ----------
@@ -2144,7 +2697,7 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
         Threads of the cache route's block reads (HTTP.download_jobs); None uses 4; 1 or debug reads them one after
         another. The direct route reads them one after another.
     skip_exist : bool
-        True skips the polarizations whose files exist (ASF._nisar_exists); False downloads them again.
+        True skips the polarizations whose files exist (raw_path; an empty file raises); False downloads them again.
     retries : int
         Attempts without a byte of each read, the first one included (HTTP.attempts, HTTP.resumed).
     timeout_second : float
@@ -2174,7 +2727,8 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     ------
     ValueError
         A frequency other than 'A' and 'B'; a granule without any requested frequency; a time without 'seconds since
-        <UTC>' units (naming the dataset); an orbit whose steps are not uniform (naming the granule); frequencies A and B
+        <UTC>' units (naming the dataset); an orbit whose steps are not uniform (naming the granule); an RSLC without
+        science/LSAR/RSLC/metadata/orbit, or an RRSD granule with science/LSAR/RRSD/metadata/orbit (naming it); frequencies A and B
         with other pulse times; echo cubes of other chunk rows; a frame that meets no pulse of the granule; a bbox whose
         window does not meet the frame's ("Bbox ... does not intersect scene"); all before the file of the ID is written.
 
@@ -2188,11 +2742,12 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     import functools
     import os
     from datetime import datetime
+    import h5py
     import pandas as pd
     from tqdm.auto import tqdm
     from .ASF import ASF, _NisarRemoteFile, _NISAR_CACHE_PROXY, _NISAR_BLOCK_BYTES, _NISAR_RAW_HEAD_BYTES
     from .HTTP import download_jobs
-    from .utils_files import h5open
+    from .utils_files import h5open, exists
     from .utils_grid import get_utm_epsg, transform_region, normalize_bbox, unwrap_lon
 
     if n_jobs is None:
@@ -2277,6 +2832,28 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
                     read[g] = raw_frame(h5, g)
                     read[g]['lut_epoch'] = epoch(h5, f'{parameters}/frequency{g}/zeroDopplerTime', rslc)
                 frames[f] = (read[g], g)
+            # the RSLC's orbit (MOE or POE, its orbitType): every group and dataset of science/LSAR/RSLC/metadata/orbit, as
+            # raw_metadata's entries at science/LSAR/RRSD/metadata/orbit, the group's attribute source the RSLC fileID
+            moe_path = 'science/LSAR/RSLC/metadata/orbit'
+            if moe_path not in h5:
+                raise ValueError(f'NISAR RSLC {rslc} has no {moe_path}')
+            moe = {}
+            pending = [('science/LSAR/RRSD/metadata/orbit', h5[moe_path])]
+            while pending:
+                path, obj = pending.pop()
+                if isinstance(obj, h5py.Group):
+                    moe[path] = {'kind': 'group', 'attrs': dict(obj.attrs)}
+                    pending.extend(reversed([(f'{path}/{name}', obj[name]) for name in obj.keys()]))
+                    continue
+                value = obj[()]
+                moe[path] = {'kind': 'dataset', 'attrs': dict(obj.attrs), 'value': value, 'dtype': obj.dtype}
+                if obj.chunks:
+                    moe[path]['chunks'] = tuple(max(1, min(c, n)) for c, n in zip(obj.chunks, np.shape(value)))
+                    moe[path].update(compression=obj.compression, compression_opts=obj.compression_opts,
+                                     shuffle=obj.shuffle)
+                else:
+                    moe[path].update(chunks=None, compression=None, compression_opts=None, shuffle=False)
+            moe['science/LSAR/RRSD/metadata/orbit']['attrs']['source'] = rslc
         del remote
 
         # c. the RRSD granule, open for the rest of the ID: its 16 MiB head, then its structure block by block
@@ -2289,16 +2866,22 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
             present = [f for f in letters if f'frequency{f}' in h5[swaths]]
             if not present:
                 raise ValueError(f'NISAR RRSD {raw} holds none of the frequencies {letters}')
+            # the crop's orbit group is the RSLC's (above): a granule with its own one is not overwritten
+            if 'science/LSAR/RRSD/metadata/orbit' in h5:
+                raise ValueError(f'NISAR RRSD {raw} holds science/LSAR/RRSD/metadata/orbit: the RSLC orbit cannot be '
+                                 f'added to its crop')
             # the transmit groups of each frequency; its pulses and radar are those of the first one
             txs = {f: sorted(k for k in h5[f'{swaths}/frequency{f}'].keys() if re.fullmatch(r'tx[A-Z]', k))
                    for f in ('A', 'B') if f'frequency{f}' in h5[swaths]}
             first = f'{swaths}/frequency{present[0]}/{txs[present[0]][0]}/UTCtime'
             orbit_path = 'science/LSAR/RRSD/lowRateTelemetry/orbit'
             # the values read below, before raw_metadata, in one prefetch: the pulse times, the orbit, the wavelengths,
-            # the receive polarizations, the range spacing and the first slant range (its sieve buffer)
+            # the range bandwidths, the receive polarizations, the range spacing and the first slant range (its sieve
+            # buffer)
             sieve = h5.id.get_access_plist().get_sieve_buf_size()
             early = [(f'{swaths}/frequency{f}/{txs[f][0]}/{name}', blocks) for f in present
-                     for name, blocks in (('UTCtime', None), ('slantRangeSpacing', None), ('slantRange', [(0, 1)]))]
+                     for name, blocks in (('UTCtime', None), ('slantRangeSpacing', None), ('slantRange', [(0, 1)]),
+                                          ('rangeBandwidth', None))]
             early += [(f'{orbit_path}/{name}', None) for name in ('time', 'position', 'velocity')]
             early += [(f'{swaths}/frequency{f}/{txs[f][0]}/centerFrequency', None) for f in txs]
             early += [(f'{swaths}/frequency{f}/{tx}/listOfRxPolarizations', None) for f in present for tx in txs[f]]
@@ -2345,7 +2928,7 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
             todo = ASF._nisar_pols(pols, available, i)
             # the files that exist are not downloaded again (an upload checks no product)
             if skip_exist and store is None:
-                todo = [p for p in todo if not ASF._nisar_exists(basedir, rslc, p)]
+                todo = [p for p in todo if not exists(raw_path(basedir, rslc, p))]
             if not todo:
                 continue
 
@@ -2384,8 +2967,15 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
                 near_range = float(h5[f'{tx}/slantRange'][0])
                 columns = h5[f'{tx}/slantRange'].shape[0]
                 chirp = h5[f'{tx}/chirpWaveform'].shape[0]
+                # the column offset of the frequency's range bandwidth; a bandwidth not measured keeps the whole width
+                bandwidth = float(h5[f'{tx}/rangeBandwidth'][()]) if f'{tx}/rangeBandwidth' in h5 else None
+                offset = {} if bandwidth not in _RAW_COLUMN_OFFSETS else {'column_offset': _RAW_COLUMN_OFFSETS[bandwidth]}
+                if not offset:
+                    named = 'no rangeBandwidth' if bandwidth is None else f'rangeBandwidth {bandwidth / 1e6:g} MHz'
+                    print(f'WARNING: NISAR RRSD {i} frequency{f}: {named}, its column offset is not measured '
+                          f'(_RAW_COLUMN_OFFSETS): its whole width of {columns} columns is kept.')
                 window = union([raw_window(orbit, utc[f], near_range, spacing, columns, None, wavelength[f], line, chirp,
-                                           outline=frame['outline']) for line in lines])
+                                           outline=frame['outline'], **offset) for line in lines])
                 if window is None:
                     raise ValueError(f'NISAR RRSD {i}: the frame meets no pulse and column of {raw}')
                 if bbox is not None:
@@ -2398,13 +2988,12 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
                     epsgs = {get_utm_epsg(y, x) for y in (south, north) for x in np.r_[np.arange(west, east, 6.0), east]}
                     region = transform_region(tuple(bbox), epsgs)
                     box = union([raw_window(orbit, utc[f], near_range, spacing, columns, region, wavelength[f], line,
-                                            chirp) for line in lines])
+                                            chirp, **offset) for line in lines])
                     window = None if box is None else (max(window[0], box[0]), min(window[1], box[1]),
                                                        max(window[2], box[2]), min(window[3], box[3]))
                     if window is None or window[0] >= window[1] or window[2] >= window[3]:
                         raise ValueError(f"Bbox {bbox} does not intersect scene")
-                if f == 'B':
-                    # frequency B: its whole width (the column offset of raw_window was measured on frequency A only)
+                if not offset:
                     window = (window[0], window[1], 0, columns)
                 windows[f] = (window, columns)
             # the pulses of all frequencies, and the columns, rounded out to the chunks and clipped
@@ -2430,7 +3019,8 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
                                     compression_opts=ds.compression_opts, shuffle=ds.shuffle, attrs=dict(ds.attrs),
                                     window=(p0, p1, c0, c1))
                 entries = raw_metadata(h5, remote, pol, pol_windows)
-                out_path = ASF._nisar_path(basedir, rslc, pol)
+                entries.update(moe)
+                out_path = raw_path(basedir, rslc, pol)
                 out_name = os.path.basename(out_path)
                 # the chunks are written as they arrive; an upload (store) writes no file, the answers are stored
                 if store is None:
@@ -2488,12 +3078,15 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
 def raw_complete(basedir, rslc_id, pols):
     """Whether every file of a NISAR raw (RRSD) frame already exists, for skip_exist=True (as ASF._nisar_complete).
 
+    The files are raw_path's (-RRSD before .h5), so the SLC files of the frame in the same base folder are not counted:
+    raw and SLC files may share a base folder.
+
     Parameters
     ----------
     basedir : str
         The base folder of the raw files.
     rslc_id : str
-        The RSLC fileID of the frame (its ID without '-RRSD'): the files are ASF._nisar_path(basedir, rslc_id, pol).
+        The RSLC fileID of the frame (its ID without '-RRSD'): the files are raw_path(basedir, rslc_id, pol).
     pols : list or None
         The requested polarizations. None: the polarizations the granule has, read from the first existing file of the
         frame (HH, HV, VH, VV in turn): T + R for each transmit group tx{T} of science/LSAR/RRSD/swaths/frequency{A,B} and
@@ -2510,8 +3103,7 @@ def raw_complete(basedir, rslc_id, pols):
     >>> raw_complete('raw', 'NISAR_L1_PR_RSLC_009_019_A_011_4005_DHDH_A_20251229T120541_20251229T120616_P05023_N_F_J_002', ['HH'])
     False
     """
-    from .ASF import ASF
-    from .utils_files import h5open
+    from .utils_files import h5open, exists
 
     linear = ['HH', 'HV', 'VH', 'VV']
 
@@ -2522,13 +3114,13 @@ def raw_complete(basedir, rslc_id, pols):
         --------
         >>> present(['HH', 'HV'])
         """
-        return [ASF._nisar_exists(basedir, rslc_id, p) for p in names]
+        return [exists(raw_path(basedir, rslc_id, p)) for p in names]
 
     if pols is None:
-        first = next((p for p in linear if ASF._nisar_exists(basedir, rslc_id, p)), None)
+        first = next((p for p in linear if exists(raw_path(basedir, rslc_id, p))), None)
         if first is None:
             return False
-        path = ASF._nisar_path(basedir, rslc_id, first)
+        path = raw_path(basedir, rslc_id, first)
         listed = set()
         with h5open(path) as h5:
             for f in ('A', 'B'):
