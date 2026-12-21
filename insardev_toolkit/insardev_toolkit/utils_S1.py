@@ -347,7 +347,108 @@ def _filter_azimuth_time(items, start, stop, delta):
             if low <= datetime.strptime(item['azimuthTime'], '%Y-%m-%dT%H:%M:%S.%f') <= high]
 
 
-def burst_xmls(annotation, noise, calibration, burst_index, byte_offset, noise_azimuth_line=None, orbit=None):
+def processing_record(manifest):
+    """
+    ESA's processing record of a Sentinel-1 SLC product, from its SAFE manifest: the 'SLC Processing' step, its
+    start, the IPF software and version, and the auxiliary files AUX_INS, AUX_CAL and AUX_PP1 it used.
+
+    An SLC manifest nests its safe:processing elements (SLC Post Processing, then SLC Processing, then the level-0
+    generation); the record is the first one named 'SLC Processing', read by its namespace
+    (http://www.esa.int/safe/sentinel-1.0), its software from safe:facility/safe:software and the auxiliary files
+    from its own safe:resource elements by their role. A resource name is kept without its path and without '.SAFE'.
+
+    Parameters
+    ----------
+    manifest : bytes or str
+        The XFDU manifest (manifest.safe, or the <xfdu:XFDU> element of an ASF burst manifest).
+
+    Returns
+    -------
+    dict or None
+        dict(software=, version=, start=, AUX_INS=, AUX_CAL=, AUX_PP1=), all str; a role or attribute that is absent
+        gives None. None when the manifest has no 'SLC Processing' element.
+
+    Raises
+    ------
+    xml.etree.ElementTree.ParseError
+        If the manifest is not XML.
+
+    Examples
+    --------
+    >>> manifest = ('<xfdu:XFDU xmlns:xfdu="urn:ccsds:schema:xfdu:1" xmlns:safe="http://www.esa.int/safe/sentinel-1.0">'
+    ...             '<safe:processing name="SLC Processing" start="2025-05-16T18:08:17.000000"><safe:facility>'
+    ...             '<safe:software name="Sentinel-1 IPF" version="003.91"/></safe:facility>'
+    ...             '<safe:resource name="/data/S1C_AUX_INS_V20250224T000000_G20250324T091341.SAFE" role="AUX_INS"/>'
+    ...             '</safe:processing></xfdu:XFDU>')
+    >>> processing_record(manifest)['AUX_INS']
+    'S1C_AUX_INS_V20250224T000000_G20250324T091341'
+    """
+    import xml.etree.ElementTree as ET
+    safe = '{http://www.esa.int/safe/sentinel-1.0}'
+    root = ET.fromstring(manifest)
+    step = next((element for element in root.iter(f'{safe}processing') if element.get('name') == 'SLC Processing'),
+                None)
+    if step is None:
+        return None
+    software = step.find(f'{safe}facility/{safe}software')
+    record = dict(software=None if software is None else software.get('name'),
+                  version=None if software is None else software.get('version'),
+                  start=step.get('start'))
+    for role in ('AUX_INS', 'AUX_CAL', 'AUX_PP1'):
+        resource = next((element for element in step.findall(f'{safe}resource') if element.get('role') == role), None)
+        name = None if resource is None else resource.get('name')
+        if name is not None:
+            # the file name without the folder of the processing node and without the SAFE extension
+            name = name.rsplit('/', 1)[-1]
+            name = name[:-len('.SAFE')] if name.endswith('.SAFE') else name
+        record[role] = name
+    return record
+
+
+def stored_processing(annotation):
+    """
+    The processing record stored in a burst annotation by burst_xmls(processing=...): the same dict as
+    processing_record() gives.
+
+    Parameters
+    ----------
+    annotation : bytes or str
+        The bytes of a stored annotation, or its path.
+
+    Returns
+    -------
+    dict or None
+        dict(software=, version=, start=, AUX_INS=, AUX_CAL=, AUX_PP1=), an absent one None; None when the annotation
+        holds no processingRecord element.
+
+    Raises
+    ------
+    xml.etree.ElementTree.ParseError
+        If the annotation is not XML.
+
+    Examples
+    --------
+    >>> stored_processing(b'<product><processingRecord software="Sentinel-1 IPF" version="003.91" '
+    ...                   b'start="2025-05-16T18:08:17.000000"><resource role="AUX_CAL">S1C_AUX_CAL_V1</resource>'
+    ...                   b'</processingRecord></product>')['AUX_CAL']
+    'S1C_AUX_CAL_V1'
+    """
+    import xml.etree.ElementTree as ET
+    if isinstance(annotation, (bytes, bytearray)):
+        root = ET.fromstring(annotation)
+    else:
+        root = ET.parse(annotation).getroot()
+    element = root.find('processingRecord')
+    if element is None:
+        return None
+    roles = {resource.get('role'): resource.text for resource in element.findall('resource')}
+    record = dict(software=element.get('software'), version=element.get('version'), start=element.get('start'))
+    record.update({role: roles.get(role) for role in ('AUX_INS', 'AUX_CAL', 'AUX_PP1')})
+    return record
+
+
+def burst_xmls(annotation, noise, calibration, burst_index, byte_offset, noise_azimuth_line=None, orbit=None,
+               processing=None):
     """
     The annotation, noise and calibration XML files of one burst, as every source stores them: ASF.download (from
     the burst manifest), CDSE.download (from the burst product) and PyGMTSAR.safeload (from a SAFE).
@@ -373,6 +474,10 @@ def burst_xmls(annotation, noise, calibration, burst_index, byte_offset, noise_a
         last one at or before utils_eof.ORBIT_MARGIN seconds before the burst start to the first one at or after
         ORBIT_MARGIN seconds after its stop, tagged by the source (utils_eof.set_orbit); the noise and calibration
         files are not changed. Default None: the orbit list of the source annotation is kept.
+    processing : dict, optional
+        ESA's processing record of the source product, as processing_record() gives it. When given, it is the last
+        element of the annotation, <processingRecord software= version= start=> with one <resource role=> per
+        auxiliary file present (read back by stored_processing()). Default None: no such element.
 
     Returns
     -------
@@ -442,6 +547,15 @@ def burst_xmls(annotation, noise, calibration, burst_index, byte_offset, noise_a
     for key in ('coordinateConversion', 'swathMerging'):
         if key in annotation:
             product[key] = annotation[key]
+    if processing is not None:
+        # ESA's processing record as the last element; set_orbit below edits only the orbit list
+        record = {f'@{key}': processing[key] for key in ('software', 'version', 'start')
+                  if processing.get(key) is not None}
+        resources = [{'@role': role, '#text': processing[role]} for role in ('AUX_INS', 'AUX_CAL', 'AUX_PP1')
+                     if processing.get(role) is not None]
+        if resources:
+            record['resource'] = resources
+        product['processingRecord'] = record
 
     noise_out = {'adsHeader': header(noise['adsHeader'])}
     for key in ('noiseVector', 'noiseRangeVector'):

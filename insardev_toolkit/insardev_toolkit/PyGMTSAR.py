@@ -80,7 +80,9 @@ class PyGMTSAR:
         then the newest production (utils_eof.select), its records around the burst (utils_eof.set_orbit). A
         burst that no orbit file covers is translated with its annotation's orbit as ESA wrote it, with a
         WARNING: the processing reads only a stored orbit, so store one with ASF().update(datadir), which also
-        renews the stored orbits when a more precise one is published. No orbit file is copied.
+        renews the stored orbits when a more precise one is published. No orbit file is copied. When the SAFE holds
+        its manifest.safe, ESA's processing record of the product (utils_S1.processing_record) is stored in the
+        annotation too, as ASF.download stores it; a SAFE without one gives no record.
 
         Every requested burst of a SAFE is looked up by its name in the ASF catalog, in one batched search as
         ASF.download does, so this needs the network. The burst directory is the catalog's fullBurstID,
@@ -360,14 +362,21 @@ class PyGMTSAR:
 
         # the XMLs of the burst, as the downloads write them (utils_S1.burst_xmls), built before anything is
         # written; a single-burst SAFE gives the same files again, with the byteOffset of the .nc written below
-        from .utils_S1 import burst_xmls, PAIRS_TIFF_OFFSET, write_slc
+        from .utils_S1 import burst_xmls, processing_record, PAIRS_TIFF_OFFSET, write_slc
         from .utils_files import write_file
         with open(src_noise, 'rb') as f:
             noise = xmltodict.parse(f.read())['noise']
         with open(src_cal, 'rb') as f:
             calibration = xmltodict.parse(f.read())['calibration']
+        # ESA's processing record of the product, from the SAFE's manifest.safe; none when the SAFE holds none
+        processing = None
+        src_manifest = os.path.join(safe, 'manifest.safe')
+        if exists(src_manifest):
+            with open(src_manifest, 'rb') as f:
+                processing = processing_record(f.read())
         xmls = burst_xmls(annotation, noise, calibration, burst_index, PAIRS_TIFF_OFFSET,
-                          orbit=cls._orbit_of(burst, mission, datetime_str, safedir, orbits, contents))
+                          orbit=cls._orbit_of(burst, mission, datetime_str, safedir, orbits, contents),
+                          processing=processing)
 
         if n_bursts_in_safe == 1:
             with open(src_meas, 'rb') as f:

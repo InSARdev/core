@@ -1918,6 +1918,10 @@ class ASF(progressbar_joblib):
         (not in the catalog, without an orbit, failed to download). The next download fetches them. A
         repeated call over complete burst folders changes no file and makes no network request.
 
+        The annotation of a Sentinel-1 burst also holds ESA's processing record of its product, read from the SAFE
+        manifest in the burst manifest (utils_S1.processing_record): the IPF version and the AUX_INS, AUX_CAL and
+        AUX_PP1 files it used, as its last element processingRecord (utils_S1.stored_processing).
+
         Parameters
         ----------
         basedir : str
@@ -2482,6 +2486,7 @@ class ASF(progressbar_joblib):
         import rioxarray as rio
         from tifffile import TiffFile
         from .utils_S1 import measurement_path, slc_shape, tiff_data_offset, write_slc, burst_xmls, iw2_annotation_xml, PAIRS_TIFF_OFFSET
+        from .utils_S1 import processing_record
         from .utils_files import exists, EmptyFileError, write_file
         from .HTTP import final, attempts, send, read_body, iter_body, _inflate
         import xmltodict
@@ -2712,8 +2717,8 @@ class ASF(progressbar_joblib):
                     raise Exception(f'ERROR: ASF server returned error instead of manifest for {burst}: {error_msg}')
                 except json.JSONDecodeError:
                     raise Exception(f'ERROR: ASF server returned invalid response for {burst}: {xml_content[:200]}')
-            # check XML file validity by parsing it
-            _ = ElementTree.fromstring(xml_content)
+            # check XML file validity by parsing it (the parse also gives the SAFE manifest of the product, below)
+            burst_root = ElementTree.fromstring(xml_content)
 
             metadata = xmltodict.parse(xml_content)['burst']['metadata']
 
@@ -2841,8 +2846,12 @@ class ASF(progressbar_joblib):
                 # The annotation holds the orbit of the burst (utils_eof.set_orbit).
                 byte_offset = PAIRS_TIFF_OFFSET if tiff_bytes is not None else tiff_data_offset(tif_file)
                 parts = side_items()
+                # ESA's processing record of the product, from its SAFE manifest (the <xfdu:XFDU> element in
+                # <burst><manifest>) of the parse above, re-serialised; none when the burst manifest holds none
+                safe_manifest = burst_root.find('manifest/*')
+                processing = None if safe_manifest is None else processing_record(ElementTree.tostring(safe_manifest))
                 built = burst_xmls(annotation, parts['noise'], parts['calibration'], burstIndex, byte_offset,
-                                   orbit=orbit)
+                                   orbit=orbit, processing=processing)
                 for filepath, present, content in zip((xml_file, xml_noise_file, xml_calib_file), xml_exist, built):
                     if not present:
                         xml_contents[filepath] = content

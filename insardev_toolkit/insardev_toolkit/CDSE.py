@@ -634,6 +634,10 @@ class CDSE(progressbar_joblib):
         its attempts gets a WARNING; the call does not raise for them, and one WARNING line counts the bursts not stored
         (not in the catalog, without an orbit, failed to download). The next download fetches them.
 
+        When the burst archive holds a manifest.safe, ESA's processing record of the product
+        (utils_S1.processing_record) is the last element of the annotation, as ASF.download stores it; an archive
+        without one gives no record.
+
         Parameters
         ----------
         basedir : str
@@ -802,6 +806,7 @@ class CDSE(progressbar_joblib):
             import rasterio
             from rasterio.io import MemoryFile
             from .utils_S1 import measurement_path, slc_shape, write_slc, burst_xmls, PAIRS_TIFF_OFFSET
+            from .utils_S1 import processing_record
             from .utils_files import exists, write_file
             from .HTTP import send, http_error, NotFound, read_body
 
@@ -919,6 +924,7 @@ class CDSE(progressbar_joblib):
             annotation_xml = None
             noise_xml = None
             calibration_xml = None
+            manifest_safe = None
 
             with archive as zf:
                 for member in zf.namelist():
@@ -939,6 +945,11 @@ class CDSE(progressbar_joblib):
                     elif filename.startswith('calibration-') and filename.endswith('.xml'):
                         with zf.open(member) as src:
                             calibration_xml = src.read().decode('utf-8')
+
+                    elif filename == 'manifest.safe':
+                        # the SAFE manifest of the product, for ESA's processing record of the annotation
+                        with zf.open(member) as src:
+                            manifest_safe = src.read()
 
             # the archive is not needed anymore, and the conversion below must not hold it in memory
             del zip_bytes, archive
@@ -1025,9 +1036,10 @@ class CDSE(progressbar_joblib):
                 points = annotation['geolocationGrid']['geolocationGridPointList']['geolocationGridPoint']
                 points = points if isinstance(points, list) else [points]
                 noise_azimuth_line = int(vector['firstAzimuthLine']) - min(int(point['line']) for point in points)
+            processing = None if manifest_safe is None else processing_record(manifest_safe)
             xml_contents = dict(zip((xml_file, xml_noise_file, xml_calib_file),
                                     burst_xmls(annotation, noise, calibration, 0, PAIRS_TIFF_OFFSET,
-                                               noise_azimuth_line, orbit=orbit)))
+                                               noise_azimuth_line, orbit=orbit, processing=processing)))
 
             # All validations passed - write to temp files then atomic rename.
             # This guarantees no partial files on disk if interrupted mid-write.
