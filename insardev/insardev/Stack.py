@@ -2223,6 +2223,9 @@ class Stack:
         # Single chunk only - for multi-chunk use _load_zarr_array_chunk
         chunk_suffix = '/'.join(['0'] * len(shape))
         chunk_path = f"{base_path}/{name}/c/{chunk_suffix}"
+        # zarr writes no file for a chunk that is all fill: read it as the fill, NaN (as _load_zarr_array_chunk does)
+        if not fs.exists(chunk_path):
+            return np.full(shape, np.nan, dtype=np.float32)
         codec = Zstd()
         with fs.open(chunk_path, 'rb') as f:
             raw = codec.decode(f.read())
@@ -2396,10 +2399,16 @@ class Stack:
         scale = np.float64(meta['attributes'].get('scale_factor', 1.0))
         fill_value = meta['attributes'].get('_FillValue')
 
+        # zarr writes no file for a chunk that is all fill (a date with no data in the store's box): read it as the fill, NaN
+        # (as _load_zarr_complex_chunk does)
+        re_path = f"{base_path}/re/c/0/0"
+        if not fs.exists(re_path):
+            return np.full(shape, np.nan + 0j, dtype=np.complex64)
+
         codec = Zstd()
         data = np.empty(shape, dtype=np.complex64)
 
-        with fs.open(f"{base_path}/re/c/0/0", 'rb') as f:
+        with fs.open(re_path, 'rb') as f:
             raw = codec.decode(f.read())
 
         if re_dtype == 'float32':
