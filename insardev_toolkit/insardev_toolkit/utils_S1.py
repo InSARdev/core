@@ -1157,7 +1157,9 @@ def raw_packets(annot):
     running sum of the lengths. Calibration packets come in runs of one length (20 packets, of 15188 bytes in the
     IW scenes measured on 2026-12-17), while echo packets carry FDBAQ lengths that never repeat more than 4 times
     in a row: the runs of 8 or more consecutive packets of one length are calibration, and the echo runs are the
-    maximal runs of packets between them (one swath each; a run at the start or end of the scene may be cut).
+    maximal runs of packets between them (one swath each; a run at the start or end of the scene may be cut). An echo
+    packet of the calibration length next to a calibration run is counted in that run (measured (2026-12-21), the
+    last echo packet of an IW3 burst), so its echo run lacks it here; raw_select extends the run by the headers.
 
     Parameters
     ----------
@@ -1297,11 +1299,17 @@ def raw_select(packets, burst, header):
 
     The candidates are the echo runs whose first packet time t has T + 1.0 s <= t <= T + 2.4 s (compared in whole
     microseconds, raw_window). Of them, those whose first packet header has the sync marker, signal type 0
-    and the burst's swath number are kept, and exactly one must be left. That run must not start at the scene's
-    first packet nor end at its last (a run cut by the scene's start or end), its last packet header must have the
-    sync marker, signal type 0 and the swath number, and the packets just outside it must have a signal type other
-    than 0.
-    Only these headers are read: one per candidate and three more.
+    and the burst's swath number are kept, and exactly one must be left. An echo packet of the calibration length
+    next to a calibration run is counted in it by raw_packets (measured (2026-12-21): the last echo packet of an IW3
+    burst, of 15188 bytes, before the 20 calibration packets), so the run kept is extended by the headers: its first
+    packet moves back while the packet before it is an echo of the swath (sync marker, signal type 0, the swath
+    number), its end moves on while the packet at the end is one; the extension is bounded by the calibration runs
+    around the run, 8 or more non-echo packets each. That run must not start at the scene's first packet nor end at
+    its last (a run cut by the scene's start or end), its last packet header must have the sync marker, signal type 0
+    and the swath number, and the packets just outside it must have a signal type other than 0.
+    Only these headers are read, each once: the first packet of each candidate; from the run kept, the packets
+    before it and the packets from its end on, each up to and including the first that is no echo of the swath; the
+    last packet of the extended run. A run that needs no extension: one header per candidate and three more.
 
     Parameters
     ----------
@@ -1315,7 +1323,7 @@ def raw_select(packets, burst, header):
     Returns
     -------
     tuple of int
-        (first, end) of the burst's echo run, end exclusive.
+        (first, end) of the burst's echo run (extended as above), end exclusive.
 
     Raises
     ------
@@ -1333,6 +1341,10 @@ def raw_select(packets, burst, header):
     >>> header = lambda k: bytes(12) + bytes.fromhex('352EF853') + bytes(47) + bytes([kinds[k][0] << 4, kinds[k][1]]) + bytes(3)
     >>> raw_select(packets, burst, header)
     (1, 5)
+    >>> # the last echo packet has the calibration length: raw_packets ends the run before it, raw_select extends it
+    >>> packets = {'time': T + np.array([0.5, 1.2, 1.3, 1.4, 1.5, 3.0]), 'runs': [(1, 4)]}
+    >>> raw_select(packets, burst, header)
+    (1, 5)
     """
     name = burst['burst']
     swath = burst['swath']
@@ -1343,12 +1355,15 @@ def raw_select(packets, burst, header):
         raise ValueError(f'Sentinel-1 RAW burst {name}: no echo run starts between T + 1.0 s and T + 2.4 s '
                          f'in its scene')
 
+    fields_of = {}
+
     def read(k):
-        # (sync marker found, signal type, swath number) of packet k; None for a header of fewer than 68 bytes
-        head = bytes(header(k))
-        if len(head) < 68:
-            return None
-        return head[12:16] == b'\x35\x2e\xf8\x53', head[63] >> 4, head[64]
+        # (sync marker found, signal type, swath number) of packet k; None for a header of fewer than 68 bytes; each
+        # header read once
+        if k not in fields_of:
+            head = bytes(header(k))
+            fields_of[k] = None if len(head) < 68 else (head[12:16] == b'\x35\x2e\xf8\x53', head[63] >> 4, head[64])
+        return fields_of[k]
 
     def echo_of_swath(k):
         fields = read(k)
@@ -1362,6 +1377,13 @@ def raw_select(packets, burst, header):
         raise ValueError(f'Sentinel-1 RAW burst {name}: several echo runs of swath {swath} start between '
                          f'T + 1.0 s and T + 2.4 s (at packets {[c[0] for c in kept]})')
     first, end = kept[0]
+    # an echo packet of the calibration length next to a calibration run is counted in it by raw_packets: the run is
+    # extended over the echo packets of the swath just outside it, by their headers (bounded by the calibration runs
+    # around it, 8 or more non-echo packets each)
+    while first - 1 >= 0 and echo_of_swath(first - 1):
+        first -= 1
+    while end < n and echo_of_swath(end):
+        end += 1
     if first == 0:
         raise ValueError(f'Sentinel-1 RAW burst {name}: its echo run (packets {first}..{end - 1}) is cut by the '
                          f'start of the scene')
@@ -1521,15 +1543,27 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
     A deflate-compressed `.dat` member (the S1A products of 2015-2022, S1B and S1C measured 2026-12-17; S1A 2024-2025
     stored) can be read only from its start, so all the bursts of one polarization share ONE decompression pass
     (ASF._inflate, compressed reads of _ALOS2_BLOCK_BYTES from the member's start): before it, from the annot
-    records alone, the candidate runs of each burst (raw_window) and the headers raw_select can ask
-    for; the pass reads to the last byte any of them needs and no further, so its cost is the member from its start
-    to that byte (a burst late in the slice costs most of the member, about 0.9 GB). As the bytes arrive, those
-    headers are kept, and a candidate run whose first header is an echo of a burst's swath is written to that
-    burst's measurement .tmp (its folders created then; never a run held whole in memory); after the pass, per
-    burst, raw_select on the kept headers, the run written checked against it, then the manifest and the
-    annotation written and the measurement .tmp renamed, as for a stored member. Every other .tmp is removed, also
-    on a refusal or an error, with the folders it created when they are left empty. The product's byte bar counts
-    the decompressed bytes.
+    records alone, the candidate runs of each burst (raw_window) and the headers raw_select can ask for, those of
+    the calibration runs just before and just after each candidate included (raw_select extends a run over the echo
+    packets of its swath there); the pass reads to the end of the calibration run after the last candidate and no
+    further, so its cost is the member from its start to that byte (a burst late in the slice costs most of the
+    member, about 0.9 GB). As the bytes arrive, those headers are kept, the bytes of the calibration run before each
+    candidate are kept in memory until its first header arrives (one calibration run, about 300 kB in IW; before the
+    first echo run of a first slice, its calibration preamble, about 9.4 MB measured 2026-12-21), and a
+    candidate run whose first header is an echo of a burst's swath is written to that burst's measurement .tmp (its
+    folders created then; never a run held whole in memory): the echo packets of the swath just before it, the run,
+    the calibration run after it; after the pass, per burst, raw_select on the kept headers, the candidate it
+    extended checked against the run written, the .tmp cut at the end selected (os.truncate), then the manifest and
+    the annotation written and the measurement .tmp renamed, as for a stored member. Every other .tmp is removed,
+    also on a refusal or an error, with the folders it created when they are left empty. The product's byte bar
+    counts the decompressed bytes.
+
+    A refusal of raw_select or another ValueError of one burst prints 'WARNING: <ID> is not stored: <error>.', its
+    .tmp removed, and the next burst of the product follows; a failure of a whole product (a read that fails after
+    its attempts, a refusal of the product) prints the same line for each of its IDs not stored yet, and one line per
+    calibration preamble of it not stored yet; nothing of them is raised. After every product, one line counts them
+    as the Sentinel-1 bursts (ASF.download): 'WARNING: <k> of <m> bursts are not stored: <IDs>. The next download
+    fetches them.', m the IDs read (with an orbit, not skipped as stored).
 
     The focusing needs the instrument's internal delay of each datatake, measured from the calibration packets
     recorded only at the start of the datatake's first slice, which is often not the slice holding the burst. So
@@ -1601,15 +1635,14 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
 
     Raises
     ------
-    ValueError
-        One line naming the product: no manifest.safe member, a member of a compression method other than stored
-        (0) and deflate (8), an annot member whose packets do not end at the size of the `.dat` member, a
-        deflate-compressed `.dat` that ends before the bytes needed (ASF._inflate) or whose packets written are not
-        the run selected (naming the burst); and the refusal of raw_select naming the burst (no echo run of
-        its swath, a run cut by the start or end of the product). A manifest whose datatake key is not the
-        catalog's, and the refusals of raw_preamble (a first slice whose first packet is an echo, no echo packet).
-        Raised out of the call as a ValueError of a product of ASF._download_alos1; the bursts stored before it
-        stay.
+    Nothing for a burst or a product: each failure is a WARNING line (above). The failures warned so, naming the
+    product: no manifest.safe member, a member of a compression method other than stored (0) and deflate (8), an
+    annot member whose packets do not end at the size of the `.dat` member, a deflate-compressed `.dat` that ends
+    before the bytes needed (ASF._inflate) or whose packets written are not the run selected (naming the burst), a
+    manifest whose datatake key is not the catalog's, the refusals of raw_preamble (a first slice whose first packet
+    is an echo, no echo packet), a read that fails after its attempts; and naming the burst, the refusals of
+    raw_select (no echo run of its swath, a run cut by the start or end of the product). The bursts stored stay.
+    KeyboardInterrupt and the other BaseException are raised, the .tmp files removed.
 
     Examples
     --------
@@ -1683,14 +1716,16 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
                 os.remove(path + '.tmp')
             raise
 
-    def download_zip(fileID, entry, members_ids, takes, written, position=None):
+    def download_zip(fileID, entry, members_ids, takes, written, position=None, handled=None):
         """One ZIP, read by one reader with no retry of its own: every network operation is a byte-range read with
         its own attempts (as ASF._download_alos1). The bursts members_ids of the product (none: a first slice that
         is no product of the IDs), then the calibration preambles takes [(datatake key, polarization), ...] of the
         datatakes whose first slice it is (none: a product that is no first slice); entry its fileID, url and bytes
-        (a catalog entry or a first slice of raw_first_slices). A read that fails after its attempts, or a refusal,
-        raises; the IDs stored are appended to written; position is the line of the ZIP's byte bar (None: no
-        position)."""
+        (a catalog entry or a first slice of raw_first_slices). A read that fails after its attempts, or a refusal
+        of the product, raises; a refusal or another ValueError of one burst is a WARNING line, and the next burst
+        follows; the IDs stored are appended to written, the preambles stored or skipped with a WARNING line to handled; position is
+        the line of the ZIP's byte bar (None: no position)."""
+        handled = [] if handled is None else handled
         # the reads with their attempts, the ZIP directory (its size from its ZIP end, read first on every route,
         # placed by the catalog size), the members' data (shared with ALOS-1 and ALOS-2)
         read, infos, data_offset = asf._alos_zip(fileID, entry['url'], entry['bytes'], 'S1 RAW', retries,
@@ -1744,28 +1779,48 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
         def deflated(pol_ids, dat, d, packets, annot, pbar):
             """The IDs pol_ids of one polarization whose .dat member is deflate-compressed, from ONE decompression
             pass of the member from its start (ASF._inflate) up to the last byte any of them needs: per ID its
-            candidate runs (raw_window) and the headers raw_select can ask for, kept as they arrive;
+            candidate runs (raw_window) and the headers raw_select can ask for, kept as they arrive (those of the
+            calibration runs just before and just after each candidate, over which raw_select extends a run);
             a candidate whose first header is an echo of an ID's swath is written as it arrives to the ID's
-            measurement .tmp (an upload: nothing written); then per ID the selection on the kept headers, and the
-            files of the run selected (the .tmp of every other candidate removed)."""
+            measurement .tmp: the echo packets of the swath just before it (kept in memory as they arrived, the
+            calibration run before it only), the run, the calibration run after it (an upload: nothing written);
+            then per ID the selection on the kept headers, the .tmp cut at the end of the run selected and the
+            files of the run (the .tmp of every other candidate removed). A refusal of one ID is a WARNING line,
+            its .tmp removed, and the next ID follows."""
             offsets = packets['offset']
             n = len(offsets) - 1
             size = int(offsets[n])
             dat_name = os.path.basename(dat.filename)
             number = {'IW1': 10, 'IW2': 11, 'IW3': 12}
-            # before the stream, from the annot records alone: the candidate runs of each ID, the header indices
-            # raw_select can ask for (first, end - 1, first - 1, end of each candidate, within the scene) and
-            # the end of the last byte needed
+            # before the stream, from the annot records alone: the candidate runs of each ID; per candidate the
+            # packets of the calibration runs just before it (from the end of the previous echo run, or 0) and just
+            # after it (to the start of the next echo run, or n); the header indices raw_select can ask for (first,
+            # end - 1 and every packet of these calibration runs) and the end of the last byte needed (the end of
+            # the calibration run after each candidate)
             candidates = {i: raw_window(packets, bursts[i]) for i in pol_ids}
             runs = sorted({run for runs_of in candidates.values() for run in runs_of})
-            indices = sorted({k for first, end in runs for k in (first, end - 1, first - 1, end) if 0 <= k < n})
-            stop = max([min(int(offsets[k]) + 68, size) for k in indices] + [int(offsets[end]) for _, end in runs]
-                       + [0])
+            scene_runs = packets['runs']
+            around = {}
+            for run in runs:
+                j = scene_runs.index(run)
+                around[run] = (scene_runs[j - 1][1] if j > 0 else 0,
+                               scene_runs[j + 1][0] if j + 1 < len(scene_runs) else n)
+            indices = sorted({k for (first, end), (before, after) in around.items()
+                              for k in itertools.chain((first, end - 1), range(before, first), range(end, after))
+                              if 0 <= k < n})
+            stop = max([min(int(offsets[k]) + 68, size) for k in indices]
+                       + [int(offsets[after]) for _, after in around.values()] + [0])
             # the header ranges, in order; the bytes of each kept as they arrive (a header can straddle two pieces)
             wanted = [(int(offsets[k]), min(int(offsets[k]) + 68, size), k) for k in indices]
             heads = {k: bytearray() for k in indices}
             # per candidate run: None until its first header arrived, then the IDs it is written for
             owners = {run: None for run in runs}
+            # per candidate run the bytes of the calibration run before it, until its first header arrived
+            # (one calibration run each, about 300 kB measured in IW; the calibration preamble before the first echo
+            # run of a first slice, about 9.4 MB measured 2026-12-21); then its first packet extended back over the
+            # echo packets of its swath
+            lead = {run: bytearray() for run in runs} if store is None else {}
+            start_of = {}
             # per ID the run written to its measurement .tmp (None: none; False: several, nothing more written)
             chosen = {i: None for i in pol_ids}
             handles, tmps, new_dirs = {}, {}, []
@@ -1818,7 +1873,13 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
                         if lo < b and hi > a:
                             heads[k] += piece[max(lo, a) - a:min(hi, b) - a]
                     for run in runs:
-                        lo, hi = int(offsets[run[0]]), int(offsets[run[1]])
+                        before, after = around[run]
+                        lo, hi = int(offsets[run[0]]), int(offsets[after])
+                        if run in lead:
+                            # the bytes of the calibration run before the run, until its first header arrived
+                            low = int(offsets[before])
+                            if low < b and lo > a:
+                                lead[run] += piece[max(low, a) - a:min(lo, b) - a]
                         if not (lo < b and hi > a):
                             continue
                         head = heads[run[0]]
@@ -1827,17 +1888,27 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
                             swath = echo_of(bytes(head))
                             owners[run] = [i for i in pol_ids if run in candidates[i]
                                            and swath == number[bursts[i]['swath']]]
+                            # its first packet moved back while the packet before is an echo of the swath (the
+                            # headers of the calibration run before it arrived already), as raw_select does
+                            first = run[0]
+                            while owners[run] and first - 1 >= before and echo_of(bytes(heads[first - 1])) == swath:
+                                first -= 1
+                            start_of[run] = first
+                            leading = lead.pop(run, b'')[int(offsets[first]) - int(offsets[before]):]
                             for i in owners[run]:
                                 if chosen[i] is None:
                                     chosen[i] = run
                                     if store is None:
                                         open_tmp(i)
-                                        # the run's bytes before this piece: within its first header
+                                        # the leading echo packets, then the run's bytes before this piece: within
+                                        # its first header
+                                        handles[i].write(bytes(leading))
                                         handles[i].write(bytes(head[:max(lo, a) - lo]))
                                 else:
                                     # several runs for the ID: raw_select refuses it below
                                     chosen[i] = False
                         if owners[run] is not None and store is None:
+                            # the run's bytes and those of the calibration run after it
                             for i in owners[run]:
                                 if chosen[i] == run:
                                     handles[i].write(piece[max(lo, a) - a:min(hi, b) - a])
@@ -1852,19 +1923,34 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
                                            f"of {dat_name} was not kept")
                     return bytes(heads[k])
 
-                # per ID, in order: the selection on the kept headers, the files of its run
+                # per ID, in order: the selection on the kept headers, the .tmp cut at the end of the run selected,
+                # the files of its run; a refusal of one ID warned, its .tmp removed
                 for i in pol_ids:
-                    first, end = raw_select(packets, bursts[i], header)
-                    if debug:
-                        print(f"{i}: packets {first}..{end - 1} of {n}, bytes {int(offsets[first])}.."
-                              f"{int(offsets[end])} of {dat_name} (deflated, read to byte {stop})")
-                    if chosen[i] != (first, end):
-                        raise ValueError(f"S1 RAW burst {i}: the packets written ({chosen[i]}) are not its "
-                                         f"echo run ({first}, {end})")
-                    if store is None:
-                        burst_files(i, first, end, annot)
-                        del tmps[i]
-                    written.append(i)
+                    try:
+                        first, end = raw_select(packets, bursts[i], header)
+                        if debug:
+                            print(f"{i}: packets {first}..{end - 1} of {n}, bytes {int(offsets[first])}.."
+                                  f"{int(offsets[end])} of {dat_name} (deflated, read to byte {stop})")
+                        # the candidate run raw_select extended (raw_window's) is the run written, from the first
+                        # packet selected, with the packets to its end
+                        base = [run for run in candidates[i] if first <= run[0] and run[1] <= end]
+                        if (len(base) != 1 or chosen[i] != base[0] or start_of.get(base[0]) != first
+                                or end > around[base[0]][1]):
+                            raise ValueError(f"S1 RAW burst {i}: the packets written ({chosen[i]}) are not its "
+                                             f"echo run ({first}, {end})")
+                        if store is None:
+                            # the .tmp ends with the calibration run after the run: cut at the end selected
+                            os.truncate(tmps[i], int(offsets[end]) - int(offsets[first]))
+                            burst_files(i, first, end, annot)
+                            del tmps[i]
+                        written.append(i)
+                    except ValueError as e:
+                        error = ' '.join(str(e).splitlines())
+                        print(f'WARNING: {i} is not stored: {error}.')
+                        if i in tmps:
+                            if os.path.exists(tmps[i]):
+                                os.remove(tmps[i])
+                            del tmps[i]
             except BaseException:
                 clean()
                 raise
@@ -1909,34 +1995,42 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
                     deflated(pol_ids, dat, d, packets, annot, pbar)
                     continue
                 for i in pol_ids:
-                    first, end = raw_select(
-                        packets, bursts[i], lambda k: read(d + int(offsets[k]), d + int(offsets[k]) + 68))
-                    start, stop = d + int(offsets[first]), d + int(offsets[end])
-                    if debug:
-                        print(f"{i}: packets {first}..{end - 1} of {len(offsets) - 1}, bytes {start - d}..{stop - d} "
-                              f"of {dat_name}")
-                    pbar.total += stop - start
-                    pbar.refresh()
-                    # the run's bytes in consecutive blocks, as they arrive
-                    blocks = (read(a, min(stop, a + _ALOS2_BLOCK_BYTES), pbar)
-                              for a in range(start, stop, _ALOS2_BLOCK_BYTES))
-                    if store is None:
-                        burst_files(i, first, end, annot, blocks)
-                    else:
-                        # an upload: each block read (and stored by the read), its bytes dropped
-                        for _ in blocks:
-                            pass
-                    written.append(i)
+                    # a refusal of one ID (or another ValueError of it) is a WARNING line, its .tmp removed by put,
+                    # and the next ID follows
+                    try:
+                        first, end = raw_select(
+                            packets, bursts[i], lambda k: read(d + int(offsets[k]), d + int(offsets[k]) + 68))
+                        start, stop = d + int(offsets[first]), d + int(offsets[end])
+                        if debug:
+                            print(f"{i}: packets {first}..{end - 1} of {len(offsets) - 1}, bytes {start - d}.."
+                                  f"{stop - d} of {dat_name}")
+                        pbar.total += stop - start
+                        pbar.refresh()
+                        # the run's bytes in consecutive blocks, as they arrive
+                        blocks = (read(a, min(stop, a + _ALOS2_BLOCK_BYTES), pbar)
+                                  for a in range(start, stop, _ALOS2_BLOCK_BYTES))
+                        if store is None:
+                            burst_files(i, first, end, annot, blocks)
+                        else:
+                            # an upload: each block read (and stored by the read), its bytes dropped
+                            for _ in blocks:
+                                pass
+                        written.append(i)
+                    except ValueError as e:
+                        error = ' '.join(str(e).splitlines())
+                        print(f'WARNING: {i} is not stored: {error}.')
 
             # after the bursts, the calibration preambles of the datatakes whose first slice this ZIP is, by the same
             # reader, the polarizations one after another
             for key, pol in takes:
                 if pol not in dats and (key, pol) in copol_for and not any(x in dats for x in copol_for[(key, pol)]):
                     # a co-pol read only for cross-pols the first slice lacks as well: nothing needs it
+                    handled.append((key, pol))
                     continue
                 if pol not in dats:
                     print(f"WARNING: S1 RAW product {fileID} (the first slice of datatake {key}) has no {pol} packet "
                           f"member: its calibration preamble of {pol} skipped")
+                    handled.append((key, pol))
                     continue
                 if safe is None:
                     safe = whole(manifest)
@@ -1955,6 +2049,7 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
                     # an upload: every read stored by the read, the bytes dropped
                     for _ in pieces:
                         pass
+                    handled.append((key, pol))
                     continue
                 # the preamble's first piece before any folder or file: a refusal of its first packet leaves nothing
                 head = next(pieces)
@@ -1963,14 +2058,26 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
                 os.makedirs(os.path.dirname(paths['measurement']), exist_ok=True)
                 put(paths['manifest'], [safe])
                 put(paths['measurement'], itertools.chain([head], pieces))
+                handled.append((key, pol))
                 if debug:
                     print(f"{key} {pol}: {os.path.getsize(paths['measurement'])} bytes of calibration preamble from "
                           f"{os.path.basename(dats[pol].filename)} of {fileID}")
 
     def zip_bursts(task, position):
-        # the IDs stored of one ZIP task (fileID, entry, IDs, preambles), in the order they are stored
-        stored = []
-        download_zip(*task, stored, position)
+        # the IDs stored of one ZIP task (fileID, entry, IDs, preambles), in the order they are stored; a failure of
+        # the product (after the attempts of its reads) is a WARNING line per ID not stored yet and per preamble not
+        # stored yet, never raised (KeyboardInterrupt and the other BaseException are)
+        stored, handled = [], []
+        try:
+            download_zip(*task, stored, position, handled)
+        except Exception as e:
+            error = ' '.join(str(e).splitlines())
+            for i in task[2]:
+                if i not in stored:
+                    print(f'WARNING: {i} is not stored: {error}.')
+            for key, pol in task[3]:
+                if (key, pol) not in handled:
+                    print(f'WARNING: the calibration preamble of datatake {key} {pol} is not stored: {error}.')
         return stored
 
     # one task per ZIP, each read by one reader (each read with its own attempts), in parallel across the ZIPs: a
@@ -2003,6 +2110,12 @@ def download_raw(asf, basedir, ids, n_jobs, skip_exist, retries, timeout_second,
             # the idle joblib workers keep their memory: stop them
             release_workers()
     written = [i for product in stored for i in product]
+    # the IDs the call tried (with an orbit, not skipped as stored) and did not store: one line, as the SLC bursts
+    done = set(written)
+    missed = [i for i in bursts if i not in done]
+    if missed:
+        print(f'WARNING: {len(missed)} of {len(bursts)} bursts are not stored: {", ".join(missed)}. '
+              f'The next download fetches them.')
     if written:
         return pd.DataFrame({'burst': written})
     return None

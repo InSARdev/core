@@ -1847,8 +1847,11 @@ class ASF(progressbar_joblib):
         folders and first slices, utils_S1.raw_catalog) are looked up before the download of any mission starts, as for
         ALOS-1, so a refused burst leaves nothing of the call written. The Earthdata account is optional, as for ALOS-1:
         with one, ASF(username, password), the RAW product's ZIP is read by byte ranges directly from ASF; without one,
-        ASF(), through the cache proxy s1raw-cache-asf.insar.dev. Only products whose packet files are stored
-        uncompressed in the ZIP are read; a deflate-compressed packet file raises a one-line ValueError.
+        ASF(), through the cache proxy s1raw-cache-asf.insar.dev. A burst that fails (its echo run refused by
+        utils_S1.raw_select, or another error of it) or a product that fails (a read that fails after its attempts, a
+        refusal of the product) is not stored and raises nothing, as a Sentinel-1 burst: 'WARNING: <ID> is not stored:
+        <error>.' for each of its IDs, the other bursts of the call stored, then one line 'WARNING: <k> of <m> bursts
+        are not stored: <IDs>. The next download fetches them.' (m the IDs read: with an orbit, not skipped as stored).
 
         A NISAR raw (L0B RRSD) frame is named `<RSLC fileID>-RRSD`, as the column sceneName of ASF.search(...,
         processingLevel='RRSD') gives it:
