@@ -1663,28 +1663,13 @@ class Batch(BatchCore):
         import xarray as xr
         return BatchComplex(self.map_da(lambda da: xr.ufuncs.exp(sign * 1j * da), **kwargs))
 
-    def displacement_los(self, transform: 'Batch | Stack') -> 'Batch':
-        """Compute line-of-sight displacement (meters) from unwrapped phase.
+    @staticmethod
+    def _radar_wavelength(transform: 'Batch | Stack'):
+        """The mission wavelength (metres) of a transform Batch or a Stack: its first burst's radar_wavelength.
 
-        Parameters
-        ----------
-        transform : Batch or Stack
-            Transform batch providing mission constants (radar_wavelength),
-            or a Stack (will call .transform() internally).
-
-        Returns
-        -------
-        Batch
-            LOS displacement grids (meters), lazily scaled by the mission wavelength. A complex grid
-            (a fit's `seasonal`) stays complex: both its parts are scaled.
-
-        Examples
-        --------
-        >>> disp_los = unwrapped.displacement_los(stack)
-        >>> disp_los = unwrapped.displacement_los(stack.transform())
+        >>> wavelength = Batch._radar_wavelength(stack)
         """
         import numpy as np
-        import xarray as xr
         from .Stack import Stack
 
         # If Stack passed, get transform from it
@@ -1712,8 +1697,35 @@ class Batch(BatchCore):
         wavelength = _scalar_from_ds(transform_first, 'radar_wavelength')
         if wavelength is None:
             raise KeyError('Missing radar_wavelength in transform')
+        return wavelength
 
+    def displacement_los(self, transform: 'Batch | Stack', units: str = 'm') -> 'Batch':
+        """Compute line-of-sight displacement from unwrapped phase.
+
+        Parameters
+        ----------
+        transform : Batch or Stack
+            Transform batch providing mission constants (radar_wavelength),
+            or a Stack (will call .transform() internally).
+        units : str, optional
+            'm' (default) for meters or 'mm' for millimeters.
+
+        Returns
+        -------
+        Batch
+            LOS displacement grids (in units), lazily scaled by the mission wavelength. A complex grid
+            (a fit's `seasonal`) stays complex: both its parts are scaled.
+
+        Examples
+        --------
+        >>> disp_los = unwrapped.displacement_los(stack)
+        >>> disp_los = unwrapped.displacement_los(stack.transform())
+        >>> disp_mm = unwrapped.displacement_los(stack, units='mm')
+        """
+        import xarray as xr
         from . import utils_geometry as ug
+
+        wavelength = Batch._radar_wavelength(transform)
 
         out: dict[str, xr.Dataset] = {}
         for key, phase_ds in self.items():
@@ -1733,7 +1745,7 @@ class Batch(BatchCore):
                 if grids is not None and var_name not in grids:
                     disp_vars[var_name] = data
                     continue
-                disp_vars[var_name] = ug.phase_to_los(data, wavelength)
+                disp_vars[var_name] = ug.phase_to_los(data, wavelength, units)
             # a DataArray in, a DataArray out
             out[key] = BatchCore._form(phase_ds, disp_vars, coords=phase_ds.coords, attrs=phase_ds.attrs)
 

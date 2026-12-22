@@ -587,13 +587,19 @@ def _single(data):
     return 'complex64' if np.iscomplexobj(data) else 'float32'
 
 
-def phase_to_los(phase, wavelength):
-    """Line-of-sight displacement (metres, float32) of unwrapped phase (radians). The constant is negative to make
-    LOS = -1 * range change. A complex plane (a fit's `seasonal`, complex radians) gives complex64 metres: the scale is
-    real, so its real and imaginary parts are scaled as two real planes."""
-    # scale factor from phase in radians to displacement in meters
+def phase_to_los(phase, wavelength, units='m'):
+    """Line-of-sight displacement (float32, metres or millimetres by units 'm' or 'mm') of unwrapped phase (radians). The
+    constant is negative to make LOS = -1 * range change. A complex plane (a fit's `seasonal`, complex radians) gives
+    complex64: the scale is real, so its real and imaginary parts are scaled as two real planes.
+
+    >>> phase_to_los(np.array([-12.566370614]), 0.05, units='mm').round(3)
+    array([50.], dtype=float32)
+    """
+    if units not in ('m', 'mm'):
+        raise ValueError(f"units must be 'm' or 'mm'; got {units!r}")
+    # scale factor from phase in radians to displacement in the units
     # constant is negative to make LOS = -1 * range change
-    scale = -float(wavelength) / (4 * np.pi)
+    scale = -float(wavelength) / (4 * np.pi) * (1000 if units == 'mm' else 1)
     return (phase * scale).astype(_single(phase))
 
 

@@ -1106,16 +1106,18 @@ class Batches(tuple):
         elements.pop(second_idx)
         return Batches(elements)
 
-    def displacement_los(self, transform):
+    def displacement_los(self, transform, units='m'):
         """
-        Convert phase to line-of-sight displacement (meters).
+        Convert phase to line-of-sight displacement.
 
-        Applies Batch.displacement_los(transform) to the first element.
+        Applies Batch.displacement_los(transform, units) to the first element.
 
         Parameters
         ----------
         transform : Batch or Stack
             Transform batch or Stack providing radar_wavelength.
+        units : str, optional
+            'm' (default) for meters or 'mm' for millimeters.
 
         Returns
         -------
@@ -1124,10 +1126,10 @@ class Batches(tuple):
 
         Examples
         --------
-        >>> disp = stack.unwrap3d().displacement_los(stack.transform())
+        >>> disp = stack.unwrap3d().displacement_los(stack.transform(), units='mm')
         """
         data = self[0]
-        result = data.displacement_los(transform)
+        result = data.displacement_los(transform, units)
         elements = [result] + list(self[1:])
         return Batches(elements)
 

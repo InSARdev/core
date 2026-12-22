@@ -11,38 +11,50 @@
 from __future__ import annotations
 from .BatchCore import BatchCore
 
+# the row index of the table: partition x _ROWS + the row's number in its partition
+_ROWS = 10**9
+
 
 class BatchFrame(tuple):
     """
-    A (model, table) pair: a Batch and a table of points that come from one calculation.
+    A (model, table) pair: a Batch and a table of points that come from one calculation. Without a table it is (model, None).
 
     Unpacks as a tuple, lazy or computed:
         model, table = stack.fit3d_network(..., dates=True)
         model, table = stack.fit3d_network(..., dates=True).compute()
         stack.fit3d_network(..., dates=True).to_geopackage('insardev.gpkg')
+        stack.fit3d_network(..., dates=True).displacement_los(stack, units='mm').to_geopackage('insardev.gpkg')
 
     The lazy table is a dask-geopandas GeoDataFrame, one partition per part; the computed one is a geopandas GeoDataFrame. The
     parts and the model share the tasks of the calculation: compute() runs them once.
+
+    The table's index is one int64 per row, unique and the same lazy and computed: the partition x 1,000,000,000 + the row's
+    number in its partition. `table.index // 1_000_000_000` is the partition, and the lazy table builds only the partitions
+    that a label or a range of labels names:
+        table.loc[2_000_000_005].compute()
     """
 
-    def __new__(cls, model, parts, meta, footprints=None):
+    def __new__(cls, model, parts=None, meta=None, footprints=None, divisions=None):
         """
         Parameters
         ----------
         model : Batch
             The model, lazy or computed.
-        parts : list
+        parts : list, optional
             The table's parts: dask.delayed objects that each return a geopandas GeoDataFrame (a lazy frame), or computed
-            GeoDataFrames (a computed frame).
-        meta : geopandas.GeoDataFrame
-            The empty GeoDataFrame of the table's columns, dtypes and CRS.
+            GeoDataFrames (a computed frame). Default None: no table.
+        meta : geopandas.GeoDataFrame, optional
+            The empty GeoDataFrame of the table's columns, dtypes and CRS. Required with parts.
         footprints : geopandas.GeoSeries, optional
             One footprint per part. They become the spatial_partitions of the lazy table.
+        divisions : tuple of int, optional
+            The first index label of each part, then an upper bound of the last part's labels, as dask defines them; the parts
+            carry their index. Default None: the rows are numbered here.
 
         Returns
         -------
         BatchFrame
-            The tuple (model, table).
+            The tuple (model, table); the table is None without parts.
 
         Examples
         --------
@@ -50,11 +62,22 @@ class BatchFrame(tuple):
         >>> model, table = frame
         """
         import dask
-        parts = list(parts)
-        if any(dask.is_dask_collection(part) for part in parts):
+        if parts is not None:
+            if meta is None:
+                raise ValueError('BatchFrame: the parts of a table need its meta')
+            parts = list(parts)
+            if divisions is None:
+                number = dask.delayed(BatchFrame._number, pure=True)
+                parts = [(number if dask.is_dask_collection(part) else BatchFrame._number)(part, i)
+                         for i, part in enumerate(parts)]
+                meta = BatchFrame._number(meta, 0)
+                divisions = tuple(i * _ROWS for i in range(len(parts) + 1))
+        if parts is None:
+            table = divisions = None
+        elif any(dask.is_dask_collection(part) for part in parts):
             import dask.dataframe as dd
             import dask_geopandas  # noqa: F401  (registers the GeoDataFrame collection of a geopandas meta)
-            table = dd.from_delayed(parts, meta=meta, verify_meta=False)
+            table = dd.from_delayed(parts, meta=meta, divisions=divisions, verify_meta=False)
             if footprints is not None:
                 table.spatial_partitions = footprints
         else:
@@ -63,16 +86,43 @@ class BatchFrame(tuple):
         self._parts = parts
         self._meta = meta
         self._footprints = footprints
+        self._divisions = divisions
         return self
+
+    def __getnewargs__(self):
+        """The arguments of __new__ for copy and pickle: a tuple's own would pass the pair as the model."""
+        return self[0], self._parts, self._meta, self._footprints, self._divisions
+
+    @staticmethod
+    def _number(part, i):
+        """The part i of the table with its row index, unnamed: a named index would be written to a file as a column."""
+        import pandas as pd
+        return part.set_axis(pd.RangeIndex(i * _ROWS, i * _ROWS + len(part)))
+
+    @staticmethod
+    def _join_categories(frames, name):
+        """The parts with one dtype of the category column `name`: the categories of all the parts."""
+        columns = [frame[name].astype('category') for frame in frames]
+        if any(column.dtype != columns[0].dtype for column in columns):
+            # a part without categories (no rows, all NaN) has no type for them either
+            found = [column.cat.categories for column in columns if len(column.cat.categories)] or [columns[0].cat.categories]
+            categories = found[0].append(found[1:]).unique()
+            columns = [column.cat.set_categories(categories, ordered=False) for column in columns]
+        return [frame.assign(**{name: column}) for frame, column in zip(frames, columns)]
 
     @staticmethod
     def _concat(frames, meta):
-        """The computed parts as one geopandas GeoDataFrame with the dtypes and the CRS of meta."""
+        """The computed parts as one geopandas GeoDataFrame with the dtypes and the CRS of meta. A category column keeps the
+        categories of the parts: those of meta may be unknown."""
         import pandas as pd
         if not len(frames):
             return meta.copy()
-        table = pd.concat(list(frames))
-        table = table.astype({name: dtype for name, dtype in meta.dtypes.items() if name != meta.geometry.name})
+        dtypes = {name: dtype for name, dtype in meta.dtypes.items() if name != meta.geometry.name}
+        frames = list(frames)
+        for name in [name for name, dtype in dtypes.items() if isinstance(dtype, pd.CategoricalDtype)]:
+            frames = BatchFrame._join_categories(frames, name)
+            del dtypes[name]
+        table = pd.concat(frames).astype(dtypes)
         if table.crs is None:
             table = table.set_crs(meta.crs)
         return table
@@ -84,12 +134,12 @@ class BatchFrame(tuple):
         Adopted from BatchCore.compute: the model's bursts and the lazy parts are persisted in ONE dask.persist call, so the
         tasks they share run once; the progress is shown as for a Batch; the model keeps its data in the worker memory,
         rechunked to its input chunks; the parts are gathered into one geopandas GeoDataFrame. A frame with nothing lazy comes
-        back as it is.
+        back as it is; one without a table computes its model as Batch.compute().
 
         Returns
         -------
         BatchFrame
-            The computed model and the table as a geopandas GeoDataFrame.
+            The computed model and the table as a geopandas GeoDataFrame (None without a table).
 
         Raises
         ------
@@ -104,6 +154,8 @@ class BatchFrame(tuple):
         from .utils_dask import progress_persisted
 
         model = self[0]
+        if self._parts is None:
+            return BatchFrame(model.compute())
         lazy_parts = [part for part in self._parts if dask.is_dask_collection(part)]
         # NOTHING LAZY, NOTHING TO COMPUTE
         if not lazy_parts and not BatchCore._is_lazy_any(model):
@@ -123,7 +175,161 @@ class BatchFrame(tuple):
         model_computed = type(model)({key: BatchCore._persisted(v, all_input_chunks[key]) for key, v in result.items()})
         # Gather the parts, which are on the cluster already
         frames = dask.compute(*persisted_parts) if lazy_parts else persisted_parts
-        return BatchFrame(model_computed, [BatchFrame._concat(frames, self._meta)], self._meta)
+        # one part now, its rows keep their labels
+        return BatchFrame(model_computed, [BatchFrame._concat(frames, self._meta)], self._meta,
+                          divisions=(self._divisions[0], self._divisions[-1]))
+
+    def snapshot(self, store: str | None = None, storage_options: dict[str, str] | None = None,
+                 caption: str | None = 'Snapshotting...', debug: bool = False, overwrite: bool = True) -> BatchFrame:
+        """
+        Save the model and the table to one store and return it opened, lazy.
+
+        The model is written as Batch.snapshot() writes it, the table as GeoParquet files in the store's folder table.parquet,
+        one per part, by the workers. The calculation they share runs once: a lazy frame with a table is held in the worker
+        memory while it is written. Stack().snapshot(store) opens the store later.
+
+        Parameters
+        ----------
+        store : str
+            The path of the store. A store object holds a frame without a table only.
+        storage_options : dict, optional
+            Storage options of a cloud store.
+        caption : str, optional
+            The caption of the progress bar.
+        debug : bool, optional
+            Print debug information. Default False.
+        overwrite : bool, optional
+            True (default) replaces an existing store; False keeps a complete one and returns it opened.
+
+        Returns
+        -------
+        BatchFrame
+            The stored model and table, lazy (the table is None without a table).
+
+        Examples
+        --------
+        >>> model, table = frame.snapshot('fit3d')
+        >>> model, table = Stack().snapshot('fit3d')
+        """
+        import gc
+        import os
+        import dask
+        from . import utils_io
+        from .utils_dask import progress_persisted
+
+        if isinstance(store, os.PathLike):
+            store = os.fspath(store)
+        if self._parts is not None and not isinstance(store, str):
+            raise ValueError('snapshot(): a BatchFrame with a table needs the path of a folder store')
+        if len(self[0]) > 0 and utils_io.write_wanted(store, storage_options, overwrite):
+            model, parts, root_attrs = self[0], self._parts, None
+            if parts is not None:
+                # a table without parts is stored as one empty part, which keeps its columns
+                parts, footprints, divisions = ((parts, self._footprints, self._divisions) if len(parts)
+                                                else ([self._meta], None, (0, 0)))
+                root_attrs = utils_io._table_attrs(len(parts), divisions, footprints)
+                if any(dask.is_dask_collection(part) for part in parts):
+                    # one persist, unoptimized: the shared tasks run once, see compute()
+                    result, parts = dask.persist(dict(model), parts, optimize_graph=False)
+                    progress_persisted((result, parts), desc='Computing BatchFrame...'.ljust(25))
+                    model = type(model)(result)
+                    del result
+            utils_io._save(model, store=store, storage_options=storage_options, caption=caption, debug=debug,
+                           wrapper=BatchFrame, compressors=utils_io._SNAPSHOT_COMPRESSOR, root_attrs=root_attrs)
+            if parts is not None:
+                utils_io._save_table(parts, self._meta, store, storage_options)
+            # release the worker memory before the store is opened
+            del model, parts
+            gc.collect()
+        return utils_io.open(store=store, storage_options=storage_options, n_jobs=-1, debug=debug)
+
+    @staticmethod
+    def _model_to_los(model, wavelength, units):
+        """The model's planes (radians) as line-of-sight displacement: see displacement_los()."""
+        from . import utils_geometry as ug
+
+        out = {}
+        for key, ds in model.items():
+            planes = BatchCore._vars_of(ds)
+            for name, plane in planes.items():
+                if name in ('velocity', 'acceleration', 'seasonal'):
+                    los = ug.phase_to_los(plane, wavelength, units)
+                elif name == 'rmse':
+                    # a magnitude: the minus sign of the LOS scale is undone
+                    los = ug.phase_to_los(-plane, wavelength, units)
+                elif name == 'height':
+                    # a height, positive up: always metres
+                    los = ug.phase_to_los(-plane, wavelength)
+                else:
+                    continue
+                planes[name] = los.astype(plane.dtype)
+            out[key] = BatchCore._form(ds, planes, coords=ds.coords, attrs=ds.attrs)
+        return type(model)(out)
+
+    @staticmethod
+    def _table_to_los(table, wavelength, units):
+        """One part of the table (radians) as line-of-sight displacement: see displacement_los()."""
+        import numpy as np
+        from . import utils_geometry as ug
+        from .utils_export import _tre_name
+
+        columns = {}
+        for name in table.columns:
+            column = table[name]
+            if name in ('velocity', 'acceleration') or _tre_name(name) != name:
+                los = ug.phase_to_los(column, wavelength, units)
+            elif name == 'seasonal_amplitude':
+                los = ug.phase_to_los(-column, wavelength, units)
+            elif name == 'height':
+                los = ug.phase_to_los(-column, wavelength)
+            elif name == 'seasonal_phase':
+                # the minus sign turns the annual maximum into a minimum: half a year
+                los = np.mod(column.astype(np.float64) + np.pi, 2 * np.pi)
+            else:
+                continue
+            columns[name] = los.astype(column.dtype)
+        return table.assign(**columns)
+
+    def displacement_los(self, transform, units: str = 'm') -> BatchFrame:
+        """
+        Convert the model and the table from phase to line-of-sight displacement, positive toward the satellite.
+
+        The input is in radians in the model's sign (positive away from the satellite). Velocity, acceleration, the seasonal
+        term and the table's dates change sign and are in units; `rmse` and `seasonal_amplitude` are magnitudes in units;
+        `seasonal_phase` (radians) moves by half a year; `height` is always in metres, positive up. Everything else is
+        unchanged. A lazy frame stays lazy.
+
+        Parameters
+        ----------
+        transform : Batch or Stack
+            The Stack or its transform() Batch, providing radar_wavelength.
+        units : str, optional
+            'm' (default) for meters or 'mm' for millimeters; the rates are per year.
+
+        Returns
+        -------
+        BatchFrame
+            The converted model and table.
+
+        Examples
+        --------
+        >>> model, table = frame.displacement_los(stack, units='mm')
+        """
+        import dask
+        import numpy as np
+        from . import utils_geometry as ug
+        from .Batch import Batch
+
+        wavelength = Batch._radar_wavelength(transform)
+        # wrong units raise here, not on a worker
+        ug.phase_to_los(np.zeros(0), wavelength, units)
+        model = BatchFrame._model_to_los(self[0], wavelength, units)
+        if self._parts is None:
+            return BatchFrame(model)
+        table_to_los = dask.delayed(BatchFrame._table_to_los, pure=True)
+        parts = [(table_to_los if dask.is_dask_collection(part) else BatchFrame._table_to_los)(part, wavelength, units)
+                 for part in self._parts]
+        return BatchFrame(model, parts, self._meta, self._footprints, self._divisions)
 
     def to_geopackage(self, filename: str, crs: str | int | None = 4326, layer: str | None = None,
                       overwrite: bool = True) -> None:
@@ -131,7 +337,8 @@ class BatchFrame(tuple):
         Write the table to a GeoPackage as ONE layer, with the TRE column names.
 
         The columns named by an ISO date become d + YYYYMMDD (2018-10-17 becomes d20181017); the other columns keep their
-        names. The points are reprojected to crs. A lazy frame computes its parts only, never the model.
+        names. The points are reprojected to crs. A lazy frame computes its parts only, never the model. A frame without a table
+        writes its model by Batch.to_geopackage(), one layer per burst.
 
         Parameters
         ----------
@@ -140,7 +347,7 @@ class BatchFrame(tuple):
         crs : str | int | None, optional
             The CRS of the written points. Default 4326; None keeps the table's own CRS.
         layer : str, optional
-            The layer name. Default: the file's stem.
+            The layer name. Default: the file's stem. Only for a frame with a table.
         overwrite : bool, optional
             Replace an existing file. Default True. When False a new layer is added to the file, and an existing layer of the
             same name gets the rows appended.
@@ -157,6 +364,12 @@ class BatchFrame(tuple):
         import dask
         from . import utils_export
 
+        if self._parts is None:
+            if layer is not None:
+                raise ValueError('to_geopackage(): layer needs a table; a model has one layer per burst')
+            # decimals: a velocity in metres a year keeps its micrometres
+            self[0].to_geopackage(filename, crs=crs, overwrite=overwrite, decimals=6)
+            return
         if any(dask.is_dask_collection(part) for part in self._parts):
             table = BatchFrame._concat(dask.compute(*self._parts), self._meta)
         else:

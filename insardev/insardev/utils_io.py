@@ -21,6 +21,9 @@ zarr.config.set({'array.write_empty_chunks': True})
 # TensorStore handles concurrent writes safely via its own locking.
 # Imported lazily inside _TensorStoreTarget._open() to avoid hard dependency at load time.
 import numpy as np
+# geopandas is loaded with the package, never inside a function: the table functions run in dask tasks, and when a task makes the first import of a
+# worker while another thread unpickles a GeoDataFrame, one of the two gets a partially initialized module (ImportError).
+import geopandas as gpd
 
 # the group attribute save() writes the data variable order in, and open() reads and removes
 _DATA_VARS_ATTR = '__data_vars__'
@@ -28,6 +31,12 @@ _DATA_VARS_ATTR = '__data_vars__'
 # the reserved variable attribute save() writes the names of the datetime64 and timedelta64 attributes under, each with its
 # dtype ('datetime64[ns]' or 'timedelta64[ns]'); open() restores them from their int64 nanoseconds and removes it
 _TIME_ATTRS = '__time_attrs__'
+
+# the root attributes of a stored BatchFrame with a table: the number of the table's parts, the divisions of its index, and
+# the footprints of the parts
+_TABLE_ATTR = '__table__'
+_DIVISIONS_ATTR = '__divisions__'
+_FOOTPRINTS_ATTR = '__footprints__'
 
 
 def _json_attrs(attrs):
@@ -207,15 +216,24 @@ def write_wanted(store, storage_options: dict[str, str] | None = None, overwrite
     """
     True when snapshot() writes the store, False when it keeps the complete store it finds.
 
-    overwrite=True always writes. overwrite=False keeps a complete store: one whose consolidated metadata exists and opens.
-    A store without readable consolidated metadata (incomplete, broken, not zarr) is written, and a NOTE line is printed for
-    an existing path, since the store is replaced.
+    overwrite=True always writes. overwrite=False keeps a complete store: one whose consolidated metadata exists and opens,
+    with every part of its table when it holds a BatchFrame with a table. An incomplete store (no readable consolidated
+    metadata, a missing part, not zarr) is written, and a NOTE line is printed for an existing path, since the store is
+    replaced.
     """
     if overwrite:
         return True
     import os
-    if _consolidated_root(store, storage_options) is not None:
-        return False
+    root = _consolidated_root(store, storage_options)
+    if root is not None:
+        n_parts = root.attrs.get(_TABLE_ATTR)
+        if n_parts is None or _table_folder(store) is None:
+            return False
+        found = _table_found(store, n_parts, storage_options)
+        if found == n_parts:
+            return False
+        print(f'NOTE: {store!r} holds {found} of {n_parts} parts of its table, overwriting it', flush=True)
+        return True
     if isinstance(store, str) and os.path.exists(store):
         print(f'NOTE: {store!r} has no readable consolidated metadata (incomplete or not zarr), overwriting it', flush=True)
     return True
@@ -229,6 +247,108 @@ def _consolidated_root(store, storage_options: dict[str, str] | None = None):
         # no consolidated record, a record that does not parse (ValueError), or no store at all. Any other error (a permission, a
         # connection of a remote store) propagates: a complete store is never overwritten because a read failed.
         return None
+
+def _table_folder(store):
+    """The folder of the table inside a store given by its path; None for a store object, which has no folder."""
+    import os
+    if not isinstance(store, (str, os.PathLike)):
+        return None
+    path = os.fspath(store)
+    # absolute here: a relative path is the caller's, a worker has another current directory
+    return (path.rstrip('/') if '://' in path else os.path.abspath(path)) + '/table.parquet'
+
+def _table_part_name(i):
+    return f'part.{i}.parquet'
+
+def _table_found(store, n_parts, storage_options=None):
+    """How many of the table's n_parts files the store holds."""
+    import fsspec
+    fs, folder = fsspec.core.url_to_fs(_table_folder(store), **(storage_options or {}))
+    fs.invalidate_cache()
+    try:
+        names = {str(path).rstrip('/').rsplit('/', 1)[-1] for path in fs.ls(folder, detail=False)}
+    except FileNotFoundError:
+        return 0
+    return sum(_table_part_name(i) in names for i in range(n_parts))
+
+def _table_attrs(n_parts, divisions, footprints=None):
+    """The root attributes of a store with a table of n_parts parts; divisions are those of its index, footprints is a
+    GeoSeries (one per part) or None."""
+    attrs = {_TABLE_ATTR: n_parts, _DIVISIONS_ATTR: list(divisions)}
+    if footprints is not None:
+        attrs[_FOOTPRINTS_ATTR] = {'wkb': footprints.to_wkb(hex=True).tolist(),
+                                   'crs': None if footprints.crs is None else footprints.crs.to_wkt()}
+    return attrs
+
+def _write_table_part(part, meta, folder, i, storage_options=None):
+    """Write one part of the table, a GeoDataFrame, with the dtypes and the CRS of meta. The file gets its name when it is
+    complete."""
+    import fsspec
+    from .BatchFrame import BatchFrame
+    fs, folder = fsspec.core.url_to_fs(folder, **(storage_options or {}))
+    path = f'{folder}/{_table_part_name(i)}'
+    with fs.open(path + '.tmp', 'wb') as f:
+        BatchFrame._concat([part], meta).to_parquet(f)
+    fs.mv(path + '.tmp', path)
+
+def _save_table(parts, meta, store, storage_options=None):
+    """Write the table's parts as GeoParquet files into the folder of a saved store: the delayed parts on the workers that
+    hold them, the computed ones here."""
+    import dask
+    import fsspec
+    folder = _table_folder(store)
+    fs, path = fsspec.core.url_to_fs(folder, **(storage_options or {}))
+    fs.makedirs(path, exist_ok=True)
+    write = dask.delayed(_write_table_part, pure=False)
+    dask.compute(*[(write if dask.is_dask_collection(part) else _write_table_part)(part, meta, folder, i, storage_options)
+                   for i, part in enumerate(parts)])
+
+def _read_table_part(folder, i, storage_options=None, empty=False):
+    """One part of a stored table, a GeoDataFrame; empty=True reads the file's schema only and returns no rows."""
+    import io
+    import fsspec
+    import pandas as pd
+    import pyarrow.parquet as pq
+    fs, folder = fsspec.core.url_to_fs(folder, **(storage_options or {}))
+    with fs.open(f'{folder}/{_table_part_name(i)}', 'rb') as f:
+        schema = pq.read_schema(f)
+        if empty:
+            source = io.BytesIO()
+            pq.write_table(schema.empty_table(), source)
+        else:
+            source = f
+        source.seek(0)
+        part = gpd.read_parquet(source)
+    # a text column of object dtype comes back as str, a category column without categories as object; the schema keeps their
+    # dtypes (a geometry is object there too)
+    columns = schema.pandas_metadata['columns']
+    dtypes = {c['name']: object for c in columns
+              if c['numpy_type'] == 'object' and isinstance(part.dtypes.get(c['name']), pd.StringDtype)}
+    dtypes.update({c['name']: 'category' for c in columns if c['pandas_type'] == 'categorical'})
+    return part.astype(dtypes)
+
+def _open_table(store, attrs, storage_options=None):
+    """The lazy (parts, meta, footprints, divisions) of a stored BatchFrame from the store's root attributes, each None without
+    a table. Only the schema of the first part is read here."""
+    import dask
+    n_parts = attrs.get(_TABLE_ATTR)
+    if n_parts is None:
+        return None, None, None, None
+    folder = _table_folder(store)
+    if folder is None:
+        raise ValueError('open: a BatchFrame with a table opens from a folder store only')
+    found = _table_found(store, n_parts, storage_options)
+    if found != n_parts:
+        raise ValueError(f'open: the store is incomplete, {found} of {n_parts} parts of its table; save it again')
+    meta = _read_table_part(folder, 0, storage_options, empty=True)
+    # keys of their own for every open (pure=False): a key made of the path would be the same after the store is overwritten,
+    # and the scheduler would serve the old part while something holds it
+    read = dask.delayed(_read_table_part, pure=False)
+    parts = [read(folder, i, storage_options) for i in range(n_parts)]
+    footprints = attrs.get(_FOOTPRINTS_ATTR)
+    if footprints is not None:
+        footprints = gpd.GeoSeries.from_wkb(footprints['wkb'], crs=footprints['crs'])
+    return parts, meta, footprints, tuple(attrs[_DIVISIONS_ATTR])
 
 def snapshot(*args, store: str | None = None, storage_options: dict[str, str] | None = None,
                 caption: str | None = 'Snapshotting...',
@@ -312,9 +432,10 @@ def save(*args, store, storage_options: dict[str, str] | None = None,
 def _save(*args, store, storage_options: dict[str, str] | None = None,
             caption: str | None = 'Saving...', debug=False,
             class_names: list[str] | None = None, wrapper: type | None = None,
-            compressors='auto'):
+            compressors='auto', root_attrs: dict | None = None):
     """The body of save() and of snapshot()'s write: `compressors` is zarr's argument of create_array, 'auto' (zarr's
-    default, zstd level 0) for save() and _SNAPSHOT_COMPRESSOR (zstd level -1) for a snapshot."""
+    default, zstd level 0) for save() and _SNAPSHOT_COMPRESSOR (zstd level -1) for a snapshot; `root_attrs` are written with
+    the other root attributes, before any data."""
     import warnings
     import xarray as xr
     import dask
@@ -364,6 +485,8 @@ def _save(*args, store, storage_options: dict[str, str] | None = None,
     ]
     if wrapper is not None:
         root.attrs['__wrapper__'] = wrapper.__name__
+    if root_attrs:
+        root.attrs.update(root_attrs)
 
     # Group datasets by burst (keeping interleaved pairs together for shared computation)
     burst_groups = {}  # burst_id -> [(grp, ds), ...]
@@ -618,6 +741,8 @@ def open(store: str, storage_options: dict[str, str] | None = None,
         Path to the store (directory) or a Zarr storage object.
     storage_options : dict[str, str], optional
         Storage options for the store.
+    caption : str, optional
+        Caption for the progress bar. Default is 'Opening...'.
     n_jobs : int, optional
         Number of parallel jobs to use for opening. Default is -1 (use all available cores).
     debug : bool, optional
@@ -625,7 +750,7 @@ def open(store: str, storage_options: dict[str, str] | None = None,
 
     Returns
     -------
-    Batch or Batches
+    Batch, Batches or BatchFrame
     """
     import os
     import dask
@@ -669,6 +794,8 @@ def open(store: str, storage_options: dict[str, str] | None = None,
             )
         return cls
 
+    # an incomplete table is refused here, before the groups are read
+    parts, meta, footprints, divisions = _open_table(store, dt.attrs, storage_options)
     classes = [_resolve(c) for c in dt.attrs.get('__class__')]
     interleave = len(classes) > 1
 
@@ -796,6 +923,9 @@ def open(store: str, storage_options: dict[str, str] | None = None,
     wrapper_name = dt.attrs.get('__wrapper__')
     if wrapper_name is not None:
         from .Batches import Batches
+        from .BatchFrame import BatchFrame
+        if wrapper_name == BatchFrame.__name__:
+            return BatchFrame(result, parts, meta, footprints, divisions)
         _wrapper_map = {'Batches': Batches}
         wrapper_cls = _wrapper_map.get(wrapper_name.rsplit('.', 1)[-1])
         if wrapper_cls is not None:

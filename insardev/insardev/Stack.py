@@ -1875,7 +1875,7 @@ class Stack:
 
     def snapshot(self, *args, store: str | None = None, storage_options: dict[str, str] | None = None,
                 caption: str | None = None, debug=False, overwrite: bool = True):
-        """Open or save a snapshot: of Batch objects, or of the Stack itself.
+        """Open or save a snapshot: of Batch objects, of one BatchFrame, or of the Stack itself.
 
         With Batch arguments it saves them (a passthrough to Batches.snapshot()). With a store path only it depends on the Stack:
         an EMPTY Stack() opens the existing store; a NON-EMPTY Stack saves ITSELF to the store, replacing what the store holds
@@ -1884,8 +1884,8 @@ class Stack:
 
         Parameters
         ----------
-        *args : BatchCore or str
-            Batch objects to save, or store path string.
+        *args : BatchCore, BatchFrame or str
+            Batch objects or one BatchFrame to save, or store path string.
         store : str, optional
             Path to the Zarr store (alternative to first positional arg).
         storage_options : dict, optional
@@ -1899,7 +1899,7 @@ class Stack:
 
         Returns
         -------
-        Batches or tuple
+        Batches, BatchFrame or tuple
             Opened or saved Batch objects.
 
         Examples
@@ -1911,8 +1911,11 @@ class Stack:
         >>> stack = stack.snapshot('stack_snapshot')
         >>> # Save batches
         >>> mintf, mcorr = stack.snapshot(mintf, mcorr, store='mintf_corr')
+        >>> # Save a BatchFrame
+        >>> model, table = stack.snapshot(frame, store='fit3d')
         """
         from .Batches import Batches
+        from .BatchFrame import BatchFrame
         from . import utils_io
 
         # Handle case where first arg is store path
@@ -1930,6 +1933,13 @@ class Stack:
                                caption=caption or 'Snapshotting...', debug=debug, compressors=utils_io._SNAPSHOT_COMPRESSOR)
             return utils_io.open(store=store, storage_options=storage_options,
                                 n_jobs=-1, debug=debug)
+
+        # Save mode - one BatchFrame
+        if any(isinstance(arg, BatchFrame) for arg in args):
+            if len(args) > 1:
+                raise ValueError('snapshot(): a BatchFrame is saved alone, one per store')
+            return args[0].snapshot(store=store, storage_options=storage_options, caption=caption or 'Snapshotting...',
+                                    debug=debug, overwrite=overwrite)
 
         # Save mode - args are batches
         return Batches(args).snapshot(store=store, storage_options=storage_options, caption=caption, debug=debug,
@@ -3714,18 +3724,23 @@ class Stack:
         # loop used to be a copy without the grid filter, and raised TypeError on the burst names.
         return Batch.elevation(phase, self)
 
-    def displacement_los(self, phase: Batch, transform: Batch = None) -> Batch:
-        """Compute line-of-sight displacement (meters) from unwrapped phase.
+    def displacement_los(self, phase: Batch, transform: Batch = None, units: str = 'm') -> Batch:
+        """Compute line-of-sight displacement from unwrapped phase, in meters (units='m', the default) or
+        millimeters (units='mm').
 
         Delegates like incidence(): the conversion is a scalar scaling by the
         mission wavelength and needs no radar geometry, so the implementation
         lives on Batch and Stack only supplies the default transform.
+
+        Examples
+        --------
+        >>> disp_mm = stack.displacement_los(unwrapped, units='mm')
         """
         self._unwrapped_phase(phase, 'displacement_los')
         # Batch.displacement_los() has no None default: resolve it here.
         if transform is None:
             transform = self.transform()
-        return phase.displacement_los(transform)
+        return phase.displacement_los(transform, units)
 
     @staticmethod
     def _unwrapped_phase(phase, what):
