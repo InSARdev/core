@@ -754,9 +754,8 @@ _ALOS2_LINE_BLOCK = 512
 _MIN_CROP_PIXELS = 512
 # The largest block of ALOS-2 image records read and written at once (64 MiB), below the proxy's 128 MB per range
 _ALOS2_BLOCK_BYTES = 64 * 1024 * 1024
-# The parallel ALOS-1 products and ALOS-2 granules for n_jobs=None, each read by one reader (one block after another):
-# 4, as NISAR's; capped at two per CPU (HTTP.download_jobs)
-_ALOS_JOBS = 4
+# The default n_jobs of every ASF download (n_jobs=None), capped at two per CPU by HTTP.download_jobs
+_ASF_JOBS = 8
 # The ALOS-2 ScanSAR subswath footprints in the catalog polygon of a scene (ASF.search: the catalog holds one polygon per
 # scene, none per subswath), measured against JAXA's line coordinates of 23 right- and 18 left-looking scenes. Lengths in
 # km, in the tangent plane at the scene centre.
@@ -1503,6 +1502,40 @@ class ASF(progressbar_joblib):
         return os.path.join(basedir, name, f"AL2_{name}_{info['date']}{suffix}")
 
     @staticmethod
+    def _remove_empty_folder(basedir, folder):
+        """
+        Remove the folder of an ALOS-1 product or ALOS-2 subswath that failed, when it holds nothing: only a folder
+        directly inside basedir (checked on the absolute paths), and only when empty (os.rmdir). A folder elsewhere,
+        a missing one and one that holds a file stay.
+
+        Parameters
+        ----------
+        basedir : str
+            The download folder.
+        folder : str
+            The folder of the product (ASF._alos1_path) or subswath (ASF._alos2_path).
+
+        Returns
+        -------
+        bool
+            Whether the folder was removed.
+
+        Examples
+        --------
+        >>> ASF._remove_empty_folder('data', 'other/086_1150_F2')
+        False
+        """
+        import os
+        if os.path.dirname(os.path.abspath(folder)) != os.path.abspath(basedir):
+            return False
+        try:
+            os.rmdir(folder)
+        except OSError:
+            # missing, or holds a file
+            return False
+        return True
+
+    @staticmethod
     def _alos2_pols(polarizations, info):
         """
         The polarizations of an ALOS-2 subswath to download: its product has HH and HV (HH+HV) or HH (HH); the
@@ -1843,15 +1876,28 @@ class ASF(progressbar_joblib):
         slice, before the first echo packet, which the focusing needs for the instrument's internal delay of the
         datatake) and that slice's manifest.safe are stored raw: <basedir>/datatake/measurement/<S1x>_<DTID>_<POL>.dat
         and datatake/annotation/<S1x>_<DTID>_<POL>.safe (utils_S1.raw_datatake_path, utils_S1.raw_preamble; the first
-        slice found by utils_S1.raw_first_slices). The catalog entries of the RAW bursts (their RAW products, burst
-        folders and first slices, utils_S1.raw_catalog) are looked up before the download of any mission starts, as for
-        ALOS-1, so a refused burst leaves nothing of the call written. The Earthdata account is optional, as for ALOS-1:
+        slice found by utils_S1.raw_first_slices). The download runs in three stages (utils_S1.download_raw), each
+        under its own bar, the jobs of a stage in parallel: 1. 'Searching ASF RAW Bursts' (counting the IDs): the
+        catalog entries of the RAW bursts (their RAW products, burst folders and datatakes), looked up by burst ID (the
+        table of ASF.search(..., processingLevel='RAW') gives its column sceneName, as for every mission), one job per
+        group of IDs of one RAW product (utils_S1.raw_catalog: a RAW search and a burst search); a burst the catalog
+        refuses is that burst's failure, as below; 2. 'S1 RAW datatakes' (counting the datatakes): one job per datatake
+        whose preambles are not stored, ONE search of its first slice, then its preambles read from that slice; 3. 'S1
+        RAW bursts' (counting the bursts): one job per RAW product. A burst is stored only together with the
+        calibration preamble of its datatake (and, for a cross-pol, the co-pol's; utils_S1.raw_exists): a download
+        stopped after stage 2 keeps the preambles, and the next one reads only the bursts. A burst whose preamble is
+        not stored (its datatake has no first slice in the catalog or its search fails, the first slice lacks the
+        polarization or holds no preamble, a read fails) is not read, one line per datatake
+        'WARNING: the calibration preamble of datatake <key> is not stored (...): <n> burst(s) of the datatake are not
+        stored.', and it is counted in the line below. The Earthdata account is optional, as for ALOS-1:
         with one, ASF(username, password), the RAW product's ZIP is read by byte ranges directly from ASF; without one,
         ASF(), through the cache proxy s1raw-cache-asf.insar.dev. A burst that fails (its echo run refused by
-        utils_S1.raw_select, or another error of it) or a product that fails (a read that fails after its attempts, a
-        refusal of the product) is not stored and raises nothing, as a Sentinel-1 burst: 'WARNING: <ID> is not stored:
-        <error>.' for each of its IDs, the other bursts of the call stored, then one line 'WARNING: <k> of <m> bursts
-        are not stored: <IDs>. The next download fetches them.' (m the IDs read: with an orbit, not skipped as stored).
+        utils_S1.raw_select, or another error of it) or a product that fails (a read that fails after its attempts,
+        a refusal of the product, a refusal or a failed search of its catalog lookup in stage 1) is not stored and
+        raises nothing, as a Sentinel-1 burst: 'WARNING: <ID> is not stored: <error>.' for each of its IDs, the
+        other bursts of the call stored, then one line 'WARNING: <k> of <m> bursts are not stored: <IDs>. The next
+        download fetches them.' (m the IDs read: with an orbit, not skipped as stored, not read for a preamble not
+        stored, or refused by the catalog lookup).
 
         A NISAR raw (L0B RRSD) frame is named `<RSLC fileID>-RRSD`, as the column sceneName of ASF.search(...,
         processingLevel='RRSD') gives it:
@@ -1899,6 +1945,13 @@ class ASF(progressbar_joblib):
         (and _HV.img) and AL2_086_1150_F2_20250512.led. The image files keep the line records (prefix and samples) of
         the source unchanged, with the line counts of the file descriptor and the record sequence numbers set for the
         crop; the leader file is the source's.
+
+        ALOS-1 and ALOS-2 show one bar each, 'Downloading ALOS-1' counting the products and 'Downloading ALOS-2'
+        counting the granules, opened before the first read. An ALOS-1 product or ALOS-2 granule that fails after the
+        attempts of its reads (an origin's 404 included) or on a format error of its files is not stored and raises
+        nothing: 'WARNING: <fileID> is not stored: <error>.', the others stored, then one line 'WARNING: <k> of <m>
+        products (granules) are not stored: <fileIDs>. The next download fetches them.', and its own folder removed when
+        it holds nothing (ASF._download_alos1, ASF._download_alos2). The input checks raise before any download.
 
         Sentinel-1 bursts of subswaths IW1 and IW3 also get the annotation of the IW2 product of the scene, from the
         burst manifest, in the burst folder as annotation/<name>.xml, where <name> is the burst name with the subswath
@@ -1988,8 +2041,8 @@ class ASF(progressbar_joblib):
         n_jobs : int or None, optional
             Parallel download jobs, at most two per CPU this process may use (a larger number is capped, with a
             note). Negative values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises ValueError.
-            None uses mission-specific defaults (S1: 8, NISAR: 4, ALOS-1, ALOS-2 and S1 RAW: 4). The subswaths of one
-            ALOS-2 granule are read one after another, as are the bursts of one S1 RAW product.
+            None uses 8 for every mission, capped at two per CPU. The subswaths of one ALOS-2 granule are read one
+            after another, as are the bursts of one S1 RAW product.
         joblib_backend : str, optional
             Backend for parallel processing. Default 'loky' (multiprocessing, faster on Colab).
         skip_exist : bool, optional
@@ -2109,7 +2162,7 @@ class ASF(progressbar_joblib):
         """
         import pandas as pd
         from .HTTP import attempts
-        from .utils_S1 import polarizations, raw_parse, raw_exists, raw_catalog, download_raw
+        from .utils_S1 import polarizations, raw_parse, raw_exists, download_raw
         from . import utils_nisar
 
         # _store (private, used by ASF.upload): a directory that receives every answer of the requests below under its
@@ -2265,8 +2318,6 @@ class ASF(progressbar_joblib):
         # the catalog entries of the ALOS-1 products that will be downloaded, before the download of any mission: a
         # product missing from the catalog raises with nothing of the call written
         alos1_catalog = self._alos1_catalog(alos1_needed, retries, timeout_second) if alos1_needed else None
-        # the same for the Sentinel-1 RAW bursts: their RAW products and burst folders
-        s1raw_catalog = raw_catalog(s1raw_needed, retries, timeout_second) if s1raw_needed else None
         # and for the NISAR raw (RRSD) frames: their RSLC frames and RRSD granules
         nisarraw_catalog = (utils_nisar.raw_catalog(nisarraw_needed, retries, timeout_second)
                             if nisarraw_needed else None)
@@ -2316,7 +2367,7 @@ class ASF(progressbar_joblib):
         # Download Sentinel-1 RAW bursts: the echo run of each burst and polarization, from its RAW product
         if s1raw_needed:
             df = download_raw(self, basedir, s1raw_needed, n_jobs, skip_exist, retries, timeout_second, min_rate,
-                              min_rate_window, debug, s1raw_catalog, origin=origin,
+                              min_rate_window, debug, origin=origin,
                               joblib_backend=joblib_backend, store=_store, compress=compress)
             if df is not None:
                 results.append(df)
@@ -2422,7 +2473,7 @@ class ASF(progressbar_joblib):
         n_jobs : int or None
             Parallel burst downloads (joblib), at most two per CPU this process may use (a larger number is capped,
             with a note). Negative values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises ValueError.
-            None gives the Sentinel-1 default of 8.
+            None uses 8 for every mission, capped at two per CPU.
         joblib_backend : str
             Backend of the parallel burst downloads; replaced by 'sequential' when debug is True.
         skip_exist : bool
@@ -2479,9 +2530,8 @@ class ASF(progressbar_joblib):
         pandas.DataFrame or None
             The bursts stored by this call (column 'burst'), or None when none is.
         """
-        # S1-specific default: 8 parallel jobs
         if n_jobs is None:
-            n_jobs = 8
+            n_jobs = _ASF_JOBS
 
         import rioxarray as rio
         from tifffile import TiffFile
@@ -2560,15 +2610,35 @@ class ASF(progressbar_joblib):
                 f.write(data)
             os.replace(path + '.tmp', path)
 
-        def inflated(parts, what):
-            # the decoded bytes of a gzip member read in parts (HTTP._inflate: a gzip error, also a wrong CRC or length in
+        def store_file(path, source):
+            # the answer held in the file source stored as store_answer() stores it, the same bytes under the same name:
+            # compressed from the file in pieces to <key>.gz.tmp and renamed to <key>.gz, or the plain file renamed to <key>
+            if compress:
+                import gzip
+                import shutil
+                with open(source, 'rb') as src, open(path + '.gz.tmp', 'wb') as f:
+                    with gzip.GzipFile(filename='', mode='wb', compresslevel=6, fileobj=f, mtime=0) as packed:
+                        shutil.copyfileobj(src, packed, 1 << 20)
+                os.replace(path + '.gz.tmp', path + '.gz')
+                return
+            os.replace(source, path)
+
+        def decoded(parts, what):
+            # the decoded pieces of a gzip member read in parts (HTTP._inflate: a gzip error, also a wrong CRC or length in
             # its trailer, or data after the member raises IOError); a member cut before its end raises IOError
-            decoder, body = zlib.decompressobj(wbits=31), bytearray()
+            decoder, size = zlib.decompressobj(wbits=31), 0
             for part in parts:
                 for piece in _inflate(decoder, part, what):
-                    body += piece
+                    size += len(piece)
+                    yield piece
             if not decoder.eof:
-                raise IOError(f'{what}: the gzip member is cut after {len(body)} decoded bytes')
+                raise IOError(f'{what}: the gzip member is cut after {size} decoded bytes')
+
+        def inflated(parts, what):
+            # the decoded bytes of a gzip member read in parts (decoded())
+            body = bytearray()
+            for piece in decoded(parts, what):
+                body += piece
             return bytes(body)
 
         def requested(session, url):
@@ -2587,6 +2657,30 @@ class ASF(progressbar_joblib):
             with send(session.get, url + '.gz', stream=True, timeout=(10, 300),
                       headers={'Accept-Encoding': 'identity'}) as response:
                 return inflated(iter_body(response, min_rate, min_rate_window), f'download of {url}.gz'), response
+
+        def fetched(session, url, part):
+            # the response of the requested() request of a burst TIFF, its body written to the file part as it arrives
+            # (an existing part is overwritten), so that the TIFF is never held in memory; the .gz answer is decoded as it
+            # arrives (a cut member raises IOError). A transfer slower than min_rate is cut (HTTP.iter_body) and retried
+            if not compress or store is not None:
+                extra = {'headers': {'Accept-Encoding': 'gzip'}} if origin is not None else {}
+                asked, gz = url, None
+            else:
+                extra = {'headers': {'Accept-Encoding': 'identity'}}
+                asked, gz = url + '.gz', f'download of {url}.gz'
+            with send(session.get, asked, stream=True, timeout=(10, 300), **extra) as response, open(part, 'wb') as f:
+                body = iter_body(response, min_rate, min_rate_window)
+                for piece in (body if gz is None else decoded(body, gz)):
+                    f.write(piece)
+            return response
+
+        def tiff_part(properties):
+            # the temporary file of a burst's TIFF while it is downloaded, checked and stored: <burst>.tiff.part in the
+            # burst's measurement folder, or <key>.part beside the stored answer of an upload
+            if store is not None:
+                return store_path(properties['url']) + '.part'
+            return os.path.join(basedir, properties['burst']['fullBurstID'], 'measurement',
+                                f"{properties['fileID']}.tiff.part")
 
         def download_burst(result, basedir, session, orbit):
             properties = result.geojson()['properties']
@@ -2771,7 +2865,7 @@ class ASF(progressbar_joblib):
                     return
 
             # download tif if needed
-            tiff_bytes = None
+            part = None
             if store is None and measurement_exists():
                 # validate existing file dimensions
                 actual_lines, actual_samples = slc_shape(tif_file)
@@ -2780,43 +2874,48 @@ class ASF(progressbar_joblib):
                                   f'got {actual_lines}x{actual_samples}, expected {lines_per_burst}x{samples_per_burst}. '
                                   f'Delete the corrupted file and re-download.')
             else:
-                # Download and validate TIFF entirely in memory before writing to disk
-                import io
-
-                # Download TIFF fully into memory; a transfer slower than min_rate is cut (HTTP.read_body) and retried
+                # Download the TIFF to its temporary file as it arrives (fetched()) and validate it there before
+                # anything is stored; the file is removed when the burst ends (download_burst_with_retry), a transfer
+                # slower than min_rate is cut (HTTP.iter_body) and retried
+                part = tiff_part(properties)
+                os.makedirs(os.path.dirname(part), exist_ok=True)
                 tiff_url = get_burst_url(properties['url'])
-                tiff_bytes, response = requested(session, tiff_url)
+                response = fetched(session, tiff_url, part)
+                tiff_size = os.path.getsize(part)
                 cache_status = response.headers.get('x-cache', 'N/A')
                 original_size = int(response.headers.get('X-Original-Size', 0))
                 if debug:
-                    size_mb = len(tiff_bytes) / 1024 / 1024
+                    size_mb = tiff_size / 1024 / 1024
                     print(f'  TIFF {cache_status:4} {size_mb:5.1f}MB {burst}')
-                if len(tiff_bytes) == 0:
+                if tiff_size == 0:
                     raise Exception(f'ERROR: Downloaded TIFF is empty: {tiff_url}')
 
                 # Early truncation check using expected size from server or ASF metadata
                 expected_size = original_size or int(properties['bytes'])
-                if expected_size > 0 and len(tiff_bytes) < expected_size:
-                    pct = 100 * len(tiff_bytes) / expected_size
+                if expected_size > 0 and tiff_size < expected_size:
+                    pct = 100 * tiff_size / expected_size
                     raise Exception(f'ERROR: Downloaded TIFF truncated for {burst}: '
-                                  f'got {len(tiff_bytes)} bytes ({pct:.0f}%) of {expected_size} expected '
+                                  f'got {tiff_size} bytes ({pct:.0f}%) of {expected_size} expected '
                                   f'(cache: {cache_status}). '
                                   f'The cache proxy may have timed out fetching from upstream.')
 
                 # Check if server returned JSON error instead of TIFF
                 # TIFF magic bytes: II*\x00 (little-endian) or MM\x00* (big-endian)
-                if tiff_bytes[:2] not in (b'II', b'MM'):
+                with open(part, 'rb') as f:
+                    head = f.read(100)
+                if head[:2] not in (b'II', b'MM'):
                     # Not a TIFF - likely JSON error from server
                     try:
                         import json
-                        error_json = json.loads(tiff_bytes.decode('utf-8', errors='replace'))
+                        with open(part, 'rb') as f:
+                            error_json = json.loads(f.read().decode('utf-8', errors='replace'))
                         error_msg = error_json.get('message', error_json.get('error', str(error_json)))
                         raise Exception(f'ERROR: ASF server returned error instead of TIFF for {burst}: {error_msg}')
                     except json.JSONDecodeError:
-                        raise Exception(f'ERROR: ASF server returned invalid response for {burst}: {tiff_bytes[:100]!r}')
+                        raise Exception(f'ERROR: ASF server returned invalid response for {burst}: {head!r}')
 
-                # Validate TIFF structure, dimensions, and completeness using TiffFile
-                with TiffFile(io.BytesIO(tiff_bytes)) as tif:
+                # Validate TIFF structure, dimensions, and completeness using TiffFile on the file, closed after use
+                with TiffFile(part) as tif:
                     page = tif.pages[0]
                     actual_lines, actual_samples = page.shape
                     if actual_lines != lines_per_burst or actual_samples != samples_per_burst:
@@ -2825,16 +2924,16 @@ class ASF(progressbar_joblib):
                                       f'ASF burst extraction may have failed.')
                     # Verify all strip data fits within the downloaded bytes
                     for offset, bytecount in zip(page.dataoffsets, page.databytecounts):
-                        if offset + bytecount > len(tiff_bytes):
+                        if offset + bytecount > tiff_size:
                             raise Exception(f'ERROR: Downloaded TIFF truncated for {burst}: '
                                           f'strip at offset {offset} needs {bytecount} bytes '
-                                          f'but file is only {len(tiff_bytes)} bytes.')
+                                          f'but file is only {tiff_size} bytes.')
 
                 # TIFF validated - now build XML content in memory before writing anything
 
             if store is not None:
                 # an upload stores the TIFF as it was answered, and builds and writes nothing else
-                store_answer(tiff_store, tiff_bytes)
+                store_file(tiff_store, part)
                 return
 
             # Build XML content in memory (or skip if files exist)
@@ -2844,7 +2943,7 @@ class ASF(progressbar_joblib):
                 # the XMLs of the burst, as every source writes them (utils_S1.burst_xmls); the byteOffset is that of
                 # the measurement stored: the .nc written below, or the existing one. An XML that exists is kept as it is.
                 # The annotation holds the orbit of the burst (utils_eof.set_orbit).
-                byte_offset = PAIRS_TIFF_OFFSET if tiff_bytes is not None else tiff_data_offset(tif_file)
+                byte_offset = PAIRS_TIFF_OFFSET if part is not None else tiff_data_offset(tif_file)
                 parts = side_items()
                 # ESA's processing record of the product, from its SAFE manifest (the <xfdu:XFDU> element in
                 # <burst><manifest>) of the parse above, re-serialised; none when the burst manifest holds none
@@ -2864,9 +2963,9 @@ class ASF(progressbar_joblib):
 
             # All validations passed - write to temp files then atomic rename.
             # This guarantees no partial files on disk if interrupted mid-write.
-            if tiff_bytes is not None:
-                # the burst is stored as compressed NetCDF4, converted and verified in memory
-                write_slc(tiff_bytes, nc_file)
+            if part is not None:
+                # the burst is stored as compressed NetCDF4, converted from its TIFF file and verified
+                write_slc(part, nc_file)
 
             for filepath, content in xml_contents.items():
                 write_file(filepath, content)
@@ -2926,7 +3025,9 @@ class ASF(progressbar_joblib):
         def download_burst_with_retry(result, basedir, session, orbit, retries, timeout_second):
             # retries=0 makes one attempt (HTTP.attempts); a failure that a retry cannot change (HTTP.final) ends the
             # attempts of the burst at once
+            # the temporary TIFF file of the burst is removed when each attempt ends, after a failure too
             burst_id = result.geojson()['properties']['fileID']
+            part = tiff_part(result.geojson()['properties'])
             n = attempts(retries)
             for retry in range(n):
                 try:
@@ -2942,6 +3043,9 @@ class ASF(progressbar_joblib):
                         error = ' '.join(str(e).splitlines())
                         print(f'WARNING: {burst_id} is not stored: {error}.')
                         return False
+                finally:
+                    if os.path.isfile(part):
+                        os.remove(part)
                 time.sleep(timeout_second)
 
         # download bursts
@@ -4170,7 +4274,7 @@ class ASF(progressbar_joblib):
             Without a username (the cache-proxy path) the number of threads of this process that download the blocks and
             small chunks, at most two per CPU (HTTP.download_jobs; negative values follow joblib: -1 all CPUs); 1 or debug
             downloads them sequentially. With a username the granules are downloaded one after another whatever the
-            value. None is set to the NISAR default of 4 first.
+            value. None uses 8 for every mission, capped at two per CPU.
         joblib_backend : str
             Not read by the NISAR download: the cache-proxy path downloads in threads of this process (or sequentially
             for n_jobs 1 or debug), and the credential path starts no joblib pool. Kept for the signature shared with the
@@ -4207,9 +4311,8 @@ class ASF(progressbar_joblib):
             with store each answer stored as <key>.gz, with origin every request asks <path>.gz; the request paths
             planned with 3 bytes kept free for '.gz'. Used with origin or store only (the cache route). Default False.
         """
-        # NISAR-specific default: 4 parallel jobs (optimal for Colab)
         if n_jobs is None:
-            n_jobs = 4
+            n_jobs = _ASF_JOBS
 
         from .utils_files import h5open
         import fsspec
@@ -4592,11 +4695,12 @@ class ASF(progressbar_joblib):
         bbox : tuple or None
             Bounding box (west, south, east, north) in WGS84.
             If provided, only download blocks covering this area.
-        n_jobs : int
+        n_jobs : int or None
             Number of threads of this process that download the blocks and the single chunks of a polarization, at most
             two per CPU this process may use (a larger number is capped, with a note). Negative values follow joblib: -1
-            all CPUs, -2 all but one, and so on; 0 raises ValueError. The blocks are written in their order as they are
-            answered, at most 2 * n_jobs of them submitted and not yet written.
+            all CPUs, -2 all but one, and so on; 0 raises ValueError. None uses 8 for every mission, capped at two per
+            CPU. The blocks are written in their order as they are answered, at most 2 * n_jobs of them submitted and
+            not yet written.
         skip_exist : bool
             Skip the polarizations whose files already exist in basedir.
         retries : int
@@ -4632,9 +4736,8 @@ class ASF(progressbar_joblib):
             as <key>.gz (read as without compress), from an origin every request asks <path>.gz, decoded as it arrives
             (ASF._cache_range and ASF._cache_pieces compress). Default False: the plain answers, the paths of today.
         """
-        # NISAR-specific default: 4 parallel jobs (optimal for Colab)
         if n_jobs is None:
-            n_jobs = 4
+            n_jobs = _ASF_JOBS
 
         from .utils_files import h5open
         import contextlib
@@ -5164,7 +5267,11 @@ class ASF(progressbar_joblib):
             failed attempt is printed ('ERROR: downloading <fileID> bytes <start>..<end> attempt failed (...)'), pbar
             counts every byte once as it arrives, and the query of a URL in the text is removed (_redact: a signed
             URL's query is its signature), also in the error raised; infos the members (zipfile.ZipFile.infolist);
-            data_offset(member) the offset of a member's data, after its local header.
+            data_offset(member) the offset of a member's data, after its local header (read through the reader's 64 KiB
+            blocks); data_offset(member, length) (that offset, the member's first bytes as stored): the local header and
+            the member's bytes after it read in ONE request from the header's offset, 64 KiB plus length bytes cut at the
+            ZIP's end, the bytes after the header that it brought returned, at most the member's compressed size and at
+            least length of them (a local header longer than 64 KiB: the rest read by a second request).
 
         Examples
         --------
@@ -5309,16 +5416,31 @@ class ASF(progressbar_joblib):
                 signed_session.close()
             raise
 
-        def data_offset(member):
-            # the data follows the local header
-            reader.seek(member.header_offset)
-            header = reader.read(30)
+        def data_offset(member, length=None):
+            # the data follows the local header; with length, the member's first bytes read with it in one request
+            if length is None:
+                reader.seek(member.header_offset)
+                header = reader.read(30)
+            else:
+                # from the header's offset, 64 KiB (the local header) plus length, cut at the ZIP's end
+                ahead = read(member.header_offset, min(size, member.header_offset + 65536 + length))
+                header = ahead[:30]
             if header[:4] != b'PK\x03\x04':
                 raise ValueError(f"{label} member {os.path.basename(member.filename)}: no local header at "
                                  f"{member.header_offset}")
             name_length = int.from_bytes(header[26:28], 'little')
             extra_length = int.from_bytes(header[28:30], 'little')
-            return member.header_offset + 30 + name_length + extra_length
+            offset = member.header_offset + 30 + name_length + extra_length
+            if length is None:
+                return offset
+            # the bytes after the header that the request brought, at most the member's stored bytes; a header longer
+            # than 64 KiB: the rest of the length read by a second request
+            stop = min(offset + member.compress_size, member.header_offset + len(ahead))
+            data = ahead[offset - member.header_offset:max(offset, stop) - member.header_offset]
+            want = min(length, member.compress_size)
+            if len(data) < want:
+                data = data + read(offset + len(data), offset + want)
+            return offset, data
 
         return read, infos, data_offset
 
@@ -5408,6 +5530,17 @@ class ASF(progressbar_joblib):
         when complete). Each byte-range read has its own attempts: a failed block is read again, not the whole file.
         The catalog search for the size of each granule is the public one in both cases.
 
+        One bar 'Downloading ALOS-2' in this process counts the granules as each one ends, in any order, opened before
+        the first read of any granule (the ZIP directory, the LED and the image heads are read under it); a granule
+        has no bar of its own. A granule that fails (a read that fails after its attempts, a request an origin does not
+        hold (its HTTP 404) included, a format error, a zone check that raises) is not stored and raises nothing:
+        'WARNING: <fileID> is not stored: <error>.', the other granules stored, then one line 'WARNING: <k> of <m>
+        granules are not stored: <fileIDs>. The next download fetches them.', m the granules of the call (a granule
+        failed is listed with its image files written before its failure, each complete; the next download skips them).
+        The folder of each subswath of a failed granule is removed when it holds nothing once every granule has ended
+        (ASF._remove_empty_folder). KeyboardInterrupt raises. The LED of a subswath is stored after its first image
+        file, so that a call stopped before leaves no leader file without an image.
+
         Parameters
         ----------
         basedir : str
@@ -5425,15 +5558,15 @@ class ASF(progressbar_joblib):
             taken in the UTM zone of the bbox centre; the transform takes the zone of the centroid of the stored
             footprint, so the prefixes of the window's first and last lines are read (JAXA's lon/lat of their first,
             mid and last pixel) and, when their span reaches another UTM zone or hemisphere, the window is computed
-            again over the grids of all those zones (once; a zone still outside raises RuntimeError): ASF._crop_window,
-            zero Doppler. A subswath the bbox does not reach gets a WARNING and nothing is stored. A subswath that
+            again over the grids of all those zones (once; a zone still outside raises RuntimeError, and the granule is
+            not stored, as above): ASF._crop_window, zero Doppler. A subswath the bbox does not reach gets a WARNING and nothing is stored. A subswath that
             holds less than _MIN_CROP_PIXELS (512) lines or range samples of the bbox (utils_envisat.bbox_extent of the
             bbox, clipped to the image) gets a WARNING naming both counts and nothing is stored (the window's records
             are not read, no folder). None stores the whole subswath.
         n_jobs : int or None
-            Parallel granule downloads, at most two per CPU this process may use (HTTP.download_jobs); None uses 4
-            (_ALOS_JOBS); 1 or debug=True downloads them one after another in this process. Each granule, with its
-            subswaths, is read by one reader, one block after another.
+            Parallel granule downloads (HTTP.download_jobs). None uses 8 for every mission, capped at two per CPU;
+            1 or debug=True downloads them one after another in this process. Each granule, with its subswaths, is
+            read by one reader, one block after another.
         skip_exist : bool
             True skips the image files that exist; False downloads them again.
         retries : int
@@ -5466,8 +5599,8 @@ class ASF(progressbar_joblib):
         Returns
         -------
         pandas.DataFrame or None
-            The column 'file': the names of the image files written (with store: whose answers are stored), or None
-            when none is.
+            The column 'file': the names of the image files written (with store: whose answers are stored), those of a
+            failed granule written before its failure included, or None when none is.
 
         Examples
         --------
@@ -5503,13 +5636,14 @@ class ASF(progressbar_joblib):
         if missing:
             raise ValueError(f"Granules not found in ASF: {missing}")
 
-        def download_granule(fileID, subswaths, written, position=None):
+        def download_granule(fileID, subswaths, written, folders):
             """One granule, with no retry of its own: every network operation of a granule is a byte-range read
             with its own attempts (the ZIP directory, the LED, the image heads, the blocks; the login session does
             not raise, _ASFSession.auth_with_creds falls back to basic auth), so a granule-level retry would only
             repeat a read that has used its attempts. A read that fails after its attempts raises (write_crop
-            removes its .tmp). The names of the image files written are appended to written; position is the line
-            of the subswaths' byte bars (None: no position)."""
+            removes its .tmp; granule_files reports it). The names of the image files written are appended to
+            written, the folder of each subswath to be written to folders. No bar of its own: the call's bar counts
+            the granules."""
             url, size = catalog[fileID]
             # the reads with their attempts, the ZIP directory, the members' data (shared with ALOS-1)
             read, infos, data_offset = self._alos_zip(fileID, url, size, 'ALOS-2', retries, timeout_second, min_rate,
@@ -5572,74 +5706,110 @@ class ASF(progressbar_joblib):
 
                 led_path = ASF._alos2_path(basedir, info)
                 if store is None:
-                    os.makedirs(os.path.dirname(led_path), exist_ok=True)
-                    if not exists(led_path):
-                        with open(led_path + '.tmp', 'wb') as f:
-                            f.write(led)
-                        os.replace(led_path + '.tmp', led_path)
+                    # the subswath's folder (granule_files removes it when the granule fails with nothing in it)
+                    folders.append(os.path.dirname(led_path))
 
+                # the LED is stored after the subswath's first image file, so that a call stopped before leaves no
+                # leader file without an image (ASF._alos2_complete needs the images, processing scans the images)
                 # an upload (store) reads every polarization and writes no file
                 todo = pols if store is not None else \
                     [p for p in pols if not (skip_exist and exists(ASF._alos2_path(basedir, info, p)))]
-                desc = os.path.basename(led_path)[:-len('.led')]
-                with tqdm(total=len(todo) * (end - start) * record_length, unit='B', unit_scale=True, desc=desc,
-                          position=position, leave=True, dynamic_ncols=False, ncols=80, mininterval=0.3,
-                          smoothing=0) as pbar:
-                    for p in todo:
-                        offset, member_size = img[p]
-                        own = head if p == pols[0] else read(offset, offset + 1264)
-                        own_image = image_info(own)
-                        if any(own_image[k] != image[k] for k in ('lines', 'record_length', 'pixels')):
-                            raise ValueError(f"ALOS-2 IMG-{p} of {subswath_id} has another size than IMG-{pols[0]}")
-                        if member_size != 720 + image['lines'] * record_length:
-                            raise ValueError(f"ALOS-2 IMG-{p} of {subswath_id} has {member_size} bytes, expected "
-                                             f"{720 + image['lines'] * record_length}")
-                        first = offset + 720
-                        step = max(1, _ALOS2_BLOCK_BYTES // record_length)
-                        # one block of records in memory at a time
-                        blocks = (read(first + a * record_length, first + min(end, a + step) * record_length, pbar)
-                                  for a in range(start, end, step))
-                        img_path = ASF._alos2_path(basedir, info, p)
-                        if store is None:
-                            write_crop(img_path, own[:720], blocks, end - start, record_length)
-                        else:
-                            # an upload: each block read (and stored by the read), its bytes dropped
-                            for _ in blocks:
-                                pass
-                        name = os.path.basename(img_path)
-                        if name not in written:
-                            written.append(name)
+                for p in todo:
+                    offset, member_size = img[p]
+                    own = head if p == pols[0] else read(offset, offset + 1264)
+                    own_image = image_info(own)
+                    if any(own_image[k] != image[k] for k in ('lines', 'record_length', 'pixels')):
+                        raise ValueError(f"ALOS-2 IMG-{p} of {subswath_id} has another size than IMG-{pols[0]}")
+                    if member_size != 720 + image['lines'] * record_length:
+                        raise ValueError(f"ALOS-2 IMG-{p} of {subswath_id} has {member_size} bytes, expected "
+                                         f"{720 + image['lines'] * record_length}")
+                    first = offset + 720
+                    step = max(1, _ALOS2_BLOCK_BYTES // record_length)
+                    # one block of records in memory at a time
+                    blocks = (read(first + a * record_length, first + min(end, a + step) * record_length)
+                              for a in range(start, end, step))
+                    img_path = ASF._alos2_path(basedir, info, p)
+                    if store is None:
+                        os.makedirs(os.path.dirname(img_path), exist_ok=True)
+                        write_crop(img_path, own[:720], blocks, end - start, record_length)
+                        store_led(led_path, led)
+                    else:
+                        # an upload: each block read (and stored by the read), its bytes dropped
+                        for _ in blocks:
+                            pass
+                    name = os.path.basename(img_path)
+                    if name not in written:
+                        written.append(name)
+                # the LED of a subswath whose images all exist (none read by this call)
+                if store is None:
+                    store_led(led_path, led)
 
-        def granule_files(fileID, subswaths, position):
-            # the names of the image files of one granule, in the order they are written
-            names = []
-            download_granule(fileID, subswaths, names, position)
-            return names
+        def store_led(led_path, led):
+            # the folder is created when a file is written
+            os.makedirs(os.path.dirname(led_path), exist_ok=True)
+            if not exists(led_path):
+                with open(led_path + '.tmp', 'wb') as f:
+                    f.write(led)
+                os.replace(led_path + '.tmp', led_path)
+
+        def granule_files(fileID, subswaths):
+            # (the names of the image files of one granule in the order they are written, the error text of a failed
+            # granule or None, the folders of its subswaths): a failure of the granule, an origin's 404 included, is
+            # reported, never raised; KeyboardInterrupt and the other BaseException are raised
+            names, folders = [], []
+            try:
+                download_granule(fileID, subswaths, names, folders)
+            except Exception as e:
+                return names, ' '.join(str(e).splitlines()), folders
+            return names, None, folders
 
         # the granules in parallel, each read by one reader (its subswaths one after another, each read with its own
-        # attempts); one worker downloads them one after another in this process
+        # attempts); one worker downloads them one after another in this process. One bar in this process counts the
+        # granules as each one ends, in any order; it opens before the first read
         from .HTTP import download_jobs
         tasks = list(granules.items())
-        jobs = download_jobs(_ALOS_JOBS if n_jobs is None else n_jobs)
+        jobs = download_jobs(_ASF_JOBS if n_jobs is None else n_jobs)
         if jobs is None or jobs < 1 or debug:
             jobs = 1
         workers = min(jobs, len(tasks))
-        if workers <= 1:
-            names = [granule_files(fileID, subswaths, None) for fileID, subswaths in tasks]
-        else:
-            import joblib
+        results = [None] * len(tasks)
+        with tqdm(desc='Downloading ALOS-2'.ljust(25), total=len(tasks)) as pbar:
+            if workers <= 1:
+                for k, (fileID, subswaths) in enumerate(tasks):
+                    results[k] = granule_files(fileID, subswaths)
+                    if results[k][1] is not None:
+                        print(f'WARNING: {fileID} is not stored: {results[k][1]}.')
+                    pbar.update(1)
+            else:
+                import joblib
+
+                def indexed(k, fileID, subswaths):
+                    return k, granule_files(fileID, subswaths)
+
+                for k, result in joblib.Parallel(n_jobs=workers, backend=joblib_backend,
+                                                 return_as='generator_unordered')(
+                        joblib.delayed(indexed)(k, fileID, subswaths) for k, (fileID, subswaths) in enumerate(tasks)):
+                    results[k] = result
+                    if result[1] is not None:
+                        print(f'WARNING: {tasks[k][0]} is not stored: {result[1]}.')
+                    pbar.update(1)
+        if workers > 1 and joblib_backend == 'loky':
             from .utils_pool import release_workers
-            # each granule's byte bars below the call's bar (position 0), at its index modulo the workers
-            with self.progressbar_joblib(tqdm(desc='Downloading ALOS-2'.ljust(25), total=len(tasks))):
-                names = joblib.Parallel(n_jobs=workers, backend=joblib_backend)(
-                    joblib.delayed(granule_files)(fileID, subswaths, k % workers + 1)
-                    for k, (fileID, subswaths) in enumerate(tasks))
-            if joblib_backend == 'loky':
-                # the idle joblib workers keep their memory: stop them
-                release_workers()
-        # the names in the order of the granules, each once
+            # the idle joblib workers keep their memory: stop them
+            release_workers()
+        # the granules that failed: one line, as the Sentinel-1 bursts
+        failed = [fileID for (fileID, _), (_, error, _) in zip(tasks, results) if error is not None]
+        if failed:
+            print(f'WARNING: {len(failed)} of {len(tasks)} granules are not stored: {", ".join(failed)}. '
+                  f'The next download fetches them.')
+        # the subswath folders of the failed granules that hold nothing, removed once every granule has ended (a
+        # folder is shared by the dates of a subswath)
+        for folder in dict.fromkeys(f for _, error, folders in results if error is not None for f in folders):
+            ASF._remove_empty_folder(basedir, folder)
+        # the names in the order of the granules, each once (of a failed granule, the image files it wrote before
+        # its failure, each complete)
         written = []
-        for name in (name for granule in names for name in granule):
+        for name in (name for granule, _, _ in results for name in granule):
             if name not in written:
                 written.append(name)
 
@@ -5676,7 +5846,20 @@ class ASF(progressbar_joblib):
         read whole either way; another method raises a one-line ValueError. The off-nadir angle of the file names is the nominal off-nadir angle of the data set
         summary record of the LED (bytes 1839-1854), the date the date of the first image line. Each image file is
         streamed to disk in blocks of at most _ALOS2_BLOCK_BYTES (64 MiB) (utils_alos2_ceos.write_crop: a temporary file
-        renamed when complete). The image line prefix of ALOS-1 is 412 bytes (utils_alos2_ceos.PREFIX_ALOS1).
+        renamed when complete), and the leader file after the product's first image file, so that a call stopped before
+        leaves no leader file without an image. The image line prefix of ALOS-1 is 412 bytes
+        (utils_alos2_ceos.PREFIX_ALOS1).
+
+        One bar 'Downloading ALOS-1' in this process counts the products as each one ends, in any order, opened before
+        the first read of any product (the ZIP directory, the LED, the image heads and the prefixes are read under it);
+        a product has no bar of its own. A product that fails (a read that fails after its attempts, a request an origin
+        does not hold (its HTTP 404, such as an L1.0 product on an origin that holds only L1.1 uploads) included, a
+        format error, a raw leader file refused, a zone check that raises) is not stored and raises nothing: 'WARNING:
+        <fileID> is not stored: <error>.', the other products stored, then one line 'WARNING: <k> of <m> products are
+        not stored: <fileIDs>. The next download fetches them.', m the products of the call (a product failed is listed
+        with its image files written before its failure, each complete; the next download skips them). The folder of a
+        failed product is removed when it holds nothing once every product has ended (ASF._remove_empty_folder).
+        KeyboardInterrupt raises.
 
         The L1.1 (SLC) products of the modes FBS, FBD and PLR are read and written the same way: the image channels of
         the data set summary record (bytes 389-392) are FBS 1, FBD 2, PLR 4 (measured on L1.1 and L1.0 leader files),
@@ -5722,7 +5905,7 @@ class ASF(progressbar_joblib):
             widened on each side by half the synthetic aperture and by the margin of the frame's steering state, from
             JAXA's yaw steering mode flag of the leader file (utils_alos2_orbit.raw_margin: ALOS1_DOPPLER_MARGIN steered,
             ALOS1_DOPPLER_MARGIN_UNSTEERED not); a raw leader file without a readable attitude data record or with
-            another flag value raises a one-line ValueError naming the product. A span
+            another flag value fails the product (a one-line ValueError naming the product, reported as above). A span
             outside the frame's own time span (from its first line: its time, and its lines at the line rate of line 1
             plus utils_alos2_orbit.ALOS1_FRAME_END_SLACK) gets a WARNING before the member is read. The lines are
             selected while the first image streams from its first line (utils_alos2_ceos.select_lines), rounded outward
@@ -5735,9 +5918,9 @@ class ASF(progressbar_joblib):
             gets a WARNING naming both counts and nothing is stored (no folder), before the window's records are read
             (of a raw frame, before its member is streamed). None stores the whole image.
         n_jobs : int or None
-            Parallel product downloads, at most two per CPU this process may use (HTTP.download_jobs); None uses 4
-            (_ALOS_JOBS); 1 or debug=True downloads them one after another in this process. Each product is read by
-            one reader, one block after another.
+            Parallel product downloads (HTTP.download_jobs). None uses 8 for every mission, capped at two per CPU;
+            1 or debug=True downloads them one after another in this process. Each product is read by one reader, one
+            block after another.
         skip_exist : bool
             True skips the image files that exist; False downloads them again.
         retries : int
@@ -5778,8 +5961,8 @@ class ASF(progressbar_joblib):
         Returns
         -------
         pandas.DataFrame or None
-            The column 'file': the names of the image files written (with store: whose answers are stored), or None
-            when none is written.
+            The column 'file': the names of the image files written (with store: whose answers are stored), those of a
+            failed product written before its failure included, or None when none is written.
 
         Examples
         --------
@@ -5819,11 +6002,11 @@ class ASF(progressbar_joblib):
         if catalog is None:
             catalog = ASF._alos1_catalog(list(products), retries, timeout_second)
 
-        def download_product(fileID, info, written, position=None):
+        def download_product(fileID, info, written, folders):
             """One product, with no retry of its own: every network operation is a byte-range read with its own
             attempts (as ASF._download_alos2). A read that fails after its attempts raises (write_crop removes its
-            .tmp). The names of the image files written are appended to written; position is the line of the
-            product's byte bar (None: no position)."""
+            .tmp; product_files reports it). The names of the image files written are appended to written, the
+            product's folder to be written to folders. No bar of its own: the call's bar counts the products."""
             url, footprint, _, size = catalog[fileID]
             raw = info['level'] == 'L1.0'
             # the reads with their attempts, the ZIP directory, the members' data (shared with ALOS-2); an L1.1 ZIP's
@@ -5870,17 +6053,17 @@ class ASF(progressbar_joblib):
                     return read(offset + first, offset + last)
                 return b''.join(ASF._inflate(read, offset, member, first, last, chunk, 'ALOS-1', fileID))
 
-            def records(key, start, end, record_length, pbar):
+            def records(key, start, end, record_length):
                 """The image records start..end (0-based lines, end exclusive) of a member in blocks of whole records,
                 each at most _ALOS2_BLOCK_BYTES: byte ranges of a stored member, or the streamed decompression of a
-                compressed one up to the last record (pbar counts the records' bytes)."""
+                compressed one up to the last record."""
                 offset, member = member_data(key)
                 step = max(1, _ALOS2_BLOCK_BYTES // record_length)
                 first = DESCRIPTOR + start * record_length
                 if member.compress_type == zipfile.ZIP_STORED:
                     for a in range(start, end, step):
                         yield read(offset + first + (a - start) * record_length,
-                                   offset + first + (min(end, a + step) - start) * record_length, pbar)
+                                   offset + first + (min(end, a + step) - start) * record_length)
                     return
                 block = bytearray()
                 for piece in ASF._inflate(read, offset, member, first, DESCRIPTOR + end * record_length,
@@ -5889,10 +6072,8 @@ class ASF(progressbar_joblib):
                     while len(block) >= step * record_length:
                         out = bytes(block[:step * record_length])
                         del block[:step * record_length]
-                        pbar.update(len(out))
                         yield out
                 if block:
-                    pbar.update(len(block))
                     yield bytes(block)
 
             # the LED first
@@ -6034,6 +6215,9 @@ class ASF(progressbar_joblib):
                 print(f"{fileID}: lines {window[0]}..{window[1]} of {image['lines']}, {record_length} bytes each")
 
             led_path = ASF._alos1_path(basedir, info)
+            if store is None:
+                # the product's folder (product_files removes it when the product fails with nothing in it)
+                folders.append(os.path.dirname(led_path))
 
             def store_led():
                 # the folder is created when a file is written
@@ -6056,9 +6240,8 @@ class ASF(progressbar_joblib):
                             raise ValueError(f"ALOS-1 {os.path.basename(stored)} holds lines {window[0]}..{window[1]}, "
                                              f"beyond the {image['lines']} lines of {fileID}")
                         break
-            # whether this call stores the LED, and the folders of the product it creates, the deepest first
-            # (first_pass removes them with nothing stored: the folders only when empty)
-            led_new = store is None and not exists(led_path)
+            # the folders of the product this call creates, the deepest first (first_pass removes them with nothing
+            # stored: the folders only when empty)
             new_dirs = []
             folder = os.path.dirname(led_path)
             while store is None and folder and not os.path.isdir(folder):
@@ -6076,11 +6259,11 @@ class ASF(progressbar_joblib):
                         os.rmdir(d)
                     except OSError:
                         break
-            # the LED of a raw crop is stored with its first image, once its lines are found
-            if window is not None and store is None:
-                store_led()
+            # the LED is stored after the first image file (of a raw crop, once its lines are found), so that a call
+            # stopped before leaves no leader file without an image (ASF._alos1_complete needs the images, processing
+            # scans the images)
 
-            def first_pass(p, own, img_path, pbar):
+            def first_pass(p, own, img_path):
                 """one_pass: the records of the first attempt's window of the compressed first polarization, written
                 (an upload: read and dropped) as they arrive, then the zone check (ASF._crop_window) with the prefixes
                 of the window's first and last lines taken from them, any other line's prefix from prefix(). Returns
@@ -6101,7 +6284,7 @@ class ASF(progressbar_joblib):
                     if last is not None:
                         kept[window[1] - 1] = last
 
-                blocks = passing(records(p, window[0], window[1], record_length, pbar))
+                blocks = passing(records(p, window[0], window[1], record_length))
                 if store is None:
                     os.makedirs(os.path.dirname(img_path), exist_ok=True)
                     write_crop(img_path, own[:DESCRIPTOR], blocks, window[1] - window[0], record_length)
@@ -6115,12 +6298,10 @@ class ASF(progressbar_joblib):
                                                     PREFIX_ALOS1, label, doppler)
                 except BaseException:
                     # a zone check that raises (lines outside the second grid, a failed prefix read) stores nothing, as
-                    # when it runs before the records: the file of the first window, the LED and the empty folders this
-                    # call stored removed
+                    # when it runs before the records: the file of the first window and the empty folders this call
+                    # created removed (the LED is stored after it)
                     if store is None:
                         os.remove(img_path)
-                        if led_new:
-                            os.remove(led_path)
                         remove_new_dirs()
                     raise
                 # the decompressed data kept for the prefixes is released
@@ -6134,110 +6315,133 @@ class ASF(progressbar_joblib):
                 if final is None:
                     # not met (the grid of the second attempt holds the first's): nothing stored, as for a first window
                     # of None (no folder, no file)
-                    if led_new:
-                        os.remove(led_path)
                     remove_new_dirs()
                     print(f"WARNING: bbox {tuple(bbox)} does not reach {fileID} at heights -500 to 9000 m: "
                           f"nothing stored")
                 elif debug:
                     print(f"{fileID}: lines {final[0]}..{final[1]} of {image['lines']}, {record_length} bytes each")
                 return final
-            desc = os.path.basename(led_path)[:-len('.led')]
-            total = None if window is None else len(todo) * (window[1] - window[0]) * record_length
-            with tqdm(total=total, unit='B', unit_scale=True, desc=desc, position=position, leave=True,
-                      dynamic_ncols=False, ncols=80, mininterval=0.3, smoothing=0) as pbar:
-                for p in todo:
-                    own = head if p == pols[0] else member_bytes(p, 0, head_length, 64 * 1024)
-                    own_image = image_info(own, PREFIX_ALOS1, raw)
-                    if any(own_image[k] != image[k] for k in ('lines', 'record_length', 'pixels')):
-                        raise ValueError(f"ALOS-1 IMG-{p} of {fileID} has another size than IMG-{pols[0]}")
-                    member_size = members[p].file_size
-                    if member_size != DESCRIPTOR + image['lines'] * record_length:
-                        raise ValueError(f"ALOS-1 IMG-{p} of {fileID} has {member_size} bytes, expected "
-                                         f"{DESCRIPTOR + image['lines'] * record_length}")
-                    img_path = ASF._alos1_path(basedir, info, p)
-                    if one_pass and p == pols[0]:
-                        # the compressed first polarization: one decompression for its records and the zone check
-                        final = first_pass(p, own, img_path, pbar)
-                        if final is None:
-                            return
-                        if final != window:
-                            # the image is read again below for the final window; the bar counts the final images
-                            window = final
-                            pbar.reset(total=len(todo) * (window[1] - window[0]) * record_length)
-                        else:
-                            name = os.path.basename(img_path)
-                            if name not in written:
-                                written.append(name)
-                            continue
-                    if window is None:
-                        # the first image of a raw crop: the records stream from line 1 and the lines whose time tags meet
-                        # the span are kept (utils_alos2_ceos.select_lines), the window rounded outward to
-                        # _ALOS2_LINE_BLOCK lines and clipped to the frame; nothing is read after its last line, and the
-                        # other polarizations take the same lines
-                        found = {}
-                        blocks = select_lines(records(p, 0, image['lines'], record_length, pbar), record_length,
-                                              image['lines'], image['date'], span[0], span[1], _ALOS2_LINE_BLOCK, found)
-                        # the first block of the window, before the folder is created: none when no line lies in the span
-                        first = next(blocks, None)
-                        if first is None:
-                            print(f"WARNING: bbox {tuple(bbox)} does not reach {fileID} at heights -500 to 9000 m "
-                                  f"(no line of the frame in its time span): nothing stored")
-                            return
-                        os.makedirs(os.path.dirname(img_path), exist_ok=True)
-                        write_crop(img_path, own[:DESCRIPTOR], chain([first], blocks), None, record_length)
-                        window = (found['start'], found['end'])
-                        pbar.total = pbar.n + (len(todo) - 1) * (window[1] - window[0]) * record_length
-                        pbar.refresh()
-                        if debug:
-                            print(f"{fileID}: lines {window[0]}..{window[1]} of {image['lines']}, {record_length} bytes "
-                                  f"each")
-                        store_led()
-                    elif store is None:
-                        # one block of records in memory at a time
-                        os.makedirs(os.path.dirname(img_path), exist_ok=True)
-                        write_crop(img_path, own[:DESCRIPTOR], records(p, window[0], window[1], record_length, pbar),
-                                   window[1] - window[0], record_length)
+            for p in todo:
+                own = head if p == pols[0] else member_bytes(p, 0, head_length, 64 * 1024)
+                own_image = image_info(own, PREFIX_ALOS1, raw)
+                if any(own_image[k] != image[k] for k in ('lines', 'record_length', 'pixels')):
+                    raise ValueError(f"ALOS-1 IMG-{p} of {fileID} has another size than IMG-{pols[0]}")
+                member_size = members[p].file_size
+                if member_size != DESCRIPTOR + image['lines'] * record_length:
+                    raise ValueError(f"ALOS-1 IMG-{p} of {fileID} has {member_size} bytes, expected "
+                                     f"{DESCRIPTOR + image['lines'] * record_length}")
+                img_path = ASF._alos1_path(basedir, info, p)
+                if one_pass and p == pols[0]:
+                    # the compressed first polarization: one decompression for its records and the zone check
+                    final = first_pass(p, own, img_path)
+                    if final is None:
+                        return
+                    if final != window:
+                        # the image is read again below for the final window
+                        window = final
                     else:
-                        # an upload: each block read (and stored by the read), its bytes dropped
-                        for _ in records(p, window[0], window[1], record_length, pbar):
-                            pass
-                    name = os.path.basename(img_path)
-                    if name not in written:
-                        written.append(name)
+                        if store is None:
+                            store_led()
+                        name = os.path.basename(img_path)
+                        if name not in written:
+                            written.append(name)
+                        continue
+                if window is None:
+                    # the first image of a raw crop: the records stream from line 1 and the lines whose time tags meet
+                    # the span are kept (utils_alos2_ceos.select_lines), the window rounded outward to
+                    # _ALOS2_LINE_BLOCK lines and clipped to the frame; nothing is read after its last line, and the
+                    # other polarizations take the same lines
+                    found = {}
+                    blocks = select_lines(records(p, 0, image['lines'], record_length), record_length,
+                                          image['lines'], image['date'], span[0], span[1], _ALOS2_LINE_BLOCK, found)
+                    # the first block of the window, before the folder is created: none when no line lies in the span
+                    first = next(blocks, None)
+                    if first is None:
+                        print(f"WARNING: bbox {tuple(bbox)} does not reach {fileID} at heights -500 to 9000 m "
+                              f"(no line of the frame in its time span): nothing stored")
+                        return
+                    os.makedirs(os.path.dirname(img_path), exist_ok=True)
+                    write_crop(img_path, own[:DESCRIPTOR], chain([first], blocks), None, record_length)
+                    window = (found['start'], found['end'])
+                    if debug:
+                        print(f"{fileID}: lines {window[0]}..{window[1]} of {image['lines']}, {record_length} bytes "
+                              f"each")
+                    store_led()
+                elif store is None:
+                    # one block of records in memory at a time
+                    os.makedirs(os.path.dirname(img_path), exist_ok=True)
+                    write_crop(img_path, own[:DESCRIPTOR], records(p, window[0], window[1], record_length),
+                               window[1] - window[0], record_length)
+                    store_led()
+                else:
+                    # an upload: each block read (and stored by the read), its bytes dropped
+                    for _ in records(p, window[0], window[1], record_length):
+                        pass
+                name = os.path.basename(img_path)
+                if name not in written:
+                    written.append(name)
+            # the LED of a product whose images all exist (none read by this call)
             if store is None:
                 store_led()
 
-        def product_files(fileID, info, position):
-            # the names of the image files of one product, in the order they are written
-            names = []
-            download_product(fileID, info, names, position)
-            return names
+        def product_files(fileID, info):
+            # (the names of the image files of one product in the order they are written, the error text of a failed
+            # product or None, the product's folder): a failure of the product, an origin's 404 included, is reported,
+            # never raised; KeyboardInterrupt and the other BaseException are raised
+            names, folders = [], []
+            try:
+                download_product(fileID, info, names, folders)
+            except Exception as e:
+                return names, ' '.join(str(e).splitlines()), folders
+            return names, None, folders
 
         # the products in parallel, each read by one reader (each read with its own attempts); one worker downloads
-        # them one after another in this process
+        # them one after another in this process. One bar in this process counts the products as each one ends, in
+        # any order; it opens before the first read
         from .HTTP import download_jobs
         tasks = list(products.items())
-        jobs = download_jobs(_ALOS_JOBS if n_jobs is None else n_jobs)
+        jobs = download_jobs(_ASF_JOBS if n_jobs is None else n_jobs)
         if jobs is None or jobs < 1 or debug:
             jobs = 1
         workers = min(jobs, len(tasks))
-        if workers <= 1:
-            names = [product_files(fileID, info, None) for fileID, info in tasks]
-        else:
-            import joblib
+        results = [None] * len(tasks)
+        with tqdm(desc='Downloading ALOS-1'.ljust(25), total=len(tasks)) as pbar:
+            if workers <= 1:
+                for k, (fileID, info) in enumerate(tasks):
+                    results[k] = product_files(fileID, info)
+                    if results[k][1] is not None:
+                        print(f'WARNING: {fileID} is not stored: {results[k][1]}.')
+                    pbar.update(1)
+            else:
+                import joblib
+
+                def indexed(k, fileID, info):
+                    return k, product_files(fileID, info)
+
+                for k, result in joblib.Parallel(n_jobs=workers, backend=joblib_backend,
+                                                 return_as='generator_unordered')(
+                        joblib.delayed(indexed)(k, fileID, info) for k, (fileID, info) in enumerate(tasks)):
+                    results[k] = result
+                    if result[1] is not None:
+                        print(f'WARNING: {tasks[k][0]} is not stored: {result[1]}.')
+                    pbar.update(1)
+        if workers > 1 and joblib_backend == 'loky':
             from .utils_pool import release_workers
-            # each product's byte bar below the call's bar (position 0), at its index modulo the workers
-            with self.progressbar_joblib(tqdm(desc='Downloading ALOS-1'.ljust(25), total=len(tasks))):
-                names = joblib.Parallel(n_jobs=workers, backend=joblib_backend)(
-                    joblib.delayed(product_files)(fileID, info, k % workers + 1)
-                    for k, (fileID, info) in enumerate(tasks))
-            if joblib_backend == 'loky':
-                # the idle joblib workers keep their memory: stop them
-                release_workers()
-        # the names in the order of the products, each once
+            # the idle joblib workers keep their memory: stop them
+            release_workers()
+        # the products that failed: one line, as the Sentinel-1 bursts
+        failed = [fileID for (fileID, _), (_, error, _) in zip(tasks, results) if error is not None]
+        if failed:
+            print(f'WARNING: {len(failed)} of {len(tasks)} products are not stored: {", ".join(failed)}. '
+                  f'The next download fetches them.')
+        # the folders of the failed products that hold nothing, removed once every product has ended (a folder is
+        # shared by the dates of a path and frame)
+        for folder in dict.fromkeys(f for _, error, folders in results if error is not None for f in folders):
+            ASF._remove_empty_folder(basedir, folder)
+        # the names in the order of the products, each once (of a failed product, the image files it wrote before
+        # its failure, each complete)
         written = []
-        for name in (name for product in names for name in product):
+        for name in (name for product, _, _ in results for name in product):
             if name not in written:
                 written.append(name)
 

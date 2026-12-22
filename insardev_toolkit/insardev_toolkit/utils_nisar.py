@@ -2694,8 +2694,8 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     bbox : tuple or None
         (west, south, east, north) in WGS84 degrees (ASF._nisar_check_bbox): the crop of the frame; None: the whole frame.
     n_jobs : int or None
-        Threads of the cache route's block reads (HTTP.download_jobs); None uses 4; 1 or debug reads them one after
-        another. The direct route reads them one after another.
+        Threads of the cache route's block reads (HTTP.download_jobs). None uses 8 for every mission, capped at two
+        per CPU; 1 or debug reads them one after another. The direct route reads them one after another.
     skip_exist : bool
         True skips the polarizations whose files exist (raw_path; an empty file raises); False downloads them again.
     retries : int
@@ -2745,13 +2745,13 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     import h5py
     import pandas as pd
     from tqdm.auto import tqdm
-    from .ASF import ASF, _NisarRemoteFile, _NISAR_CACHE_PROXY, _NISAR_BLOCK_BYTES, _NISAR_RAW_HEAD_BYTES
+    from .ASF import ASF, _NisarRemoteFile, _ASF_JOBS, _NISAR_CACHE_PROXY, _NISAR_BLOCK_BYTES, _NISAR_RAW_HEAD_BYTES
     from .HTTP import download_jobs
     from .utils_files import h5open, exists
     from .utils_grid import get_utm_epsg, transform_region, normalize_bbox, unwrap_lon
 
     if n_jobs is None:
-        n_jobs = 4
+        n_jobs = _ASF_JOBS
     # the bbox in its canonical frame (any spelling across 180 degrees)
     if bbox is not None:
         bbox = normalize_bbox(bbox)

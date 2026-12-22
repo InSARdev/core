@@ -248,14 +248,11 @@ class EOF(progressbar_joblib):
             Aligned with the rows: the URL of the selected orbit file (.EOF.zip), or None.
         """
         import joblib
-        import pandas as pd
         from tqdm.auto import tqdm
-        from . import utils_eof
         from .HTTP import download_jobs
         from .utils_pool import release_workers
 
-        rows = [(burst, mission, pd.Timestamp(time))
-                for burst, mission, time in zip(scenes['burst'], scenes['mission'], scenes['startTime'])]
+        rows = EOF._orbit_rows(scenes)
         keys = list(dict.fromkeys((mission, time.date()) for _, mission, time in rows))
         n_jobs = download_jobs(n_jobs)
         with EOF.progressbar_joblib(tqdm(desc='Downloading Orbits List'.ljust(25), total=len(keys))) as progress_bar:
@@ -264,12 +261,60 @@ class EOF(progressbar_joblib):
                                     for mission, date in keys)
         # the idle joblib workers keep their memory: stop them, the next parallel step starts its own
         release_workers()
+        return EOF._select_urls(rows, keys, outcomes)
+
+    @staticmethod
+    def _orbit_rows(scenes):
+        """
+        Private helper of the Sentinel-1 burst downloaders: the bursts of a scenes table as tuples.
+
+        Parameters
+        ----------
+        scenes : pandas.DataFrame
+            One row per burst, with the columns burst, mission and startTime (naive UTC), see EOF._orbit_names.
+
+        Returns
+        -------
+        list of tuple
+            (burst, mission, startTime as pandas.Timestamp) of every row.
+        """
+        import pandas as pd
+        return [(burst, mission, pd.Timestamp(time))
+                for burst, mission, time in zip(scenes['burst'], scenes['mission'], scenes['startTime'])]
+
+    @staticmethod
+    def _select_urls(rows, keys, outcomes, warn=True):
+        """
+        Private helper of the Sentinel-1 burst downloaders: the orbit file URL of every burst from the day indexes.
+
+        Each burst takes, in the index of its mission and day, the file of its mission that covers its time, a precise
+        orbit first, then the newest production (utils_eof.select). A day whose index cannot be read and a burst that
+        no listed file covers get None, each with a WARNING when warn is True.
+
+        Parameters
+        ----------
+        rows : list of tuple
+            (burst, mission, startTime) of every burst, see EOF._orbit_rows; the day of each is in keys.
+        keys : list of tuple
+            The (mission, date) of the indexes.
+        outcomes : list of tuple
+            Aligned with keys: EOF._with_retry of EOF._index, (index, None) or (None, error).
+        warn : bool, optional
+            Print the WARNING lines. Default True.
+
+        Returns
+        -------
+        list
+            Aligned with the rows: the URL of the selected orbit file (.EOF.zip), or None.
+        """
+        from . import utils_eof
         indexes = dict(zip(keys, outcomes))
-        for (mission, date), (_, error) in indexes.items():
-            if error is not None:
-                names = [burst for burst, m, time in rows if (m, time.date()) == (mission, date)]
-                print(f'WARNING: the orbit index for {mission} on {date} cannot be read ({type(error).__name__}: '
-                      f'{error}): {len(names)} burst(s) get no orbit: {", ".join(map(str, names))}.')
+        if warn:
+            for (mission, date), (_, error) in indexes.items():
+                if error is not None:
+                    names = [burst for burst, m, time in rows if (m, time.date()) == (mission, date)]
+                    print(f'WARNING: the orbit index for {mission} on {date} cannot be read ({type(error).__name__}: '
+                          f'{error}): {len(names)} burst(s) get no orbit: {", ".join(map(str, names))}.')
         urls = []
         for burst, mission, time in rows:
             index, _ = indexes[(mission, time.date())]
@@ -279,7 +324,8 @@ class EOF(progressbar_joblib):
             url, orbits = index
             name = utils_eof.select(orbits, mission, time)
             if name is None:
-                print(f'WARNING: no orbit file in {url}index.csv covers {burst} ({mission} {time}).')
+                if warn:
+                    print(f'WARNING: no orbit file in {url}index.csv covers {burst} ({mission} {time}).')
                 urls.append(None)
             else:
                 urls.append(url + name)
@@ -313,12 +359,84 @@ class EOF(progressbar_joblib):
                         min_rate, min_rate_window)
 
     @staticmethod
+    def _orbit_files(rows, urls):
+        """
+        Private helper of the Sentinel-1 burst downloaders: the orbit files of the bursts and their time windows.
+
+        Parameters
+        ----------
+        rows : list of tuple
+            (burst, mission, startTime) of every burst, see EOF._orbit_rows.
+        urls : list
+            Aligned with rows: the orbit file URL, or None.
+
+        Returns
+        -------
+        list of tuple
+            (url, members, windows, request) of every distinct URL in the order of its first row: the rows that use
+            it, their windows (utils_eof.ORBIT_MARGIN + 60 seconds around each start time, in the order of the rows)
+            and the request named in the errors.
+        """
+        import os
+        from datetime import timedelta
+        from . import utils_eof
+        groups = {}
+        for row, url in enumerate(urls):
+            if url is not None:
+                groups.setdefault(url, []).append(row)
+        margin = timedelta(seconds=utils_eof.ORBIT_MARGIN + 60)
+        files = []
+        for url, members in groups.items():
+            name = os.path.basename(url)
+            _, mission, time = rows[members[0]]
+            windows = [(rows[row][2] - margin, rows[row][2] + margin) for row in members]
+            files.append((url, members, windows, f'The orbit file {name} for {mission} on {time.date()}'))
+        return files
+
+    @staticmethod
+    def _day_records(mission, date, rows, retries, timeout_second, min_rate, min_rate_window):
+        """
+        Private helper of the Sentinel-1 burst downloaders: the orbit job of one mission and day.
+
+        The index of the day is read, each burst of the day takes its orbit file (EOF._select_urls, no WARNING
+        printed here), and each selected file is downloaded once and cropped to the windows of its bursts
+        (EOF._file_records), every request with its attempts (EOF._with_retry).
+
+        Parameters
+        ----------
+        mission : str
+            The mission (S1A, ...).
+        date : datetime.date
+            The day.
+        rows : list of tuple
+            (burst, mission, startTime) of the bursts of that mission and day, see EOF._orbit_rows.
+        retries, timeout_second, min_rate, min_rate_window
+            As ASF.update.
+
+        Returns
+        -------
+        tuple
+            (index, files): EOF._with_retry of EOF._index, and {url: EOF._with_retry of EOF._file_records} of the
+            selected files (empty when the index cannot be read).
+        """
+        index = EOF._with_retry(EOF._index, retries, timeout_second, mission, date, min_rate, min_rate_window)
+        urls = EOF._select_urls(rows, [(mission, date)], [index], warn=False)
+        return index, {url: EOF._with_retry(EOF._file_records, retries, timeout_second, url, windows, request,
+                                            min_rate, min_rate_window)
+                       for url, _, windows, request in EOF._orbit_files(rows, urls)}
+
+    @staticmethod
     def _orbit_records(scenes, urls=None, n_jobs=8, joblib_backend='loky', retries=30, timeout_second=3,
                        min_rate='100KB', min_rate_window=60):
         """
         Private helper of the Sentinel-1 burst downloaders: the orbit records around every burst.
 
-        Each orbit file is downloaded once, however many bursts use it, and cropped to the windows of its bursts
+        Without urls the bursts are read in one stage, the progress bar 'Downloading Orbits' over the distinct
+        mission and day of the bursts: one job per day reads the day's orbit index, selects the file of each burst as
+        EOF._orbit_names does, downloads each selected file once and crops it (EOF._day_records). A file listed in the
+        indexes of two days has a URL in each day folder, and the bursts of each day use their own. With urls (the
+        selection made before, as EOF._update_bursts does) the bar 'Downloading Orbits' counts the files. Each orbit
+        file is downloaded once, however many bursts use it, and cropped to the windows of its bursts
         (utils_eof.ORBIT_MARGIN + 60 seconds around each start time); utils_eof.set_orbit makes the exact cut. A
         missing orbit never raises: it is printed as a WARNING and its burst gets None.
 
@@ -327,7 +445,8 @@ class EOF(progressbar_joblib):
         scenes : pandas.DataFrame
             One row per burst, with the columns burst, mission and startTime (naive UTC), see EOF._orbit_names.
         urls : list, optional
-            The orbit file URL of every row, or None; default EOF._orbit_names(scenes).
+            The orbit file URL of every row, or None; default None: selected from the day indexes, as
+            EOF._orbit_names(scenes) selects them.
         n_jobs, joblib_backend, retries, timeout_second, min_rate, min_rate_window
             As ASF.update.
 
@@ -339,43 +458,42 @@ class EOF(progressbar_joblib):
         """
         import os
         import joblib
-        import pandas as pd
         from datetime import timedelta
         from tqdm.auto import tqdm
         from . import utils_eof
         from .HTTP import download_jobs
         from .utils_pool import release_workers
 
-        if urls is None:
-            urls = EOF._orbit_names(scenes, n_jobs=n_jobs, joblib_backend=joblib_backend, retries=retries,
-                                    timeout_second=timeout_second, min_rate=min_rate,
-                                    min_rate_window=min_rate_window)
-        rows = [(burst, mission, pd.Timestamp(time))
-                for burst, mission, time in zip(scenes['burst'], scenes['mission'], scenes['startTime'])]
-        # the rows of each orbit file
-        groups = {}
-        for row, url in enumerate(urls):
-            if url is not None:
-                groups.setdefault(url, []).append(row)
-        margin = timedelta(seconds=utils_eof.ORBIT_MARGIN + 60)
-        files = []
-        for url, members in groups.items():
-            name = os.path.basename(url)
-            _, mission, time = rows[members[0]]
-            windows = [(rows[row][2] - margin, rows[row][2] + margin) for row in members]
-            files.append((url, name, windows, f'The orbit file {name} for {mission} on {time.date()}'))
+        rows = EOF._orbit_rows(scenes)
         n_jobs = download_jobs(n_jobs)
-        with EOF.progressbar_joblib(tqdm(desc='Downloading Orbit Files'.ljust(25), total=len(files))) as progress_bar:
-            outcomes = joblib.Parallel(n_jobs=n_jobs, backend=joblib_backend)(joblib.delayed(EOF._with_retry)\
+        if urls is None:
+            keys = list(dict.fromkeys((mission, time.date()) for _, mission, time in rows))
+            with EOF.progressbar_joblib(tqdm(desc='Downloading Orbits'.ljust(25), total=len(keys))) as progress_bar:
+                days = joblib.Parallel(n_jobs=n_jobs, backend=joblib_backend)(joblib.delayed(EOF._day_records)\
+                                    (mission, date, [row for row in rows if (row[1], row[2].date()) == (mission, date)],
+                                     retries, timeout_second, min_rate, min_rate_window)
+                                    for mission, date in keys)
+            # the idle joblib workers keep their memory: stop them, the next parallel step starts its own
+            release_workers()
+            # the same selection as the jobs, here with its WARNING lines
+            urls = EOF._select_urls(rows, keys, [index for index, _ in days])
+            files = EOF._orbit_files(rows, urls)
+            outcomes = {url: outcome for _, day in days for url, outcome in day.items()}
+        else:
+            files = EOF._orbit_files(rows, urls)
+            with EOF.progressbar_joblib(tqdm(desc='Downloading Orbits'.ljust(25), total=len(files))) as progress_bar:
+                found = joblib.Parallel(n_jobs=n_jobs, backend=joblib_backend)(joblib.delayed(EOF._with_retry)\
                                     (EOF._file_records, retries, timeout_second, url, windows, request, min_rate,
                                      min_rate_window)
-                                    for url, name, windows, request in files)
-        # the idle joblib workers keep their memory: stop them, the next parallel step starts its own
-        release_workers()
+                                    for url, _, windows, request in files)
+            # the idle joblib workers keep their memory: stop them, the next parallel step starts its own
+            release_workers()
+            outcomes = {url: outcome for (url, _, _, _), outcome in zip(files, found)}
         results = [None] * len(rows)
         keep = timedelta(seconds=utils_eof.ORBIT_MARGIN)
-        for (url, name, _, _), (records, error) in zip(files, outcomes):
-            members = groups[url]
+        for url, members, _, _ in files:
+            name = os.path.basename(url)
+            records, error = outcomes[url]
             if error is not None:
                 names = [rows[row][0] for row in members]
                 print(f'WARNING: the orbit file {name} cannot be downloaded ({type(error).__name__}: {error}): '

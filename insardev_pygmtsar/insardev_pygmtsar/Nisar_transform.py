@@ -646,6 +646,43 @@ def _nisar_date_finalize(outdir, prm_rep, prm_ref, scene_name, record_dict, epsg
     return has_valid
 
 
+def _frequency_resolution(resolution, frequency):
+    """The (y, x) resolution in metres of the frequency processed, from the transform's resolution argument.
+
+    Parameters
+    ----------
+    resolution : dict | tuple | list | int
+        A dict holds one (y, x) per frequency and must hold the frequency processed; a (y, x) tuple (or list) of two positive
+        numbers applies to the frequency processed; an int n means (n, n). Anything else raises one short ValueError.
+    frequency : str
+        The frequency processed, 'A' or 'B'.
+
+    Returns
+    -------
+    tuple
+        (y, x) in metres.
+
+    Example
+    -------
+    >>> _frequency_resolution({'A': (8, 8), 'B': (8, 32)}, 'B')
+    (8, 32)
+    >>> _frequency_resolution(8, 'A')
+    (8, 8)
+    """
+    import numbers
+    value = resolution
+    if isinstance(resolution, dict):
+        if frequency not in resolution:
+            raise ValueError(f"resolution {resolution} has no frequency '{frequency}'")
+        value = resolution[frequency]
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool) and value > 0:
+        return (value, value)
+    if isinstance(value, (tuple, list)) and len(value) == 2 and all(
+            isinstance(v, numbers.Real) and not isinstance(v, bool) and v > 0 for v in value):
+        return tuple(value)
+    raise ValueError(f'resolution must be an int, a (y, x) tuple or a dict of them per frequency, got {resolution!r}')
+
+
 class Nisar_transform(Nisar_align):
     """Nisar transform - simplified version without reramp (stripmap mode)."""
     import pandas as pd
@@ -657,7 +694,7 @@ class Nisar_transform(Nisar_align):
                   ref: str,
                   frequency: str | None = None,
                   epsg: str | int | None = 'auto',
-                  resolution: tuple[int, int] = (8, 8),
+                  resolution: dict | tuple[int, int] | int = {'A': (8, 8), 'B': (8, 32)},
                   chunk: tuple[int, int] | None = None,
                   remove_topo_phase: bool = True,
                   remove_tidal_phase: bool = True,
@@ -689,14 +726,20 @@ class Nisar_transform(Nisar_align):
         frequency : str | None, optional
             Frequency band to process: 'A' or 'B'.
             - None: Auto-detect if files have single frequency, error if both present
-            - 'A': Process frequencyA (20MHz, ~7m resolution)
-            - 'B': Process frequencyB (5MHz, ~25m resolution)
+            - 'A': Process frequencyA, 20 MHz or 40 MHz of range bandwidth depending on the observation mode (the mode 4005
+              granules hold 40 MHz): about 7.5 m or 3.75 m slant range resolution
+            - 'B': Process frequencyB, 5 MHz of range bandwidth: about 30 m slant range resolution
         epsg : str|int|None, optional
             The EPSG code to use for the output data. Use 'auto' for automatic.
             With None, each scene uses the UTM zone of its own centroid.
             Geocoding is always enabled: epsg=0 (radar coordinates) is not supported and raises ValueError.
-        resolution : tuple[int, int], optional
-            The resolution to use in meters per pixel. Default (8, 8), changed from (8, 16).
+        resolution : dict | tuple[int, int] | int, optional
+            The (y, x) resolution of the output grid in meters per pixel, y north and x east: on NISAR's near-polar orbit y lies
+            near the track (azimuth) and x carries the range. Default {'A': (8, 8), 'B': (8, 32)}, one (y, x) per frequency,
+            changed from (8, 8) for both (and (8, 16) before): frequency B's 5 MHz bandwidth resolves about 30 m in slant range,
+            so its range (x) is 4 times coarser than A's (a finer B grid costs as much as A and adds no detail). A dict must hold
+            the frequency processed; a (y, x) tuple applies to the frequency processed; an int n means (n, n). Anything else
+            raises ValueError.
         chunk : None, optional
             Not used, kept for backward compatibility (a WARNING is printed when it is set). The stored chunks
             are those of the S1 rule and a worker processes 2 x 2 of them; rechunk a loaded stack with chunk2d().
@@ -839,6 +882,8 @@ class Nisar_transform(Nisar_align):
                             f"  frequency='A': 20MHz bandwidth (~7m resolution)\n"
                             f"  frequency='B': 5MHz bandwidth (~25m resolution)"
                         )
+                # the (y, x) grid of the frequency processed (one per frequency in a dict), checked before anything is written
+                resolution = _frequency_resolution(resolution, use_frequency)
 
                 print(f'NOTE: Processing frequency{use_frequency}.')
 
