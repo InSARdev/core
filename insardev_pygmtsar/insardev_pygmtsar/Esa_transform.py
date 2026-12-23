@@ -67,10 +67,10 @@ class Esa_transform(Stripmap_transform, Esa_align):
         every pair whose records overlap along track is solved (utils_satellite.stripmap_record_half_window).
 
         What cannot be used is skipped with a NOTE, as Sentinel-1 skips a burst (scene and crop footprints vary between
-        dates): a scene whose reference misses the bbox (its footprint or its output grid) is skipped; a repeat date too
-        little overlapping the reference to align (fewer accepted xcorr patches than the fit needs) is skipped, nothing of it
-        written; a date with no valid output cell in the bbox (its radar data is NaN there) is removed; a scene with no date
-        left is removed. Raises ValueError if no scene is left.
+        dates): a scene whose reference misses the bbox (its footprint or its output grid) is skipped; a date with no valid
+        output cell in the bbox (its radar data is NaN there) is removed; a scene with no date left is removed. Raises
+        ValueError if no scene is left. A repeat date too little overlapping the reference to align (fewer xcorr patches
+        than the fit needs) is not skipped: the call stops with a RuntimeError (see xcorr).
 
         Parameters
         ----------
@@ -114,9 +114,10 @@ class Esa_transform(Stripmap_transform, Esa_align):
             Xcorr window (square patch) in pixels, as (height, width) or one int; the height sets the size.
             Default (256, 256). The grid covers the whole reference crop, every other window on each axis; each
             accepted patch is re-centred 3 times, and a patch whose re-centring stops early is skipped. The correction
-            is a constant shift (rank 1). When that area is too small for the window (fewer than 8 accepted patches), the
-            date is skipped with a NOTE; a smaller window, e.g. xcorr=192 or xcorr=128, may keep it. None disables the
-            refinement: the geometry alone.
+            is a constant shift (rank 1). When that area is too small for the window (fewer than 8 patches inside both
+            SLCs, or fewer than 8 accepted), the call stops with a RuntimeError naming the scene, the date and the counts:
+            use input files covering a larger area, a smaller xcorr window (xcorr=192 or xcorr=128), or leave this date
+            out. None disables the refinement: the geometry alone.
         bbox : list | tuple | None, optional
             Bounding box [lon_min, lat_min, lon_max, lat_max] in WGS84 to crop
             output grid. Useful when input data was downloaded for a subregion.

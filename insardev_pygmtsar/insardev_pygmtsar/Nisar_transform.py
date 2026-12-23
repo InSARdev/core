@@ -766,10 +766,10 @@ class Nisar_transform(Nisar_align):
             and 4x at most 1/4 (never closer than half the window); each accepted patch is re-centred 3 times,
             and a patch whose re-centring stops early is skipped. The correction is bilinear on a full frame
             (over 1/2 of the frame on both axes) and a constant shift on a crop. When that area is too small for
-            the window (fewer than 8 accepted patches), the repeat date is skipped with a NOTE, nothing of it
-            written; a smaller window, e.g. xcorr=192 or xcorr=128, may keep it; a scene with every repeat date
-            skipped keeps its reference date. None disables the refinement: the geometry alone is not accurate for
-            NISAR.
+            the window (fewer than 8 patches inside both SLCs, or fewer than 8 accepted), the call stops with a
+            RuntimeError naming the scene, the date and the counts: use input files covering a larger area, a
+            smaller xcorr window (xcorr=192 or xcorr=128), or leave this date out. None disables the refinement: the
+            geometry alone is not accurate for NISAR.
         bbox : list | tuple | None, optional
             Bounding box [lon_min, lat_min, lon_max, lat_max] in WGS84 to crop
             output grid. Useful when input data was downloaded for a subregion.
@@ -807,7 +807,6 @@ class Nisar_transform(Nisar_align):
         import tempfile
         import shutil
         import warnings
-        import pandas as pd
         import numpy as np
         from insardev_toolkit.utils_files import exists
 
@@ -1022,10 +1021,7 @@ class Nisar_transform(Nisar_align):
                             # the reference item of the group's defining polarization (the xcorr reads it on both dates)
                             scene_ref = [s for s in scene_refs if s[:2] == scene_item[:2]][0]
                             infos.append(dict(group=group, is_reference=scene_item in scene_refs,
-                                              scene_name=scene_item[-1], scene_ref_name=scene_ref[-1],
-                                              # the date of the group (its co-pol's record), as the NOTEs name it
-                                              date=pd.Timestamp(self.get_record(scene_item[-1]).startTime.iloc[0]
-                                                                ).strftime('%Y-%m-%d')))
+                                              scene_name=scene_item[-1], scene_ref_name=scene_ref[-1]))
 
                         # Pass A carries the mission object (self), which loky sends with cloudpickle: a mission subclass
                         # defined in a function or a notebook can be sent by value, the standard library's pickle cannot.
@@ -1043,21 +1039,12 @@ class Nisar_transform(Nisar_align):
                         # one registry for the pass: a warning from one location is shown once, as the default filter
                         # showed it when the dates were aligned in this process
                         shown = {}
-                        for info, (outcome, text, caught) in zip(repeats, aligned):
+                        for info, (prm, baseline, text, caught) in zip(repeats, aligned):
                             print(text, end='')
                             for message, category, filename, lineno in caught:
                                 warnings.warn_explicit(message, category, filename, lineno, registry=shown)
-                            if outcome[0] == 'skip':
-                                # too few xcorr patches fit inside both SLCs or are accepted: the date is skipped, nothing
-                                # of it is written (scene and crop footprints vary between dates)
-                                print(f'NOTE: {sceneId} {info["date"]} skipped: too little overlap with the reference to '
-                                      f'align ({outcome[1]}).')
-                                info['skip'] = True
-                            else:
-                                _, info['prm'], info['baseline'] = outcome
+                            info['prm'], info['baseline'] = prm, baseline
                         del aligned
-                        # the skipped dates are not processed; the reference date is always kept
-                        infos = [info for info in infos if not info.get('skip')]
 
                         # Pass B: every item of every group (the reference groups included) is prepared in group order,
                         # then the chunks of all of them run in one pass

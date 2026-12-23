@@ -11,69 +11,7 @@ from .PRM import PRM
 from insardev_toolkit.utils_pool import loky_pool
 # the mission-agnostic xcorr estimator of NISAR, as it is
 from .Nisar_align import _xcorr_pc, _xcorr_recentre, XCORR_RECENTRE_PASSES
-from .Nisar_align import _xcorr_area_error as _nisar_xcorr_area_error
-
-
-class XcorrAreaError(RuntimeError):
-    """
-    The xcorr area of a repeat date is too small for the window: fewer accepted patches than the fit needs (a RuntimeError).
-
-    Stripmap_transform.transform skips the date with a NOTE that gives `reason` (how many patches were found).
-    """
-
-    def __init__(self, message: str, reason: str):
-        """
-        The error with its text and its reason.
-
-        Parameters
-        ----------
-        message : str
-            The text of the error.
-        reason : str
-            How many patches were found, as the text gives it.
-
-        Examples
-        --------
-        >>> XcorrAreaError('ERROR: the area is too small ...', '3 of the 96 patches inside both SLCs are accepted')
-        """
-        super().__init__(message)
-        self.reason = reason
-
-    def __reduce__(self):
-        """
-        Pickle the error with its reason (the default keeps the message alone).
-
-        Examples
-        --------
-        >>> XcorrAreaError('ERROR: the area is too small ...', '3 of the 96 patches').__reduce__()
-        """
-        return (type(self), (str(self), self.reason))
-
-
-def _xcorr_area_error(scene: str, patch_size: int, found: str) -> XcorrAreaError:
-    """
-    The error of an SLC area too small for the xcorr window: the text of Nisar_align._xcorr_area_error as an XcorrAreaError,
-    `found` its reason.
-
-    Parameters
-    ----------
-    scene : str
-        The repeat scene.
-    patch_size : int
-        Edge length of the square xcorr window in pixels.
-    found : str
-        How many patches were found.
-
-    Returns
-    -------
-    XcorrAreaError
-        The error, not raised.
-
-    Examples
-    --------
-    >>> _xcorr_area_error('ER2_399_2781_IS2_20020121_VV', 256, '7 of the 96 patches inside both SLCs are accepted (response > 0.2)')
-    """
-    return XcorrAreaError(str(_nisar_xcorr_area_error(scene, patch_size, found)), found)
+from .Nisar_align import _xcorr_area_error
 
 
 def _xcorr_grid(shape: tuple, patch_size: int) -> tuple:
@@ -396,8 +334,9 @@ class Stripmap_align:
             Default (256, 256). The grid covers the whole reference SLC file, every other window on each axis
             (_xcorr_grid); each accepted patch is re-centred 3 times, and a patch whose re-centring stops early is
             skipped. The correction is a constant shift (rank 1). When the area is too small for the window (fewer than
-            8 accepted patches), a RuntimeError asks for a smaller window, e.g. xcorr=192 or xcorr=128. None disables
-            the refinement: the geometry alone.
+            8 patches inside both SLCs, or fewer than 8 accepted), a RuntimeError names the scene, its date and the
+            counts, and asks for input files covering a larger area, a smaller xcorr window (xcorr=192 or xcorr=128), or
+            this date left out. None disables the refinement: the geometry alone.
         n_jobs : int or None, optional
             Number of parallel workers of the geometry offsets (SAT_llt2rat) and the xcorr.
             None or -1 (default): all cores.
@@ -677,7 +616,7 @@ class Stripmap_align:
             print(f"Valid patches: {len(patches)}")
 
         if len(patches) < XCORR_MIN_PATCHES:
-            raise _xcorr_area_error(scene_rep, patch_size,
+            raise _xcorr_area_error(scene_rep, self.get_record(scene_rep).startTime.iloc[0], patch_size,
                                     f'{len(patches)} of the {n_rows}x{n_cols} grid patches fit inside both SLCs '
                                     f'({ny1}x{nx1} and {ny2}x{nx2})')
 
@@ -709,7 +648,7 @@ class Stripmap_align:
         corrections = xcorr_fitoffset(results, nx=nx1, ny=ny1, rank=rank, debug=debug)
 
         if corrections is None and len(results) < XCORR_MIN_PATCHES:
-            raise _xcorr_area_error(scene_rep, patch_size,
+            raise _xcorr_area_error(scene_rep, self.get_record(scene_rep).startTime.iloc[0], patch_size,
                                     f'{len(results)} of the {len(patches)} patches inside both SLCs are accepted '
                                     f'(response > {min_response})')
         if corrections is None:

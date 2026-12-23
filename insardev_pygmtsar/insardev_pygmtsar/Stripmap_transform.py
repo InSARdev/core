@@ -453,10 +453,9 @@ def _align_group_stripmap(obj, scene_name, scene_ref_name, prm_ref, alignment_sp
     Returns
     -------
     tuple
-        (outcome, text, warnings): outcome ('ok', prm, baseline) with prm the aligned PRM and baseline the dict of
-        _BASELINE_KEYS and 'B_perpendicular', or ('skip', reason) for an XcorrAreaError (too little overlap to align); text
-        what the task printed; warnings the list of (message, category, filename, lineno) it raised. Any other exception
-        propagates.
+        (prm, baseline, text, warnings): prm the aligned PRM, baseline the dict of _BASELINE_KEYS and 'B_perpendicular';
+        text what the task printed; warnings the list of (message, category, filename, lineno) it raised. An exception
+        propagates: a date too little overlapping the reference to align (the xcorr's RuntimeError) stops the transform.
 
     Examples
     --------
@@ -467,25 +466,19 @@ def _align_group_stripmap(obj, scene_name, scene_ref_name, prm_ref, alignment_sp
     import contextlib
     import warnings
     import joblib
-    from .Stripmap_align import XcorrAreaError
 
     text = io.StringIO()
     with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stdout(text):
         warnings.simplefilter('always')
         with joblib.parallel_config(backend='sequential'):
-            try:
-                prm, _, _ = obj.align_rep(scene_name, scene_ref_name, prm_ref,
-                                          degrees=alignment_spacing, debug=debug,
-                                          return_slc=False, xcorr=xcorr, n_jobs=n_jobs)
-            except XcorrAreaError as e:
-                outcome = ('skip', e.reason)
-            else:
-                if half_window is None:
-                    half_window = _record_half_window
-                baseline_result = prm_ref.SAT_baseline(prm, search_half_window=half_window(prm))
-                baseline = {name: baseline_result.get(name) for name in _BASELINE_KEYS + ('B_perpendicular',)}
-                outcome = ('ok', prm, baseline)
-    return outcome, text.getvalue(), [(w.message, w.category, w.filename, w.lineno) for w in caught]
+            prm, _, _ = obj.align_rep(scene_name, scene_ref_name, prm_ref,
+                                      degrees=alignment_spacing, debug=debug,
+                                      return_slc=False, xcorr=xcorr, n_jobs=n_jobs)
+            if half_window is None:
+                half_window = _record_half_window
+            baseline_result = prm_ref.SAT_baseline(prm, search_half_window=half_window(prm))
+            baseline = {name: baseline_result.get(name) for name in _BASELINE_KEYS + ('B_perpendicular',)}
+    return prm, baseline, text.getvalue(), [(w.message, w.category, w.filename, w.lineno) for w in caught]
 
 
 def _stripmap_date_prepare(outdir, conversion_dir, prm_rep, prm_ref, pols, slc_box, scale,
@@ -909,11 +902,11 @@ class Stripmap_transform(Stripmap_align):
         records overlap along track is solved (utils_satellite.stripmap_record_half_window).
 
         What cannot be used is skipped with a NOTE, as Sentinel-1 skips a burst (scene and crop footprints vary between
-        dates): a scene whose reference misses the bbox (its footprint or its output grid) is skipped; a repeat date too
-        little overlapping the reference to align (fewer accepted xcorr patches than the fit needs) is skipped, nothing of it
-        written; a date (all its polarizations) with no valid output cell in the bbox (its radar data is NaN there) is
-        removed, per date (Sentinel-1 decides per burst); a scene with no date left is removed. Raises ValueError if no
-        scene is left.
+        dates): a scene whose reference misses the bbox (its footprint or its output grid) is skipped; a date (all its
+        polarizations) with no valid output cell in the bbox (its radar data is NaN there) is removed, per date (Sentinel-1
+        decides per burst); a scene with no date left is removed. Raises ValueError if no scene is left. A repeat date too
+        little overlapping the reference to align (fewer xcorr patches than the fit needs) is not skipped: the call stops
+        with a RuntimeError (see xcorr).
 
         Parameters
         ----------
@@ -951,9 +944,10 @@ class Stripmap_transform(Stripmap_align):
             Xcorr window (square patch) in pixels, as (height, width) or one int; the height sets the size.
             Default (256, 256). The grid covers the whole reference SLC file, every other window on each axis; each
             accepted patch is re-centred 3 times, and a patch whose re-centring stops early is skipped. The correction
-            is a constant shift (rank 1). When that area is too small for the window (fewer than 8 accepted patches), the
-            date is skipped with a NOTE; a smaller window, e.g. xcorr=192 or xcorr=128, may keep it. None disables the
-            refinement: the geometry alone.
+            is a constant shift (rank 1). When that area is too small for the window (fewer than 8 patches inside both
+            SLCs, or fewer than 8 accepted), the call stops with a RuntimeError naming the scene, the date and the counts:
+            use input files covering a larger area, a smaller xcorr window (xcorr=192 or xcorr=128), or leave this date
+            out. None disables the refinement: the geometry alone.
         bbox : list | tuple | None, optional
             Bounding box [lon_min, lat_min, lon_max, lat_max] in WGS84 to crop
             output grid. Useful when input data was downloaded for a subregion.
@@ -1079,9 +1073,9 @@ class Stripmap_transform(Stripmap_align):
                     per task (pass A), then the chunks of every date run in one pass (pass B), each pass a loky pool of
                     its own (loky_pool, n_jobs workers), its workers started for the pass and stopped at its end.
 
-                    A scene whose reference misses the bbox (NoOutputGridError), a repeat date too little overlapping the
-                    reference to align (XcorrAreaError) and a date with no valid output cell are skipped, each with a NOTE;
-                    a scene with no date left is removed.
+                    A scene whose reference misses the bbox (NoOutputGridError) and a date with no valid output cell are
+                    skipped, each with a NOTE; a scene with no date left is removed. A repeat date too little overlapping the
+                    reference to align raises (its alignment task's RuntimeError): the call stops.
 
                     Returns
                     -------
@@ -1207,24 +1201,16 @@ class Stripmap_transform(Stripmap_align):
                         # one registry for the pass: a warning from one location is shown once, as the default filter
                         # showed it when the dates were aligned in this process
                         shown = {}
-                        for info, (outcome, text, caught) in zip(repeats, aligned):
+                        for info, (prm, baseline, text, caught) in zip(repeats, aligned):
                             print(text, end='')
                             for message, category, filename, lineno in caught:
                                 warnings.warn_explicit(message, category, filename, lineno, registry=shown)
-                            if outcome[0] == 'skip':
-                                # too few xcorr patches fit inside both SLCs or are accepted: the date is skipped, nothing
-                                # of it is written (stripmap footprints vary between dates)
-                                print(f'NOTE: {sceneId} {info["date"]} skipped: too little overlap with the reference to '
-                                      f'align ({outcome[1]}).')
-                                info['skip'] = True
-                            else:
-                                _, info['prm'], info['baseline'] = outcome
+                            info['prm'], info['baseline'] = prm, baseline
                         del aligned
 
-                        # Pass B: the chunks of every kept group (the reference groups included) in one pass
-                        kept_infos = [info for info in infos if not info.get('skip')]
+                        # Pass B: the chunks of every group (the reference groups included) in one pass
                         chunk_args = []
-                        for info in kept_infos:
+                        for info in infos:
                             prm_ref = prm_cache[info['scene_ref_name']]
                             if info['is_reference']:
                                 prm = info['prm'] = prm_ref
@@ -1257,7 +1243,7 @@ class Stripmap_transform(Stripmap_align):
                         # (date, the zarr groups of its polarizations, whether they hold a valid output cell) of every group
                         # written
                         written = []
-                        for info in kept_infos:
+                        for info in infos:
                             has_valid = _stripmap_date_finalize(
                                 outdir, info['prm'], prm_cache[info['scene_ref_name']], info['pols'], info['prepared'],
                                 scene_epsg, self._int16_scale, self._path_attr, self._band, self._mission,
@@ -1267,7 +1253,7 @@ class Stripmap_transform(Stripmap_align):
                                 native_ref=self._native_geometry(prm_cache[info['scene_ref_name']]), debug=debug)
                             written.append((info['date'], [os.path.join(outdir, os.path.basename(item['scene_name']))
                                                            for item in info['pols']], has_valid))
-                        del chunk_valid, infos, kept_infos
+                        del chunk_valid, infos
 
                         # a date (all its polarizations) with no valid output cell is removed: stripmap footprints vary between
                         # dates, so it is decided per date (S1 decides per burst)

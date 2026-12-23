@@ -224,16 +224,47 @@ def _xcorr_cache(shape: tuple, chunks: tuple, itemsize: int, patch_size: int, ba
     return nbytes, nslots
 
 
-def _xcorr_area_error(scene: str, patch_size: int, found: str) -> RuntimeError:
-    """The error of an SLC area too small for the xcorr window: fewer accepted patches than the fit needs.
-
-    It suggests the smaller windows 192 and 128 (xcorr=None is no option for NISAR: the geometry alone is not accurate).
+def _xcorr_area_error(scene: str, start, patch_size: int, found: str) -> RuntimeError:
     """
+    The error of a repeat date whose SLC area is too small for the xcorr window: fewer patches inside both SLCs, or fewer
+    accepted patches, than the fit needs. The date cannot be aligned, so the call stops with it (no date is dropped).
+
+    It names the scene, its date and the counts found, and what the user can change: input files covering a larger area
+    (the patches cover the whole reference SLC file, and their positions need no DEM heights), a smaller xcorr window
+    (xcorr=192 or xcorr=128, those below the current one), or leaving this date out. When no smaller window is offered
+    it names the smallest one.
+
+    Parameters
+    ----------
+    scene : str
+        The repeat scene.
+    start : str or datetime-like
+        The repeat scene's startTime (its record's); the error names its date.
+    patch_size : int
+        Edge length of the square xcorr window in pixels.
+    found : str
+        How many patches were found.
+
+    Returns
+    -------
+    RuntimeError
+        The error, not raised.
+
+    Examples
+    --------
+    >>> _xcorr_area_error('ER2_399_2781_IS2_20020121_VV', '2002-01-21 18:36:05', 256, '7 of the 96 patches inside both SLCs are accepted (response > 0.2)')
+    """
+    import pandas as pd
     from .utils_satellite import XCORR_MIN_PATCHES
-    smaller = [f'xcorr={size}' for size in (192, 128) if size < patch_size]
-    advice = f'set a smaller xcorr window, e.g. {" or ".join(smaller)}' if smaller else 'use a larger area'
-    return RuntimeError(f'ERROR: the area is too small for the selected xcorr window {patch_size}x{patch_size} '
-                        f'({scene}): {found}, at least {XCORR_MIN_PATCHES} are needed. Please {advice}.')
+    date = pd.Timestamp(start).strftime('%Y-%m-%d')
+    windows = (192, 128)
+    smaller = ' or '.join(f'xcorr={size}' for size in windows if size < patch_size)
+    options = (f'Use input files covering a larger area, a smaller xcorr window ({smaller}), or leave this date out'
+               if smaller else
+               f'Use input files covering a larger area, or leave this date out: xcorr={min(windows)} is the smallest '
+               f'window offered')
+    return RuntimeError(f'ERROR: {scene} ({date}) cannot be aligned with the xcorr window {patch_size}x{patch_size}: {found}, '
+                        f'at least {XCORR_MIN_PATCHES} are needed. {options}.')
 
 
 class Nisar_align(Nisar_slc):
@@ -313,9 +344,11 @@ class Nisar_align(Nisar_slc):
             1/4 (never closer than half the window); each accepted patch is re-centred 3 times, and a patch
             whose re-centring stops early is skipped. The correction is bilinear on a full frame (over 1/2 of the
             frame on both axes) and a constant shift on a crop.
-            When the SLC area is too small for the window (fewer than 8 accepted patches), an XcorrAreaError (a
-            RuntimeError, Stripmap_align) asks for a smaller window, e.g. xcorr=192 or xcorr=128; Nisar.transform
-            skips that date with a NOTE. None disables the refinement: the geometry alone is not accurate for NISAR.
+            When the SLC area is too small for the window (fewer than 8 patches inside both SLCs, or fewer than 8
+            accepted), a RuntimeError names the scene, its date and the counts, and asks for input files covering a
+            larger area, a smaller xcorr window (xcorr=192 or xcorr=128), or this date left out; Nisar.transform stops
+            with it.
+            None disables the refinement: the geometry alone is not accurate for NISAR.
         n_jobs : int or None, optional
             Number of parallel workers of the geometry offsets (SAT_llt2rat) and the xcorr.
             None or -1 (default): all cores.
@@ -588,12 +621,11 @@ class Nisar_align(Nisar_slc):
             print(f"Valid patches: {len(patches)}")
 
         from .utils_satellite import xcorr_fitoffset, XCORR_MIN_PATCHES
-        # the area errors are XcorrAreaError (Stripmap_align, which imports this module): the transform skips the date
-        from .Stripmap_align import _xcorr_area_error as _area_error
+        # a date that cannot be aligned stops the call (the transform too): the error names the scene, its date, the counts
         if len(patches) < XCORR_MIN_PATCHES:
-            raise _area_error(scene_rep, patch_size,
-                              f'{len(patches)} of the {n_rows}x{n_cols} grid patches fit inside both SLCs '
-                              f'({ny1}x{nx1} and {ny2}x{nx2})')
+            raise _xcorr_area_error(scene_rep, self.get_record(scene_rep).startTime.iloc[0], patch_size,
+                                    f'{len(patches)} of the {n_rows}x{n_cols} grid patches fit inside both SLCs '
+                                    f'({ny1}x{nx1} and {ny2}x{nx2})')
 
         # The repeat's Doppler centroid at every repeat patch centre (the re-centring), one read of its LUT
         fdc = nisar_doppler_centroid(h5_path2, self.frequency, np.array([p['cy2'] - 0.5 for p in patches]),
@@ -648,9 +680,9 @@ class Nisar_align(Nisar_slc):
         corrections = xcorr_fitoffset(results, nx=nx1, ny=ny1, rank=rank, debug=debug)
 
         if corrections is None and len(results) < XCORR_MIN_PATCHES:
-            raise _area_error(scene_rep, patch_size,
-                              f'{len(results)} of the {len(patches)} patches inside both SLCs are accepted '
-                              f'(response > {min_response})')
+            raise _xcorr_area_error(scene_rep, self.get_record(scene_rep).startTime.iloc[0], patch_size,
+                                    f'{len(results)} of the {len(patches)} patches inside both SLCs are accepted '
+                                    f'(response > {min_response})')
         if corrections is None:
             raise RuntimeError("Xcorr fitoffset failed - insufficient valid patches. Scene alignment cannot continue.")
 
