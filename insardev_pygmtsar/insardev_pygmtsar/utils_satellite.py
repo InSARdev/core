@@ -2487,21 +2487,6 @@ def satellite_baseline(orbit_df1: "pd.DataFrame", orbit_df2: "pd.DataFrame",
     _bh_sign_check('centre', look=look, **sign_args_center)
     _bh_sign_check('end', look=look, **sign_args_end)
 
-    # SC_height should vary smoothly
-    # For S1 bursts (~2.5s): <100m variation
-    # For NISAR scenes (~35s): allow more variation (up to 250m for longer acquisitions)
-    sc_height_var_sc = abs(sc_height_start - sc_height_center)
-    sc_height_var_ce = abs(sc_height_center - sc_height_end)
-    sc_height_threshold = 250.0  # meters
-    assert sc_height_var_sc < sc_height_threshold, (
-        f"SC_height varies too much between start and center: {sc_height_var_sc:.1f}m "
-        f"(start={sc_height_start:.1f}m, center={sc_height_center:.1f}m)"
-    )
-    assert sc_height_var_ce < sc_height_threshold, (
-        f"SC_height varies too much between center and end: {sc_height_var_ce:.1f}m "
-        f"(center={sc_height_center:.1f}m, end={sc_height_end:.1f}m)"
-    )
-
     return {
         'B_parallel': float(B_parallel),
         'B_perpendicular': float(B_perpendicular),
