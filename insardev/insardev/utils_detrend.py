@@ -156,7 +156,7 @@ TREND2D_RESOLUTION_LEVEL = float(np.sqrt(0.5))
 TREND2D_GLOBAL_OVER = 4      # global lattice step cells / N = 1/4 cycle (pi/2 across the extent)
 
 
-@nb.njit(parallel=False, cache=True, fastmath=True)
+@nb.njit(parallel=False, cache=True)
 def _trend2d_spread1(A, ur, ui, cells, w, beta, M, st, gr, gi):
     for p in range(A.shape[0]):
         t = (A[p, 0] + 0.5) * cells[0] + w
@@ -172,7 +172,7 @@ def _trend2d_spread1(A, ur, ui, cells, w, beta, M, st, gr, gi):
                 gi[q, i] += ui[q, p] * kw
 
 
-@nb.njit(parallel=False, cache=True, fastmath=True)
+@nb.njit(parallel=False, cache=True)
 def _trend2d_spread2(A, ur, ui, cells, w, beta, M, st, gr, gi):
     kv = np.empty((2, w))
     base = np.empty(2, np.int64)
@@ -200,7 +200,7 @@ def _trend2d_spread2(A, ur, ui, cells, w, beta, M, st, gr, gi):
                     gi[q, idx] += ui[q, p] * kk
 
 
-@nb.njit(parallel=False, cache=True, fastmath=True)
+@nb.njit(parallel=False, cache=True)
 def _trend2d_spread3(A, ur, ui, cells, w, beta, M, st, gr, gi):
     kv = np.empty((3, w))
     base = np.empty(3, np.int64)
@@ -294,7 +294,7 @@ def _trend2d_gather(blk, idx, ur, ui, cnt):
             cnt[t] += c
 
 
-@nb.njit(cache=True, fastmath=True, nogil=True)
+@nb.njit(cache=True, nogil=True)
 def _trend2d_spread_rows(rows, colsi, par, ur, ui, full, w, beta, cells, M,
                          ncols, WY, BY, AY, WX, BX, AX, AR, xlo, xhi,
                          oslot, ovar, ikind, islot, ivar,
@@ -699,7 +699,7 @@ def _trend2d_read_parts(Sr, Si, cells, k, g, kg):
     return complex(T), dT
 
 
-@nb.njit(cache=True, fastmath=True, nogil=True)
+@nb.njit(cache=True, nogil=True)
 def _trend2d_read_kernel(Sr, Si, k, M, cells, w, g, kg):
     """The contraction of trend2d_read(), ONE pass over the grid: the last axis
     is contracted against the phasors and against their derivative together, so
@@ -819,7 +819,7 @@ def _trend2d_read_kernel(Sr, Si, k, M, cells, w, g, kg):
     return T, dT, True
 
 
-@nb.njit(cache=True, fastmath=True, nogil=True)
+@nb.njit(cache=True, nogil=True)
 def _trend2d_resolution_kernel(H, M, cells, w, kg, n, reach, step, level):
     """Walk the sampling's own transform along ONE variable until it falls to
     `level` of its value at zero or turns back up into its own lobes."""

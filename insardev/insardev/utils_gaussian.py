@@ -24,7 +24,7 @@ def _kernel1d(s, trunc):
     return (kernel / kernel.sum()).astype(np.float32)
 
 
-@_numba.njit(nogil=True, cache=True, fastmath={'contract'})
+@_numba.njit(nogil=True, cache=True)
 def _xpass(s, k, d):
     """d = s filtered along x by the symmetric kernel k, the edge values repeated. Taps t and -t are added before their
     multiply, four tap pairs a pass in a fixed order; the inner loops run over slices by their own counter (no
@@ -71,7 +71,7 @@ def _xpass(s, k, d):
         t += 1
 
 
-@_numba.njit(nogil=True, cache=True, fastmath={'contract'})
+@_numba.njit(nogil=True, cache=True)
 def _ypass(rows, k, r, out):
     """out = rows r : r + k.size combined by the symmetric kernel k, four tap pairs a pass in a fixed order."""
     ry = k.size // 2
@@ -98,7 +98,7 @@ def _ypass(rows, k, r, out):
         t += 1
 
 
-@_numba.njit(nogil=True, cache=True, fastmath={'contract'})
+@_numba.njit(nogil=True, cache=True)
 def _conv_real(data, weight, has_w, kx, ky, lim, out):
     """out = sum(k w v) / (sum(k w) + 1e-17) of a real grid, w the weight (1 without one) where v is not NaN and 0
     where it is; NaN where the weight sum is at most lim (with a weight: under lim). data, weight and out are
@@ -147,7 +147,7 @@ def _conv_real(data, weight, has_w, kx, ky, lim, out):
                 orow[x] = nan32 if bad else av[x] / (d + tiny)
 
 
-@_numba.njit(nogil=True, cache=True, fastmath={'contract'})
+@_numba.njit(nogil=True, cache=True)
 def _conv_complex(data, weight, has_w, kx, ky, lim, out):
     """_conv_real of both parts of a complex grid at once, one weight sum for both (each part gets what _conv_real gives
     it). False, out left unfinished, when a value has one NaN part: its parts have different weights."""
@@ -327,7 +327,7 @@ def _fields_complex(data, weight, has_w, out):
             out[1, y, x] = v.imag * w if oki else _F0
 
 
-@_numba.njit(nogil=True, cache=True, fastmath={'contract'})
+@_numba.njit(nogil=True, cache=True)
 def _filter_fields(src, ky, kx, out):
     """out = every field of src filtered along y by ky and along x by kx (symmetric kernels), the edge values repeated."""
     F, H, W = src.shape
