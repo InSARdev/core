@@ -12,6 +12,7 @@ Supported missions: **ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel
 - Sentinel-1 burst downloading from the Copernicus Data Space Ecosystem (`CDSE`), the same burst IDs as ASF
 - Envisat ASAR and ERS-1/ERS-2 SAR IMS (SLC) downloading from the ESA (A)SAR Online Dissemination service with `ESA.search` and `ESA.download`, cropped to a bbox with the precise orbit embedded; without an ESA account through the insar.dev cache proxy
 - Local Sentinel-1 SAFE archives translated into the per-burst layout of `ASF.download`, with the orbit stored in each burst (`PyGMTSAR().safeload`)
+- SAOCOM-1 L1A stripmap products delivered by CONAE: listed and downloaded from CONAE's FTP server with the account of the delivery emails (`CONAE.search`, `CONAE.download`), whole or only the part of a bbox, and translated into one file per polarization, cropped to a bbox (`CONAE().safeload`), also from the page of CONAE's test products
 - Map tile downloading (XYZ, OpenStreetMap, Google Maps)
 - ERA5 pressure-level downloading: the ECMWF reanalysis on 37 pressure levels from the Google ARCO v3 copy (ERA5T for the latest hours), cut to 1-degree tiles
 - VMF3 tropospheric grid downloading (TU Wien): 6-hourly grids cut to 1-degree tiles by byte ranges, node heights kept

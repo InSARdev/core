@@ -31,6 +31,8 @@ from .IONEX import IONEX
 from .VMF3 import VMF3
 # Translate PyGMTSAR-format burst downloads into InSARdev layout
 from .PyGMTSAR import PyGMTSAR
+# SAOCOM-1 products delivered by CONAE into InSARdev layout
+from .CONAE import CONAE
 # tiles downloading
 from .Tiles import Tiles
 # XYZ map tiles downloading
