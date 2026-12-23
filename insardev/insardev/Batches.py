@@ -899,6 +899,11 @@ class Batches(tuple):
                     pieces[bi][key].append(BatchCore._persisted(value, {}))
         return self._join_pieces(pieces, dim)
 
+    def __dask_graph__(self):
+        """The refusal of dask.compute() and dask.persist() on lazy batches (BatchCore.__dask_graph__); None when nothing is lazy."""
+        if any(BatchCore._is_lazy_any(batch) for batch in self):
+            raise TypeError('ERROR: dask cannot compute Batches: use its compute()')
+
     def compute(self):
         """Compute all batches; the results stay in the workers' memory.
 

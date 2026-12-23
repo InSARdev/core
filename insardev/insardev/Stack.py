@@ -1837,6 +1837,11 @@ class Stack:
             target = Batch(target)
         BatchCore.to_vtks(target, path, transform=transform, overlay=overlay, mask=mask)
 
+    def __dask_graph__(self):
+        """The refusal of dask.compute() and dask.persist() on a lazy Stack (BatchCore.__dask_graph__); None when nothing is lazy."""
+        if BatchCore._is_lazy_any(self._data) or BatchCore._is_lazy_any(self._geometry):
+            raise TypeError('ERROR: dask cannot compute a Stack: use its compute()')
+
     def compute(self, *batches: BatchCore) -> tuple:
         """Compute multiple Batch objects together efficiently.
 

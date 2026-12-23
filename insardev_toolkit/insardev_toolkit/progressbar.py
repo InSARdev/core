@@ -214,32 +214,33 @@ def progressbar(futures, **kwargs):
     futures = futures_of(futures)
     if not isinstance(futures, (set, list)):
         futures = [futures]
-    if futures:
-        client = next(iter(futures)).client
-        keys = [f.key for f in futures]
-        delay = 0.05
-        while not client.run_on_scheduler(_scheduler_knows, keys):
-            refused = next((f for f in futures if f.status in ('error', 'cancelled')), None)
-            if refused is not None:
-                _drop_refused(client, futures)
-                if refused.status == 'error':
-                    refused.result()
-                reason = _refusal_reason(refused)
-                raise RuntimeError(f'Input data is no longer on the cluster ({reason}). '
-                                   'Recompute it from its source.')
-            time.sleep(delay)
-            delay = min(2 * delay, 1.0)
+    # nothing to track (a computation without a Client leaves no futures), and the bar itself needs a Client
+    if not futures:
+        return
+    client = next(iter(futures)).client
+    keys = [f.key for f in futures]
+    delay = 0.05
+    while not client.run_on_scheduler(_scheduler_knows, keys):
+        refused = next((f for f in futures if f.status in ('error', 'cancelled')), None)
+        if refused is not None:
+            _drop_refused(client, futures)
+            if refused.status == 'error':
+                refused.result()
+            reason = _refusal_reason(refused)
+            raise RuntimeError(f'Input data is no longer on the cluster ({reason}). '
+                               'Recompute it from its source.')
+        time.sleep(delay)
+        delay = min(2 * delay, 1.0)
     TqdmDaskProgress(futures, **kwargs)
     # The bar's listener stops at the first finished or errored status it sees, so an error can
     # be unseen here: iterate the futures in completion order and raise the first failure.
-    if futures:
-        from distributed import as_completed
-        for f in as_completed(futures):
-            if f.status == 'error':
-                exc, tb = f.exception(), f.traceback()
-                _drop_refused(client, futures)
-                raise exc.with_traceback(tb)
-            if f.status == 'cancelled':
-                reason = _refusal_reason(f)
-                _drop_refused(client, futures)
-                raise RuntimeError(f'The computation was cancelled ({reason}).')
+    from distributed import as_completed
+    for f in as_completed(futures):
+        if f.status == 'error':
+            exc, tb = f.exception(), f.traceback()
+            _drop_refused(client, futures)
+            raise exc.with_traceback(tb)
+        if f.status == 'cancelled':
+            reason = _refusal_reason(f)
+            _drop_refused(client, futures)
+            raise RuntimeError(f'The computation was cancelled ({reason}).')

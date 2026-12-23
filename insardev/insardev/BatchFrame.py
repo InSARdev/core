@@ -127,6 +127,12 @@ class BatchFrame(tuple):
             table = table.set_crs(meta.crs)
         return table
 
+    def __dask_graph__(self):
+        """The refusal of dask.compute() and dask.persist() on a lazy frame (BatchCore.__dask_graph__); None when nothing is lazy."""
+        import dask
+        if BatchCore._is_lazy_any(self[0]) or any(dask.is_dask_collection(part) for part in self._parts or ()):
+            raise TypeError('ERROR: dask cannot compute a BatchFrame: use its compute()')
+
     def compute(self):
         """
         Compute the model and the table together.

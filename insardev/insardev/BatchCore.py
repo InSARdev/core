@@ -3869,6 +3869,16 @@ class BatchCore(dict):
         # Finalize: materialize coordinates, hold the futures, rechunk to match input
         return type(self)({key: BatchCore._persisted(v, all_input_chunks[key]) for key, v in result.items()})
 
+    def __dask_graph__(self):
+        """
+        The refusal of dask.compute(), dask.persist() and Client.persist() on a lazy batch: dask searches lists, tuples and
+        plain dicts only, so it would hand the batch back lazy without a message. Not a dask collection instead: dask
+        optimizes each object it is given apart and renames the tasks they share, so a shared calculation would run once
+        for each. None (nothing for dask) when nothing is lazy.
+        """
+        if BatchCore._is_lazy_any(self):
+            raise TypeError(f'ERROR: dask cannot compute a {type(self).__name__}: use its compute(), or Stack().compute(a, b) for several')
+
     @staticmethod
     def _is_lazy_any(batch) -> bool:
         """Whether any burst of `batch` holds dask data (a variable or a coordinate), for compute()."""
