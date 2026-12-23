@@ -719,8 +719,9 @@ class CONAE:
 
         An address instead of the folder, such as the page of CONAE's test products, stores the products found there: a
         page is searched for links to ZIP files, and the files that hold a supported product are taken. A product whose
-        geometry, known from its side file, does not reach the bbox is not downloaded. CONAE publishes a product ZIP packed in another ZIP, so it has to
-        be downloaded whole: one at a time, into a temporary folder in ``datadir`` that is removed when the scene is stored.
+        geometry, known from its side file, does not reach the bbox is not downloaded. CONAE publishes a product ZIP packed
+        in another ZIP, so it has to be downloaded whole: one at a time, into a temporary folder in ``datadir`` that is
+        removed when the scene is stored.
 
         Parameters
         ----------
