@@ -948,8 +948,10 @@ class S1_transform(S1_align):
 
                     # loky_pool: a pool of its own for the dates of this burst (its workers start for them and stop when
                     # they end) with the raised memory-leak limit; the default None and 'loky' both take it
+                    # a worker per date at most (loky starts every worker of the pool), and 2 at least, so one date runs
+                    # in a worker too
                     with loky_pool():
-                        valid_dates = joblib.Parallel(n_jobs=n_jobs_inner,
+                        valid_dates = joblib.Parallel(n_jobs=min(n_jobs_inner, max(len(worker_args), 2)),
                                                       backend=None if scheduler_inner == 'loky' else scheduler_inner)(
                             joblib.delayed(_process_date_worker)(args) for args in worker_args
                         )

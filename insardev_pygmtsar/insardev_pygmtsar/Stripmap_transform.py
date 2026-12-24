@@ -411,38 +411,123 @@ def _process_chunk_stripmap(iy, ix, chunk_y, chunk_x, n_y, n_x,
     return has_valid
 
 
-# the keys of SAT_baseline's result the chunk workers read (flat_earth_topo_phase); _align_group_stripmap adds B_perpendicular
+# the keys of SAT_baseline's result the chunk workers read (flat_earth_topo_phase); _align_finish_baseline adds B_perpendicular
 _BASELINE_KEYS = ('baseline_start', 'baseline_center', 'baseline_end', 'alpha_start', 'alpha_center', 'alpha_end',
                   'B_offset_start', 'B_offset_center', 'B_offset_end')
 
 
-def _align_group_stripmap(obj, scene_name, scene_ref_name, prm_ref, alignment_spacing, xcorr, n_jobs, debug,
-                          half_window=None):
+def _captured(function, *args, **kwargs):
     """
-    The alignment of one repeat date group and its baselines: a task of the transform's alignment pass.
-
-    It runs obj.align_rep with the transform's n_jobs under joblib's sequential backend, so SAT_llt2rat and the xcorr split
-    their work into the same blocks as with workers of their own and run them in this task's process, then the baselines
-    of the date (SAT_baseline of the reference with it, the closest-approach search of half_window: the stripmap repeat record
-    by default, the NISAR granule for Nisar_transform). What it prints
-    and the warnings it raises are captured and returned: the caller prints and re-issues them in the order of the dates.
-    The task runs on one of the loky workers of the scene's alignment pass (loky_pool), which pickle its arguments with
-    cloudpickle: the mission object obj may be of a class defined in a function or a notebook.
+    Run function(*args, **kwargs) as a step of the transform's alignment pass: under joblib's sequential backend (its
+    SAT_llt2rat splits its work into the same blocks as with workers of its own and runs them in this process), with what it
+    prints and the warnings it raises captured, so the caller prints and re-issues them in the order of the dates. A
+    RuntimeError (a date that cannot be aligned: the xcorr's error) is returned with its traceback text, taken where it was
+    raised (in the worker), so the pass raises the one of the first date in the order of the dates and shows where it came
+    from; any other exception propagates.
 
     Parameters
     ----------
-    obj : Stripmap_transform
-        The mission object (its align_rep).
-    scene_name, scene_ref_name : str
-        The repeat scene of the group's defining polarization and its reference scene.
+    function : callable
+        The step.
+    *args, **kwargs
+        Its arguments.
+
+    Returns
+    -------
+    tuple
+        (result, text, warnings, error): the result of the step (None after a RuntimeError), what it printed, the list of
+        (message, category, filename, lineno) it raised, and None or the (RuntimeError, its traceback text) of the step.
+
+    Examples
+    --------
+    >>> _captured(print, 'aligned')
+    (None, 'aligned\n', [], None)
+    """
+    import io
+    import contextlib
+    import traceback
+    import warnings
+    import joblib
+
+    text = io.StringIO()
+    result, error = None, None
+    with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stdout(text):
+        warnings.simplefilter('always')
+        with joblib.parallel_config(backend='sequential'):
+            try:
+                result = function(*args, **kwargs)
+            except RuntimeError as e:
+                error = (e, traceback.format_exc())
+    return result, text.getvalue(), [(w.message, w.category, w.filename, w.lineno) for w in caught], error
+
+
+def _align_finish_baseline(prm_rep, prm_ref, batch_results, fit, debug, half_window):
+    """
+    The last step of a repeat date in the alignment pass: the xcorr fit added to its geometry offsets (Nisar_align._align_finish),
+    then its baselines (SAT_baseline of the reference with it, the closest-approach search of half_window).
+
+    Parameters
+    ----------
+    prm_rep : PRM
+        The repeat PRM with the geometry offsets.
     prm_ref : PRM
         The reference PRM, with its orbit.
+    batch_results : list of tuple
+        The (results, stops) of the date's xcorr batches, in the order of its tasks.
+    fit : dict or None
+        The fit arguments of _xcorr_tasks; None without the xcorr refinement.
+    debug : bool
+        Print debug information.
+    half_window : callable
+        The function giving SAT_baseline's search_half_window from the aligned PRM.
+
+    Returns
+    -------
+    tuple
+        (prm, baseline): prm the aligned PRM, baseline the dict of _BASELINE_KEYS and 'B_perpendicular'.
+
+    Examples
+    --------
+    >>> _align_finish_baseline(prm_rep, prm_ref, batch_results, fit, False, _record_half_window)
+    """
+    from .Nisar_align import _align_finish
+
+    prm = _align_finish(prm_rep, prm_ref, batch_results, fit, debug=debug)
+    baseline_result = prm_ref.SAT_baseline(prm, search_half_window=half_window(prm))
+    baseline = {name: baseline_result.get(name) for name in _BASELINE_KEYS + ('B_perpendicular',)}
+    return prm, baseline
+
+
+def _align_dates_stripmap(obj, dates, alignment_spacing, xcorr, n_jobs, debug, half_window=None):
+    """
+    The transform's alignment pass: the alignment and the baselines of every repeat date, on one loky pool (loky_pool).
+
+    Three steps over the same workers, so that every worker is busy whatever the number of dates (the xcorr is most of the work
+    of a date):
+      1. one task per date: its geometry offsets and the tasks of its xcorr batches (obj._align_rep_geometry);
+      2. one task per xcorr batch of all the dates together (the same batches as align_rep makes for one date);
+      3. one task per date: the xcorr fit and the baselines (_align_finish_baseline).
+    A date's results are those of align_rep and SAT_baseline (the same batches, their results in the same order). Each step runs
+    under _captured: what a date printed and warned is returned in its order (step 1, its batches, step 3). With debug=True the
+    pass runs in the caller (as S1). A date that cannot be aligned (the xcorr's RuntimeError, steps 1 or 3) stops the call: the
+    pass raises the error of the first such date in the order of the dates, after the dates before it are aligned (the dates
+    after it are not continued), from an Exception holding the traceback text where it was raised; any other exception
+    propagates. The pass carries the mission object (obj), which loky sends with cloudpickle: a mission subclass defined in a
+    function or a notebook can be sent by value, the standard library's pickle cannot.
+
+    Parameters
+    ----------
+    obj : Stripmap_transform or Nisar_transform
+        The mission object (its _align_rep_geometry).
+    dates : list of tuple
+        (scene_name, scene_ref_name, prm_ref) of every repeat date: its scene of the defining polarization, that
+        polarization's reference scene and the reference PRM, with its orbit.
     alignment_spacing : float
         The alignment spacing in decimal degrees (align_rep's degrees).
     xcorr : tuple, int or None
         The xcorr window of align_rep.
     n_jobs : int
-        The transform's n_jobs: the blocks of SAT_llt2rat and the xcorr batches.
+        The transform's n_jobs: the workers of the pass, the blocks of SAT_llt2rat and the xcorr batches of a date.
     debug : bool
         Print debug information (captured).
     half_window : callable, optional
@@ -452,33 +537,75 @@ def _align_group_stripmap(obj, scene_name, scene_ref_name, prm_ref, alignment_sp
 
     Returns
     -------
-    tuple
-        (prm, baseline, text, warnings): prm the aligned PRM, baseline the dict of _BASELINE_KEYS and 'B_perpendicular';
-        text what the task printed; warnings the list of (message, category, filename, lineno) it raised. An exception
-        propagates: a date too little overlapping the reference to align (the xcorr's RuntimeError) stops the transform.
+    list of tuple
+        Per date, in the order of dates: (prm, baseline, text, warnings), prm the aligned PRM, baseline the dict of
+        _BASELINE_KEYS and 'B_perpendicular'; text what the date printed; warnings the list of (message, category,
+        filename, lineno) it raised.
 
     Examples
     --------
-    >>> _align_group_stripmap(alos2, 'AL2_129_4450_F4_20150516_HH', 'AL2_129_4450_F4_20150404_HH', prm_ref, 12.0 / 3600,
+    >>> prm_ref = alos2.align_ref('AL2_129_4450_F4_20150404_HH', return_slc=False)[0]
+    >>> _align_dates_stripmap(alos2, [('AL2_129_4450_F4_20150516_HH', 'AL2_129_4450_F4_20150404_HH', prm_ref)], 12.0 / 3600,
     ...                       (256, 256), 16, False)
     """
-    import io
-    import contextlib
-    import warnings
     import joblib
+    from insardev_toolkit.utils_pool import loky_pool
 
-    text = io.StringIO()
-    with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stdout(text):
-        warnings.simplefilter('always')
-        with joblib.parallel_config(backend='sequential'):
-            prm, _, _ = obj.align_rep(scene_name, scene_ref_name, prm_ref,
-                                      degrees=alignment_spacing, debug=debug,
-                                      return_slc=False, xcorr=xcorr, n_jobs=n_jobs)
-            if half_window is None:
-                half_window = _record_half_window
-            baseline_result = prm_ref.SAT_baseline(prm, search_half_window=half_window(prm))
-            baseline = {name: baseline_result.get(name) for name in _BASELINE_KEYS + ('B_perpendicular',)}
-    return prm, baseline, text.getvalue(), [(w.message, w.category, w.filename, w.lineno) for w in caught]
+    if half_window is None:
+        half_window = _record_half_window
+    backend = 'sequential' if debug else None
+    texts, caught, errors, outcomes = [''] * len(dates), [[] for _ in dates], {}, {}
+
+    def collect(index, step):
+        # a step of date `index`: its text and warnings appended in order, its RuntimeError kept; True when the step succeeded
+        _, text, step_caught, error = step
+        texts[index] += text
+        caught[index] += step_caught
+        if error is not None:
+            errors.setdefault(index, error)
+            return False
+        return True
+
+    with loky_pool():
+        # 1. the geometry offsets and the xcorr batch tasks of every date
+        steps = joblib.Parallel(n_jobs=n_jobs, backend=backend)(
+            joblib.delayed(_captured)(obj._align_rep_geometry, scene_name, scene_ref_name, prm_ref,
+                                      degrees=alignment_spacing, debug=debug, return_slc=False, xcorr=xcorr, n_jobs=n_jobs)
+            for scene_name, scene_ref_name, prm_ref in dates)
+        geometry = {}
+        for index, step in enumerate(steps):
+            if collect(index, step):
+                prm_rep, _, tasks, fit = step[0]
+                geometry[index] = (prm_rep, tasks, fit)
+        del steps
+        # the dates after the first one that cannot be aligned do not change the error the call stops with
+        geometry = {index: value for index, value in geometry.items() if not errors or index < min(errors)}
+
+        # 2. the xcorr batches of all the dates in one flat list, each with its date
+        owners = [index for index, (_, tasks, _) in geometry.items() for _ in tasks]
+        batches = joblib.Parallel(n_jobs=n_jobs, backend=backend)(
+            joblib.delayed(_captured)(function, *args, **kwargs)
+            for _, tasks, _ in geometry.values() for function, args, kwargs in tasks)
+        batch_results = {index: [] for index in geometry}
+        for index, step in zip(owners, batches):
+            if collect(index, step):
+                batch_results[index].append(step[0])
+        del batches
+
+        # 3. the fit and the baselines of every date whose batches ran, before the first one that cannot be aligned
+        fitted = [index for index in geometry if not errors or index < min(errors)]
+        finished = joblib.Parallel(n_jobs=n_jobs, backend=backend)(
+            joblib.delayed(_captured)(_align_finish_baseline, geometry[index][0], dates[index][2], batch_results[index],
+                                      geometry[index][2], debug, half_window)
+            for index in fitted)
+        for index, step in zip(fitted, finished):
+            if collect(index, step):
+                outcomes[index] = step[0]
+    if errors:
+        # the first date that cannot be aligned, in the order of the dates, stops the call; its cause shows where it was raised
+        error, error_traceback = errors[min(errors)]
+        raise error from Exception(error_traceback)
+    return [outcomes[index] + (texts[index], caught[index]) for index in range(len(dates))]
 
 
 def _stripmap_date_prepare(outdir, conversion_dir, prm_rep, prm_ref, pols, slc_box, scale,
@@ -701,7 +828,7 @@ def _stripmap_date_finalize(outdir, prm_rep, prm_ref, pols, prepared, epsg, scal
     has_valid : bool
         Whether any chunk of the date holds a valid output cell.
     baseline : dict, optional
-        The baselines of a repeat date (_align_group_stripmap: _BASELINE_KEYS and B_perpendicular, as SAT_baseline gives
+        The baselines of a repeat date (_align_finish_baseline: _BASELINE_KEYS and B_perpendicular, as SAT_baseline gives
         them); None (default) on the reference date: BPR and the baseline triples are 0.
     remove_topo_phase : bool, optional
         As transform(): the ref_height attribute is NaN (DEM mode) or reference_height.
@@ -1069,9 +1196,10 @@ class Stripmap_transform(Stripmap_align):
 
                 def process_scene_sequential(scenes, target, debug=False):
                     """
-                    Process a single scene group, one alignment per date: the repeat dates are aligned in parallel, one date
-                    per task (pass A), then the chunks of every date run in one pass (pass B), each pass a loky pool of
-                    its own (loky_pool, n_jobs workers), its workers started for the pass and stopped at its end.
+                    Process a single scene group, one alignment per date: the repeat dates are aligned in parallel, their
+                    geometry and fit one date per task and their xcorr batches all in one flat list (pass A,
+                    _align_dates_stripmap), then the chunks of every date run in one pass (pass B), each pass a loky pool of
+                    its own (loky_pool, n_jobs workers at most), its workers started for the pass and stopped at its end.
 
                     A scene whose reference misses the bbox (NoOutputGridError) and a date with no valid output cell are
                     skipped, each with a NOTE; a scene with no date left is removed. A repeat date too little overlapping the
@@ -1159,7 +1287,7 @@ class Stripmap_transform(Stripmap_align):
 
                         # Phase 2: one alignment per date: a date's co-pol item and its cross-pol item are one group, the
                         # co-pol first (_date_groups); the group's PRM, xcorr and tide are the co-pol's. Two passes, each a
-                        # loky pool of its own: A aligns the repeat dates, one date per task; B runs the chunks of every date
+                        # loky pool of its own: A aligns the repeat dates (_align_dates_stripmap); B runs the chunks of every date
                         # kept
                         all_dates = self._date_groups(scene_reps, self.df) + self._date_groups(scene_refs, self.df)
                         # the group's defining item, its reference scene, its polarizations and its date, in all_dates order
@@ -1186,18 +1314,14 @@ class Stripmap_transform(Stripmap_align):
                                 # the date of the group (its co-pol's record), as the NOTEs name it
                                 date=pd.Timestamp(self.get_record(scene_name).startTime.iloc[0]).strftime('%Y-%m-%d')))
 
-                        # Pass A carries the mission object (self), which loky sends with cloudpickle: a mission subclass
-                        # defined in a function or a notebook can be sent by value, the standard library's pickle cannot.
-                        # It runs on a loky pool of its own (loky_pool), its workers started for the pass and stopped at its end
+                        # Pass A: the alignment and the baselines of every repeat group on a loky pool of its own
+                        # (_align_dates_stripmap: the geometry and the fit one date per task, the xcorr batches of all the
+                        # dates in one flat list; in the caller with debug=True, as S1); what a date printed and warned is
+                        # shown in all_dates order
                         repeats = [info for info in infos if not info['is_reference']]
-                        # the alignment and the baselines of every repeat group, one task each (in the caller with debug=True,
-                        # as S1); what a task printed and warned is shown in all_dates order
-                        with loky_pool():
-                            aligned = joblib.Parallel(n_jobs=n_jobs, backend='sequential' if debug else None)(
-                                joblib.delayed(_align_group_stripmap)(self, info['scene_name'], info['scene_ref_name'],
-                                                                      prm_cache[info['scene_ref_name']], alignment_spacing,
-                                                                      xcorr, n_jobs, debug)
-                                for info in repeats)
+                        aligned = _align_dates_stripmap(self, [(info['scene_name'], info['scene_ref_name'],
+                                                                prm_cache[info['scene_ref_name']]) for info in repeats],
+                                                        alignment_spacing, xcorr, n_jobs, debug)
                         # one registry for the pass: a warning from one location is shown once, as the default filter
                         # showed it when the dates were aligned in this process
                         shown = {}
@@ -1235,8 +1359,10 @@ class Stripmap_transform(Stripmap_align):
                         # the chunk tasks run on a loky pool of their own (loky_pool, its workers started for the pass and
                         # stopped at its end; with n_jobs=1 in this process, joblib's rule; debug=True does not change pass
                         # B): whether each chunk holds a valid output cell
+                        # a worker per chunk at most (loky starts every worker of the pool), and 2 at least, so one chunk
+                        # runs in a worker too
                         with loky_pool():
-                            chunk_valid = joblib.Parallel(n_jobs=n_jobs)(
+                            chunk_valid = joblib.Parallel(n_jobs=min(n_jobs, max(len(chunk_args), 2)))(
                                 joblib.delayed(_process_chunk_stripmap_worker)(a) for a in chunk_args)
                         del chunk_args
 

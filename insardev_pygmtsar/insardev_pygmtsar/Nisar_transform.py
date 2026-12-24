@@ -15,7 +15,7 @@
 # but it can affect tests that compare crops.
 from .Nisar_align import Nisar_align
 from .utils_satellite import nisar_granule_half_window as _granule_half_window
-from .Stripmap_transform import _date_groups, _align_group_stripmap, _BASELINE_KEYS
+from .Stripmap_transform import _date_groups, _align_dates_stripmap, _BASELINE_KEYS
 # the split of an output chunk into blocks by the radar box of their pixels (shared with insardev_ecef)
 from insardev_toolkit.utils_chunks import radar_boxes as _radar_boxes
 from insardev_toolkit.utils_pool import release_workers
@@ -496,7 +496,7 @@ def _nisar_date_finalize(outdir, prm_rep, prm_ref, scene_name, record_dict, epsg
     has_valid : bool
         Whether any chunk of the item holds a valid output cell.
     baseline : dict, optional
-        The baselines of a repeat date (Stripmap_transform._align_group_stripmap: _BASELINE_KEYS and B_perpendicular, as
+        The baselines of a repeat date (Stripmap_transform._align_finish_baseline: _BASELINE_KEYS and B_perpendicular, as
         SAT_baseline gives them); None (default) on the reference date: BPR and the baseline triples are 0.
     remove_topo_phase : bool, optional
         As transform(): the ref_height attribute is NaN (DEM mode) or reference_height.
@@ -945,9 +945,10 @@ class Nisar_transform(Nisar_align):
                 tmpdir_base = tmpdir if tmpdir is not None else tempfile.gettempdir()
 
                 def process_scene_sequential(scenes, target, debug=False):
-                    """Process a single scene group, one alignment per date: the repeat dates are aligned in parallel, one
-                    date per task (pass A), then the chunks of every date run in one pass (pass B), each pass a loky pool
-                    of its own (loky_pool, n_jobs workers), its workers started for the pass and stopped at its end.
+                    """Process a single scene group, one alignment per date: the repeat dates are aligned in parallel, their
+                    geometry and fit one date per task and their xcorr batches all in one flat list (pass A,
+                    _align_dates_stripmap), then the chunks of every date run in one pass (pass B), each pass a loky pool
+                    of its own (loky_pool, n_jobs workers at most), its workers started for the pass and stopped at its end.
                     Returns whether the scene is kept (False: skipped with a NOTE, nothing of it is kept), as
                     S1.transform() for a burst."""
                     import time
@@ -1011,7 +1012,7 @@ class Nisar_transform(Nisar_align):
                         # Phase 2: one alignment per date: a date's co-pol item and its cross-pol item are one group, the
                         # co-pol first (_date_groups of the stripmap base); the group's PRM, xcorr and baselines are the
                         # co-pol's, and every item of the group is resampled on them. Two passes, each a loky pool of its
-                        # own, as the stripmap transform: A aligns the repeat dates, one date per task; B runs the
+                        # own, as the stripmap transform: A aligns the repeat dates (_align_dates_stripmap); B runs the
                         # chunks of every item of every date
                         all_groups = _date_groups(scene_reps, self.df) + _date_groups(scene_refs, self.df)
                         # the group, whether it is the reference date, its defining item and that item's reference scene
@@ -1023,19 +1024,16 @@ class Nisar_transform(Nisar_align):
                             infos.append(dict(group=group, is_reference=scene_item in scene_refs,
                                               scene_name=scene_item[-1], scene_ref_name=scene_ref[-1]))
 
-                        # Pass A carries the mission object (self), which loky sends with cloudpickle: a mission subclass
-                        # defined in a function or a notebook can be sent by value, the standard library's pickle cannot.
-                        # It runs on a loky pool of its own (loky_pool), its workers started for the pass and stopped at its end
+                        # Pass A: the alignment and the baselines of every repeat group on a loky pool of its own
+                        # (_align_dates_stripmap: the geometry and the fit one date per task, the xcorr batches of all the
+                        # dates in one flat list; in the caller with debug=True, as S1), the baselines with the
+                        # closest-approach search of the NISAR granule; what a date printed and warned is shown in
+                        # all_groups order
                         repeats = [info for info in infos if not info['is_reference']]
-                        # the alignment and the baselines of every repeat group, one task each (in the caller with debug=True,
-                        # as S1), the baselines with the closest-approach search of the NISAR granule; what a task printed
-                        # and warned is shown in all_groups order
-                        with loky_pool():
-                            aligned = joblib.Parallel(n_jobs=n_jobs, backend='sequential' if debug else None)(
-                                joblib.delayed(_align_group_stripmap)(self, info['scene_name'], info['scene_ref_name'],
-                                                                      prm_cache[info['scene_ref_name']], alignment_spacing,
-                                                                      xcorr, n_jobs, debug, half_window=_granule_half_window)
-                                for info in repeats)
+                        aligned = _align_dates_stripmap(self, [(info['scene_name'], info['scene_ref_name'],
+                                                                prm_cache[info['scene_ref_name']]) for info in repeats],
+                                                        alignment_spacing, xcorr, n_jobs, debug,
+                                                        half_window=_granule_half_window)
                         # one registry for the pass: a warning from one location is shown once, as the default filter
                         # showed it when the dates were aligned in this process
                         shown = {}
@@ -1099,12 +1097,15 @@ class Nisar_transform(Nisar_align):
                         # the chunk tasks run on a loky pool of their own (loky_pool, its workers started for the pass and
                         # stopped at its end; with n_jobs=1 in this process, joblib's rule; debug=True does not change pass
                         # B): whether each chunk holds a valid output cell
+                        # a worker per chunk at most (loky starts every worker of the pool), and 2 at least, so one chunk
+                        # runs in a worker too
+                        n_workers = min(n_jobs, max(len(chunk_args), 2))
                         _t0_chunks = time.perf_counter()
                         with loky_pool():
-                            chunk_valid = joblib.Parallel(n_jobs=n_jobs)(
+                            chunk_valid = joblib.Parallel(n_jobs=n_workers)(
                                 joblib.delayed(_process_chunk_nisar_worker)(a) for a in chunk_args)
                         if debug:
-                            print(f'PROFILE: SLC pool ({len(chunk_args)} chunks, {n_jobs} workers) '
+                            print(f'PROFILE: SLC pool ({len(chunk_args)} chunks, {n_workers} workers) '
                                   f'{time.perf_counter() - _t0_chunks:.3f}s')
                         del chunk_args
 

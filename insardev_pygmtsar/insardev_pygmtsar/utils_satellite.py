@@ -4601,12 +4601,14 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     del edges
 
     # Parallel execution (boundary tasks are small): a loky pool of its own (loky_pool), its workers started for these
-    # tasks and stopped when they end; with n_jobs=1 joblib runs the tasks in this process
+    # tasks and stopped when they end; with n_jobs=1 joblib runs the tasks in this process. A worker per task at most:
+    # loky starts every worker of the pool, a worker without a task is a process start for nothing
+    n_workers = min(n_jobs, len(worker_args))
     _t0_bnd = time.perf_counter()
     with loky_pool():
-        results = joblib.Parallel(n_jobs=n_jobs)(joblib.delayed(_process_boundary_worker)(a) for a in worker_args)
+        results = joblib.Parallel(n_jobs=n_workers)(joblib.delayed(_process_boundary_worker)(a) for a in worker_args)
     if debug:
-        print(f'PROFILE: boundary pool ({len(worker_args)} tasks, {n_jobs} workers) {time.perf_counter() - _t0_bnd:.3f}s')
+        print(f'PROFILE: boundary pool ({len(worker_args)} tasks, {n_workers} workers) {time.perf_counter() - _t0_bnd:.3f}s')
     del worker_args
 
     # the grid bounds from the outer lines (the boundary worker's positions); the precise outlines of all the lines, for the
@@ -4764,12 +4766,14 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
         print(f'Computing transform: {len(tile_args)} tiles (row_batch={row_batch})...')
 
     # Process tiles on a loky pool of its own (loky_pool: its workers start for the tiles and stop when they end; with
-    # n_jobs=1 joblib runs the tasks in this process): the workers are reused across tiles, each holds one tile at a time
+    # n_jobs=1 joblib runs the tasks in this process): the workers are reused across tiles, each holds one tile at a time.
+    # A worker per tile at most (loky starts every worker of the pool), and 2 at least, so one tile runs in a worker too
+    n_workers = min(n_jobs, max(len(tile_args), 2))
     _t0_tiles = time.perf_counter()
     with loky_pool():
-        tile_extents = joblib.Parallel(n_jobs=n_jobs)(joblib.delayed(_process_tile_worker)(a) for a in tile_args)
+        tile_extents = joblib.Parallel(n_jobs=n_workers)(joblib.delayed(_process_tile_worker)(a) for a in tile_args)
     if debug:
-        print(f'PROFILE: transform pool ({len(tile_args)} tiles, {n_jobs} workers) {time.perf_counter() - _t0_tiles:.3f}s')
+        print(f'PROFILE: transform pool ({len(tile_args)} tiles, {n_workers} workers) {time.perf_counter() - _t0_tiles:.3f}s')
 
     del tile_args
 
@@ -4824,12 +4828,14 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
             print(f'Computing topo: {len(topo_tile_args)} tiles (margin={margin})...')
 
         # Process tiles on a loky pool of its own (loky_pool: its workers start for the topo tiles and stop when they
-        # end; with n_jobs=1 joblib runs the tasks in this process): each worker holds one tile at a time
+        # end; with n_jobs=1 joblib runs the tasks in this process): each worker holds one tile at a time.
+        # A worker per tile at most (loky starts every worker of the pool), and 2 at least, so one tile runs in a worker too
+        n_workers = min(n_jobs, max(len(topo_tile_args), 2))
         _t0_topo = time.perf_counter()
         with loky_pool():
-            joblib.Parallel(n_jobs=n_jobs)(joblib.delayed(_process_topo_worker)(a) for a in topo_tile_args)
+            joblib.Parallel(n_jobs=n_workers)(joblib.delayed(_process_topo_worker)(a) for a in topo_tile_args)
         if debug:
-            print(f'PROFILE: topo pool ({len(topo_tile_args)} tiles, {n_jobs} workers) {time.perf_counter() - _t0_topo:.3f}s')
+            print(f'PROFILE: topo pool ({len(topo_tile_args)} tiles, {n_workers} workers) {time.perf_counter() - _t0_topo:.3f}s')
 
         del topo_tile_args
 

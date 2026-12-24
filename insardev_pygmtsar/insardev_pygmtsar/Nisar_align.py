@@ -267,6 +267,173 @@ def _xcorr_area_error(scene: str, start, patch_size: int, found: str) -> Runtime
                         f'at least {XCORR_MIN_PATCHES} are needed. {options}.')
 
 
+def _xcorr_fit(batch_results: list, fit: dict, debug: bool = False) -> dict:
+    """
+    The xcorr correction of a repeat date from the results of its batches (the tasks of _xcorr_tasks, NISAR or stripmap).
+
+    The accepted patches of the batches, in batch order, are fitted by utils_satellite.xcorr_fitoffset over the reference file's
+    extent. Fewer accepted patches than the fit needs raise the RuntimeError of _xcorr_area_error (the call stops).
+
+    Parameters
+    ----------
+    batch_results : list of tuple
+        The (results, stops) of every batch (_xcorr_batch), in the order of the tasks.
+    fit : dict
+        The fit arguments _xcorr_tasks returns: scene (the repeat scene), start (its startTime), patch_size, nx, ny (the
+        reference file's extent), rank, n_patches (the patches inside both SLCs), min_response.
+    debug : bool, optional
+        Print the accepted and skipped counts and the fit.
+
+    Returns
+    -------
+    dict
+        The correction of the geometry offsets: ashift, stretch_a, a_stretch_a, rshift, stretch_r, a_stretch_r
+        (the stretches are 0 with rank 1).
+
+    Examples
+    --------
+    >>> _xcorr_fit(batch_results, dict(scene='AL2_129_4450_F4_20150516_HH', start='2015-05-16 03:26:38', patch_size=256,
+    ...                                nx=5670, ny=16896, rank=1, n_patches=363, min_response=0.2))
+    """
+    from .utils_satellite import xcorr_fitoffset, XCORR_MIN_PATCHES
+
+    results = [r for batch, _ in batch_results for r in batch]
+    stops = {k: sum(s[k] for _, s in batch_results) for k in ('gate', 'shift')}
+    min_response = fit['min_response']
+    if debug:
+        print(f"Xcorr results: {len(results)} with response > {min_response}; skipped, re-centring stopped: "
+              f"{stops['gate']} pass not accepted, {stops['shift']} offset beyond {fit['patch_size'] // 8} px")
+
+    # Use shared fitoffset function with full radar extent for normalization
+    corrections = xcorr_fitoffset(results, nx=fit['nx'], ny=fit['ny'], rank=fit['rank'], debug=debug)
+
+    # a date that cannot be aligned stops the call (the transform too): the error names the scene, its date, the counts
+    if corrections is None and len(results) < XCORR_MIN_PATCHES:
+        raise _xcorr_area_error(fit['scene'], fit['start'], fit['patch_size'],
+                                f'{len(results)} of the {fit["n_patches"]} patches inside both SLCs are accepted '
+                                f'(response > {min_response})')
+    if corrections is None:
+        raise RuntimeError("Xcorr fitoffset failed - insufficient valid patches. Scene alignment cannot continue.")
+
+    if debug:
+        print(f"Xcorr fitoffset result:")
+        print(f"  ashift={corrections['ashift']:.4f}, stretch_a={corrections['stretch_a']:.8f}, a_stretch_a={corrections['a_stretch_a']:.8f}")
+        print(f"  rshift={corrections['rshift']:.4f}, stretch_r={corrections['stretch_r']:.8f}, a_stretch_r={corrections['a_stretch_r']:.8f}")
+
+    return corrections
+
+
+def _align_finish(prm_rep: "PRM", prm_ref: "PRM", batch_results: list, fit: dict | None, debug: bool = False) -> "PRM":
+    """
+    The last step of a repeat date's alignment (align_rep, NISAR or stripmap): the xcorr correction (_xcorr_fit of the results
+    of its batches) added to the geometry offsets of prm_rep, then its Doppler with the reference's earth radius.
+
+    Parameters
+    ----------
+    prm_rep : PRM
+        The repeat PRM with the geometry offsets (_align_rep_geometry); changed in place.
+    prm_ref : PRM
+        The reference PRM (its earth_radius).
+    batch_results : list of tuple
+        The (results, stops) of every xcorr batch of the date, in the order of its tasks.
+    fit : dict or None
+        The fit arguments of _xcorr_tasks; None without the xcorr refinement (xcorr=None): the geometry alone.
+    debug : bool, optional
+        Print debug information.
+
+    Returns
+    -------
+    PRM
+        prm_rep, aligned.
+
+    Examples
+    --------
+    >>> prm_rep = _align_finish(prm_rep, prm_ref, batch_results, fit)
+    """
+    import math
+
+    if fit is not None:
+        xcorr_corrections = _xcorr_fit(batch_results, fit, debug=debug)
+
+        # Get geometry from prm_rep
+        geom_ashift = prm_rep.get('ashift') + prm_rep.get('sub_int_a')
+        geom_rshift = prm_rep.get('rshift') + prm_rep.get('sub_int_r')
+        geom_stretch_a = prm_rep.get('stretch_a')
+        geom_stretch_r = prm_rep.get('stretch_r')
+        geom_a_stretch_a = prm_rep.get('a_stretch_a')
+        geom_a_stretch_r = prm_rep.get('a_stretch_r')
+
+        # xcorr found residuals - ADD to geometry
+        ashift_new = geom_ashift + xcorr_corrections['ashift']
+        stretch_a_new = geom_stretch_a + xcorr_corrections['stretch_a']
+        a_stretch_a_new = geom_a_stretch_a + xcorr_corrections['a_stretch_a']
+        rshift_new = geom_rshift + xcorr_corrections['rshift']
+        stretch_r_new = geom_stretch_r + xcorr_corrections['stretch_r']
+        a_stretch_r_new = geom_a_stretch_r + xcorr_corrections['a_stretch_r']
+
+        if debug:
+            print(f"  Xcorr residuals: da={xcorr_corrections['ashift']:.4f}, dr={xcorr_corrections['rshift']:.4f}")
+
+        # Update PRM (split into integer and fractional parts)
+        prm_rep.set(
+            ashift=int(ashift_new) if ashift_new >= 0 else int(ashift_new) - 1,
+            sub_int_a=math.fmod(ashift_new, 1) if ashift_new >= 0 else math.fmod(ashift_new, 1) + 1,
+            stretch_a=stretch_a_new,
+            a_stretch_a=a_stretch_a_new,
+            rshift=int(rshift_new) if rshift_new >= 0 else int(rshift_new) - 1,
+            sub_int_r=math.fmod(rshift_new, 1) if rshift_new >= 0 else math.fmod(rshift_new, 1) + 1,
+            stretch_r=stretch_r_new,
+            a_stretch_r=a_stretch_r_new,
+        )
+
+        if debug:
+            print(f"Xcorr alignment:")
+            print(f"  ashift={ashift_new:.4f}, rshift={rshift_new:.4f}")
+            print(f"  stretch_a={stretch_a_new:.8f}, stretch_r={stretch_r_new:.8f}")
+            print(f"  a_stretch_a={a_stretch_a_new:.8f}, a_stretch_r={a_stretch_r_new:.8f}")
+
+    # Recompute Doppler with earth_radius
+    prm_rep.calc_dop_orb(prm_ref.get('earth_radius'), inplace=True, debug=debug)
+    return prm_rep
+
+
+def _xcorr_run(tasks: list, fit: dict | None, debug: bool = False) -> list:
+    """
+    Run the xcorr batch tasks of one repeat date (align_rep) on a loky pool of its own (loky_pool), its workers started for the
+    xcorr and stopped at its end; inside a task of a loky worker or an outer sequential configuration it changes nothing.
+    The transform runs the batches of all its repeat dates in one pool instead (Stripmap_transform._align_dates_stripmap).
+
+    Parameters
+    ----------
+    tasks : list
+        The joblib.delayed batch tasks of _xcorr_tasks (empty without the xcorr refinement).
+    fit : dict or None
+        The fit arguments of _xcorr_tasks (the patch count of the debug line).
+    debug : bool, optional
+        Print the time of the batches.
+
+    Returns
+    -------
+    list of tuple
+        The (results, stops) of every batch, in the order of the tasks.
+
+    Examples
+    --------
+    >>> batch_results = _xcorr_run(tasks, fit)
+    """
+    import time
+    from joblib import Parallel
+
+    if not tasks:
+        return []
+    t0 = time.perf_counter()
+    with loky_pool():
+        batch_results = Parallel(n_jobs=len(tasks))(tasks)
+    if debug:
+        print(f"PROFILE: xcorr Parallel ({len(tasks)} batches, {fit['n_patches']} patches) {time.perf_counter() - t0:.3f}s")
+    return batch_results
+
+
 class Nisar_align(Nisar_slc):
     """
     Nisar alignment - simpler than S1 (no deramp/reramp needed).
@@ -360,6 +527,39 @@ class Nisar_align(Nisar_slc):
         tuple
             (prm, slc_data, None) or (prm, None) if return_slc=False
         """
+        # the geometry offsets and the xcorr batch tasks, the batches, the fit: the transform runs the batches of all its
+        # repeat dates in one pool (Stripmap_transform._align_dates_stripmap)
+        prm_rep, slc_data, tasks, fit = self._align_rep_geometry(scene_rep, scene_ref, prm_ref, degrees=degrees, debug=debug,
+                                                                 return_slc=return_slc, xcorr=xcorr, n_jobs=n_jobs,
+                                                                 xcorr_min_response=xcorr_min_response)
+        batch_results = _xcorr_run(tasks, fit, debug=debug)
+        prm_rep = _align_finish(prm_rep, prm_ref, batch_results, fit, debug=debug)
+        return prm_rep, slc_data, None  # No reramp_params for Nisar
+
+    def _align_rep_geometry(self, scene_rep: str, scene_ref: str, prm_ref: "PRM",
+                            degrees: float = 12.0 / 3600, debug: bool = False,
+                            return_slc: bool = True,
+                            xcorr: tuple | int | None = (256, 256), n_jobs: int | None = None,
+                            xcorr_min_response: float = 0.2) -> tuple:
+        """
+        The first step of align_rep: the geometry offsets of a repeat scene (SAT_llt2rat of both dates, the bilinear fit) and
+        the tasks of its xcorr batches (_xcorr_tasks). align_rep runs the tasks (_xcorr_run) and the fit (_align_finish).
+
+        Parameters
+        ----------
+        scene_rep, scene_ref, prm_ref, degrees, debug, return_slc, xcorr, n_jobs, xcorr_min_response
+            As align_rep.
+
+        Returns
+        -------
+        tuple
+            (prm_rep, slc_data, tasks, fit): the PRM with the geometry offsets, the SLC (None if return_slc=False), the
+            joblib.delayed xcorr batch tasks and the fit arguments of _xcorr_tasks ([] and None with xcorr=None).
+
+        Examples
+        --------
+        >>> prm_rep, _, tasks, fit = nisar._align_rep_geometry(scene_rep, scene_ref, prm_ref, return_slc=False)
+        """
         import numpy as np
 
         earth_radius = prm_ref.get('earth_radius')
@@ -369,23 +569,17 @@ class Nisar_align(Nisar_slc):
 
         # Extract PRM and orbit for secondary scene (mode=0, no SLC yet)
         prm_rep, orbit_df = self._make_scene(scene_rep, mode=0, debug=debug)
+        # its values as read, before calc_dop_orb below adds the orbit values (the PRM of the result is built from them)
+        prm_dict = {k: v for k, v in prm_rep.df.itertuples()}
 
-        # Compute time difference between frames
-        t1, prf = prm_rep.get('clock_start', 'PRF')
-        t2 = prm_rep.get('clock_start')
-        nl = int((t2 - t1) * prf * 86400.0 + 0.2)
-
-        # Create shifted reference PRM for SAT_llt2rat
-        prm_ref_shifted = PRM(prm_ref)
-        prm_ref_shifted.orbit_df = prm_ref.orbit_df
-        prm_ref_shifted.set(
-            prm_ref.sel('clock_start', 'clock_stop')
-            + nl / prf / 86400.0
-        )
-        prm_ref_shifted.calc_dop_orb(earth_radius, inplace=True, debug=debug)
+        # A copy of the reference PRM for SAT_llt2rat: calc_dop_orb must not change the caller's prm_ref.
+        # GMTSAR's align script shifts its clock by the line offset between the frames, which is 0 for one NISAR frame
+        prm_ref_copy = PRM(prm_ref)
+        prm_ref_copy.orbit_df = prm_ref.orbit_df
+        prm_ref_copy.calc_dop_orb(earth_radius, inplace=True, debug=debug)
 
         # Compute offset from reference to secondary
-        tmpm_dat = prm_ref_shifted.SAT_llt2rat(coords=topo_llt, precise=1, n_jobs=n_jobs, debug=debug)
+        tmpm_dat = prm_ref_copy.SAT_llt2rat(coords=topo_llt, precise=1, n_jobs=n_jobs, debug=debug)
 
         prm_rep.calc_dop_orb(earth_radius, inplace=True, debug=debug)
         tmp1_dat = prm_rep.SAT_llt2rat(coords=topo_llt, precise=1, n_jobs=n_jobs, debug=debug)
@@ -409,16 +603,11 @@ class Nisar_align(Nisar_slc):
         valid_mask = offset_valid_mask(offset_dat, rmax, amax)
         offset_dat_valid = offset_dat[valid_mask]
 
-        # Prepare offset parameters for fitoffset
-        par_tmp = offset_dat_valid.copy()
-        par_tmp[:, 2] += nl
-
-        # Extract PRM (and optionally SLC)
+        # Extract PRM (and optionally SLC): without the SLC, the PRM values and the orbit read above
         if return_slc:
             prm_dict, orbit_df_new, slc_data, _ = self._make_scene(scene_rep, mode=2)
         else:
-            prm_rep_temp, orbit_df_new = self._make_scene(scene_rep, mode=0)
-            prm_dict = {k: v for k, v in prm_rep_temp.df.itertuples()}
+            orbit_df_new = orbit_df
             slc_data = None
 
         # Build PRM from dict
@@ -427,9 +616,10 @@ class Nisar_align(Nisar_slc):
         prm_rep.orbit_df = orbit_df_new
 
         # Apply fitoffset parameters (bilinear offset model stored in PRM)
-        prm_rep.set(PRM.fitoffset(3, 3, par_tmp))
+        prm_rep.set(PRM.fitoffset(3, 3, offset_dat_valid))
 
-        # Xcorr refinement: measure actual offsets and correct geometry alignment
+        # Xcorr refinement: the patches whose offsets correct the geometry alignment
+        tasks, fit = [], None
         if xcorr is not None:
             # Extract patch size from tuple
             xcorr_patch_size = xcorr[0] if isinstance(xcorr, tuple) else int(xcorr)
@@ -437,7 +627,7 @@ class Nisar_align(Nisar_slc):
             if debug:
                 print(f"Running xcorr refinement (patch_size={xcorr_patch_size})...")
 
-            xcorr_corrections = self._xcorr_refine(
+            tasks, fit = self._xcorr_tasks(
                 scene_ref, scene_rep, prm_rep,
                 patch_size=xcorr_patch_size,
                 n_jobs=n_jobs,
@@ -445,49 +635,7 @@ class Nisar_align(Nisar_slc):
                 debug=debug
             )
 
-            import math
-
-            # Get geometry from prm_rep
-            geom_ashift = prm_rep.get('ashift') + prm_rep.get('sub_int_a')
-            geom_rshift = prm_rep.get('rshift') + prm_rep.get('sub_int_r')
-            geom_stretch_a = prm_rep.get('stretch_a')
-            geom_stretch_r = prm_rep.get('stretch_r')
-            geom_a_stretch_a = prm_rep.get('a_stretch_a')
-            geom_a_stretch_r = prm_rep.get('a_stretch_r')
-
-            # xcorr found residuals - ADD to geometry
-            ashift_new = geom_ashift + xcorr_corrections['ashift']
-            stretch_a_new = geom_stretch_a + xcorr_corrections['stretch_a']
-            a_stretch_a_new = geom_a_stretch_a + xcorr_corrections['a_stretch_a']
-            rshift_new = geom_rshift + xcorr_corrections['rshift']
-            stretch_r_new = geom_stretch_r + xcorr_corrections['stretch_r']
-            a_stretch_r_new = geom_a_stretch_r + xcorr_corrections['a_stretch_r']
-
-            if debug:
-                print(f"  Xcorr residuals: da={xcorr_corrections['ashift']:.4f}, dr={xcorr_corrections['rshift']:.4f}")
-
-            # Update PRM (split into integer and fractional parts)
-            prm_rep.set(
-                ashift=int(ashift_new) if ashift_new >= 0 else int(ashift_new) - 1,
-                sub_int_a=math.fmod(ashift_new, 1) if ashift_new >= 0 else math.fmod(ashift_new, 1) + 1,
-                stretch_a=stretch_a_new,
-                a_stretch_a=a_stretch_a_new,
-                rshift=int(rshift_new) if rshift_new >= 0 else int(rshift_new) - 1,
-                sub_int_r=math.fmod(rshift_new, 1) if rshift_new >= 0 else math.fmod(rshift_new, 1) + 1,
-                stretch_r=stretch_r_new,
-                a_stretch_r=a_stretch_r_new,
-            )
-
-            if debug:
-                print(f"Xcorr alignment:")
-                print(f"  ashift={ashift_new:.4f}, rshift={rshift_new:.4f}")
-                print(f"  stretch_a={stretch_a_new:.8f}, stretch_r={stretch_r_new:.8f}")
-                print(f"  a_stretch_a={a_stretch_a_new:.8f}, a_stretch_r={a_stretch_r_new:.8f}")
-
-        # Recompute Doppler with earth_radius
-        prm_rep.calc_dop_orb(earth_radius, inplace=True, debug=debug)
-
-        return prm_rep, slc_data, None  # No reramp_params for Nisar
+        return prm_rep, slc_data, tasks, fit
 
     def _get_h5_path(self, scene: str) -> str:
         """Get HDF5 file path for a scene."""
@@ -500,12 +648,12 @@ class Nisar_align(Nisar_slc):
         pol = record.index.get_level_values(1)[0]
         return f'/science/LSAR/RSLC/swaths/frequency{self.frequency}/{pol}'
 
-    def _xcorr_refine(self, scene_ref: str, scene_rep: str, prm_rep: "PRM",
-                      patch_size: int = 256,
-                      n_jobs: int | None = None, min_response: float = 0.2,
-                      debug: bool = False) -> dict:
+    def _xcorr_tasks(self, scene_ref: str, scene_rep: str, prm_rep: "PRM",
+                     patch_size: int = 256,
+                     n_jobs: int | None = None, min_response: float = 0.2,
+                     debug: bool = False) -> tuple:
         """
-        Measure xcorr offsets and fit the correction to the geometry alignment.
+        The xcorr patches of a repeat date as batch tasks, and the arguments of their fit (_xcorr_fit).
 
         The patches cover the whole reference SLC file. Their spacing per axis is the band's base (band A every other
         window, band B touching windows), 2x denser when the file covers at most 1/2 of its full frame on that axis
@@ -530,19 +678,25 @@ class Nisar_align(Nisar_slc):
         patch_size : int, optional
             Patch size in pixels. Default 256.
         n_jobs : int or None, optional
-            Number of parallel workers. None or -1 (default): all cores.
+            Number of batches: min(n_jobs, patches). None or -1 (default): all cores.
+        min_response : float, optional
+            Minimum correlation response threshold. Default 0.2 matches GMTSAR's SNR=20.
         debug : bool, optional
             Print debug information.
 
         Returns
         -------
-        dict
-            The correction of the geometry offsets: ashift, stretch_a, a_stretch_a, rshift, stretch_r, a_stretch_r
-            (the stretches are 0 with rank 1).
+        tuple
+            (tasks, fit): the joblib.delayed _xcorr_batch task of every batch, in patch order, and the fit arguments
+            (_xcorr_fit: scene, start, patch_size, nx, ny, rank, n_patches, min_response).
+
+        Examples
+        --------
+        >>> tasks, fit = nisar._xcorr_tasks(scene_ref, scene_rep, prm_rep, patch_size=256, n_jobs=16)
         """
         import os
         import numpy as np
-        from joblib import Parallel, delayed
+        from joblib import delayed
         from .utils_nisar import nisar_frame_fraction, nisar_doppler_centroid
 
         if n_jobs is None or n_jobs == -1:
@@ -620,10 +774,11 @@ class Nisar_align(Nisar_slc):
         if debug:
             print(f"Valid patches: {len(patches)}")
 
-        from .utils_satellite import xcorr_fitoffset, XCORR_MIN_PATCHES
+        from .utils_satellite import XCORR_MIN_PATCHES
         # a date that cannot be aligned stops the call (the transform too): the error names the scene, its date, the counts
+        start = self.get_record(scene_rep).startTime.iloc[0]
         if len(patches) < XCORR_MIN_PATCHES:
-            raise _xcorr_area_error(scene_rep, self.get_record(scene_rep).startTime.iloc[0], patch_size,
+            raise _xcorr_area_error(scene_rep, start, patch_size,
                                     f'{len(patches)} of the {n_rows}x{n_cols} grid patches fit inside both SLCs '
                                     f'({ny1}x{nx1} and {ny2}x{nx2})')
 
@@ -654,41 +809,11 @@ class Nisar_align(Nisar_slc):
         n_batches = min(n_jobs, len(patches))
         batch_size = (len(patches) + n_batches - 1) // n_batches
         batches = [patches[i:i+batch_size] for i in range(0, len(patches), batch_size)]
-
-        # Parallel xcorr (batch processing, workers reuse file handles)
-        import time as _time
-        _t0_xcorr = _time.perf_counter()
-        # a loky pool of its own (loky_pool), its workers started for the xcorr and stopped at its end; inside a task of
-        # the transform's alignment pass (joblib's threads in a loky worker) or an outer sequential configuration it
-        # changes nothing
-        with loky_pool():
-            batch_results = Parallel(n_jobs=n_batches)(
-                delayed(_xcorr_batch)(h5_path1, h5_path2, slc_path, batch, patch_size, min_response, cache)
-                for batch in batches
-            )
-        results = [r for batch, _ in batch_results for r in batch]
-        stops = {k: sum(s[k] for _, s in batch_results) for k in ('gate', 'shift')}
-        _t1_xcorr = _time.perf_counter()
-
         if debug:
-            print(f"PROFILE: xcorr Parallel ({n_batches} batches, {n_bands} column bands, {len(patches)} patches) "
-                  f"{_t1_xcorr - _t0_xcorr:.3f}s")
-            print(f"Xcorr results: {len(results)} with response > {min_response}; skipped, re-centring stopped: "
-                  f"{stops['gate']} pass not accepted, {stops['shift']} offset beyond {patch_size // 8} px")
+            print(f"Xcorr batches: {len(batches)} of {len(patches)} patches in {n_bands} column bands")
 
-        # Use shared fitoffset function with full radar extent for normalization
-        corrections = xcorr_fitoffset(results, nx=nx1, ny=ny1, rank=rank, debug=debug)
-
-        if corrections is None and len(results) < XCORR_MIN_PATCHES:
-            raise _xcorr_area_error(scene_rep, self.get_record(scene_rep).startTime.iloc[0], patch_size,
-                                    f'{len(results)} of the {len(patches)} patches inside both SLCs are accepted '
-                                    f'(response > {min_response})')
-        if corrections is None:
-            raise RuntimeError("Xcorr fitoffset failed - insufficient valid patches. Scene alignment cannot continue.")
-
-        if debug:
-            print(f"Xcorr fitoffset result:")
-            print(f"  ashift={corrections['ashift']:.4f}, stretch_a={corrections['stretch_a']:.8f}, a_stretch_a={corrections['a_stretch_a']:.8f}")
-            print(f"  rshift={corrections['rshift']:.4f}, stretch_r={corrections['stretch_r']:.8f}, a_stretch_r={corrections['a_stretch_r']:.8f}")
-
-        return corrections
+        tasks = [delayed(_xcorr_batch)(h5_path1, h5_path2, slc_path, batch, patch_size, min_response, cache)
+                 for batch in batches]
+        fit = dict(scene=scene_rep, start=start, patch_size=patch_size, nx=nx1, ny=ny1, rank=rank,
+                   n_patches=len(patches), min_response=min_response)
+        return tasks, fit
