@@ -184,8 +184,8 @@ class CONAE:
         -------
         geopandas.GeoDataFrame
             One row per product, sorted by startTime, CRS EPSG:4326: sceneName (the product ID, which download takes),
-            platform, pathNumber, frameNumber (CONAE's row), beamMode, polarization, flightDirection, startTime, stopTime,
-            processingLevel, orbit (OL, OLF or OLVF, the most precise first), productionTime, size (the bytes of the files)
+            platform, pathNumber, frameNumber (the whole part of CONAE's row), beamMode, polarization, flightDirection, startTime,
+            stopTime, processingLevel, orbit (OL, OLF or OLVF, the most precise first), productionTime, size (the bytes of the files)
             and geometry (the footprint). One acquisition processed more than once has a row for every product. A product
             whose files are not both on the server is not listed, with a WARNING.
 
@@ -532,7 +532,7 @@ class CONAE:
         path, row, polarization = field('Path'), field('Row'), field('acquiredPols')
         orbit = re.search(r'_L1[A-D]_([A-Z]+)_', next(iter(files)))
         return {'sceneName': scene, 'platform': field('platform'), 'pathNumber': int(path) if path else None,
-                'frameNumber': int(row) if row else None, 'beamMode': field('beamID'),
+                'frameNumber': int(float(row)) if row else None, 'beamMode': field('beamID'),
                 'polarization': polarization.replace('-', '+') if polarization else None,
                 'flightDirection': field('OrbitDirection'), 'startTime': field('startTime', r'<timePeriod>\s*'),
                 'stopTime': field('endTime'), 'processingLevel': field('procLevel'), 'orbit': orbit[1] if orbit else None,

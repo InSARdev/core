@@ -27,6 +27,12 @@ states them).
 ALOS-2 `ecef` rows: `insardev_ecef` turns JAXA's SLC back into pulses and focuses them on the terrain. ALOS-2 ranges have one average
 atmosphere delay of the product put back before the models are applied (a measured constant: no JAXA document at hand states it).
 
+A reflector in ALOS-2 ScanSAR is a row of nearly equal peaks along track, about 15 m apart, and it is the peak at the centre of the row.
+On track 167 desc another strong return on the same range line disturbs the rows of the reflectors #16 and #19 (for #19 a larger
+reflector 248 m away), so the image does not decide which peak is theirs. It is a limit of this viewing geometry: such a reflector-date has no
+position and is left out. On the other track every judged reflector is decided. With the strongest peak taken for each of them the RMSE of track 167 desc is
+6.3 m (`ecef`) and 6.5 m (`pygmtsar`).
+
 SAOCOM rows are per satellite and beam, `insardev_ecef` only (the agency's SLC, turned back into pulses and focused on the terrain); the
 line times are placed on the pulse clock of the instrument, and one range constant per satellite and beam is applied. It is measured on
 these reflectors, so the range of these rows is partly their own calibration (no CONAE document at hand states it). Dates without a published
@@ -48,8 +54,10 @@ RAW store keeps both bursts of an overlap).
 |---|---|---|---|---|---|---|---|---|
 | ALOS-1 FBD | Rosamond (216 asc) | 2007-07-03 – 2007-10-03 | 3 | pygmtsar | −0.06 | +0.36 | 2.15 | JAXA: RMS 9.3 m [1] |
 |  |  |  |  | ecef (RAW) | 0.00 | −0.42 | 1.79 |  |
-| ALOS-2 ScanSAR WBS | Rosamond (167 desc) | 2017-08-27 – 2018-11-04 | 2 | ecef | −0.03 | −0.16 | 6.31 |  |
-|  |  |  |  | pygmtsar | −0.01 | −0.15 | 6.49 | JAXA: maximum 60.77 m [2] |
+| ALOS-2 ScanSAR | Rosamond (167 desc) | 2017-08-27 – 2018-11-04 | 2 | ecef | −0.03 | −0.16 | 1.27 |  |
+|  |  |  |  | pygmtsar | −0.02 | −0.17 | 2.01 | JAXA: maximum 60.77 m [2] |
+| ALOS-2 ScanSAR | Rosamond (67 asc) | 2021-12-02 – 2022-12-15 | 2 | ecef | −0.03 | −0.88 | 2.72 |  |
+|  |  |  |  | pygmtsar | −0.32 | −0.91 | 4.82 | JAXA: maximum 60.77 m [2] |
 | Envisat ASAR IS2 | Rosamond (120 asc) | 2007-07-25 – 2007-10-03 | 3 | pygmtsar | +0.34 | −0.22 | 7.68 | ESA: below 10 m [3] |
 | ERS-2 SAR | Rosamond (120 asc) | 2007-10-03 – 2007-12-12 | 3 | pygmtsar | +0.32 | +2.57 | 16.51 | ESA: mean 25.5 m [4] |
 | NISAR L-band, frequency A | Alaska (15 desc) | 2026-06-27 – 2026-07-21 | 3 | ecef | −0.02 | +0.46 | 4.58 |  |
@@ -114,4 +122,4 @@ RAW store keeps both bursts of an overlap).
 - Envisat and ERS-2 include the ESA geolocation corrections (the transmit-to-receive azimuth term R / c, the measured range constants and,
   for Envisat, the oscillator rate correction). ERS-2 had gyroscope failures, so its azimuth varies from date to date.
 
-Processors: git core 111464f3984d / 213cbd6d45d1 / 27bdc691001e / 8006333c7c8c / 933fe150d724, modules 32cb8e41c9f2 / 64d500fdb100 / dc195765693f / f6d255562439 / f8f8377d355f (dirty). 2026-12-24
+Processors: git core 111464f3984d / 27bdc691001e / 8006333c7c8c / 933fe150d724 / c394196a3194, modules 32cb8e41c9f2 / 64d500fdb100 / dc195765693f / eb8a3528fdfe / f8f8377d355f (dirty). 2026-12-24

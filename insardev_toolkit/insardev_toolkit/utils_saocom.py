@@ -72,7 +72,7 @@ def parse_xemt(text, stem):
     Returns
     -------
     dict
-        'id', 'satellite', 'beam', 'path', 'row', 'acquisition' (the ID of the data take), 'date' (YYYYMMDD), 'produced'
+        'id', 'satellite', 'beam', 'path', 'row' (the whole part), 'acquisition' (the ID of the data take), 'date' (YYYYMMDD), 'produced'
         and 'orbit' (one of ORBITS).
 
     Raises
@@ -97,7 +97,8 @@ def parse_xemt(text, stem):
     if mode != 'SM':
         raise ValueError(f'{stem} is a TOPSAR product (mode {mode}, beam {beam}), only stripmap (SM) is supported')
     return {'id': field('id'), 'satellite': field('platform'), 'beam': beam, 'path': int(field('Path')),
-            'row': int(field('Row')), 'acquisition': field('acqID'),
+            'row': int(float(field('Row'))),            # a short frame lies between two rows: 205.49
+            'acquisition': field('acqID'),
             'date': field('startTime', r'<timePeriod>\s*')[:10].replace('-', ''),
             'produced': field('productionTime'), 'orbit': _NAME.match(stem)[1]}
 
