@@ -19,14 +19,17 @@ dated in the last line). Three numbers per row, over the judged reflector-dates 
 atmosphere to the analysis. NISAR is shown for both frequencies on the reflector grid of each (A 2 x 2 m, B 2 x 8 m: pixels of that grid); its values are from provisional
 pre-release products, accepted as they are.
 
-The ALOS-1 `ecef (RAW)` row: `insardev_ecef` focuses the level 1.0 echoes itself, by backprojection; no range or azimuth constant is
-applied.
+The ALOS-1 `ecef (RAW)` row: `insardev_ecef` focuses the level 1.0 echoes itself, by backprojection. ALOS-1 ranges
+have one average atmosphere delay of the data put back before the models are applied, and one offset of the 28 MHz mode is corrected:
+constants measured on the Rosamond reflectors, so the range of these rows is partly their own calibration (no JAXA document at hand
+states them).
 
 ALOS-2 `ecef` rows: `insardev_ecef` turns JAXA's SLC back into pulses and focuses them on the terrain. ALOS-2 ranges have one average
 atmosphere delay of the product put back before the models are applied (a measured constant: no JAXA document at hand states it).
 
 SAOCOM rows are per satellite and beam, `insardev_ecef` only (the agency's SLC, turned back into pulses and focused on the terrain); the
-line times are placed on the pulse clock of the instrument, and no range or azimuth constant is applied. Dates without a published
+line times are placed on the pulse clock of the instrument, and one range constant per satellite and beam is applied. It is measured on
+these reflectors, so the range of these rows is partly their own calibration (no CONAE document at hand states it). Dates without a published
 ionosphere map are left out.
 
 Sentinel-1 rows are per satellite unit (the unit of each date from the held scene manifest); no published per-unit calibration
@@ -44,7 +47,7 @@ RAW store keeps both bursts of an overlap).
 | Mission | Site (track) | Dates | Number of dates | Preprocessor | Range, samples (median) | Azimuth, lines (median) | RMSE, m (ground) | Published |
 |---|---|---|---|---|---|---|---|---|
 | ALOS-1 FBD | Rosamond (216 asc) | 2007-07-03 – 2007-10-03 | 3 | pygmtsar | −0.06 | +0.36 | 2.15 | JAXA: RMS 9.3 m [1] |
-|  |  |  |  | ecef (RAW) | −0.74 | −0.42 | 10.93 |  |
+|  |  |  |  | ecef (RAW) | 0.00 | −0.42 | 1.79 |  |
 | ALOS-2 ScanSAR WBS | Rosamond (167 desc) | 2017-08-27 – 2018-11-04 | 2 | ecef | −0.03 | −0.16 | 6.31 |  |
 |  |  |  |  | pygmtsar | −0.01 | −0.15 | 6.49 | JAXA: maximum 60.77 m [2] |
 | Envisat ASAR IS2 | Rosamond (120 asc) | 2007-07-25 – 2007-10-03 | 3 | pygmtsar | +0.34 | −0.22 | 7.68 | ESA: below 10 m [3] |
@@ -65,12 +68,12 @@ RAW store keeps both bursts of an overlap).
 |  |  |  |  | pygmtsar | +0.94 | −0.01 | 5.18 |  |
 | NISAR L-band, frequency B | Rosamond (34 asc) | 2026-06-28 – 2026-07-22 | 3 | ecef | 0.00 | −0.05 | 0.74 |  |
 |  |  |  |  | pygmtsar | +0.08 | −0.07 | 7.67 |  |
-| SAOCOM-1A StripMap S4 | CASLEO (41 asc) | 2026-01-24 – 2026-11-08 | 3 | ecef | −0.50 | −0.23 | 4.98 |  |
-| SAOCOM-1B StripMap S4 | CASLEO (41 asc) | 2026-01-16 – 2026-06-09 | 2 | ecef | −0.95 | −0.03 | 7.85 |  |
-| SAOCOM-1A StripMap S3 | El Sosneado (152 desc) | 2026-01-13 – 2026-07-24 | 2 | ecef | −1.47 | −0.85 | 10.85 |  |
-| SAOCOM-1B StripMap S3 | El Sosneado (152 desc) | 2026-02-06 – 2026-11-21 | 3 | ecef | −1.13 | −1.45 | 9.29 |  |
-| SAOCOM-1A StripMap S5 | El Sosneado (42 asc) | 2026-02-04 – 2026-11-19 | 3 | ecef | −1.45 | +0.10 | 12.06 |  |
-| SAOCOM-1B StripMap S5 | El Sosneado (42 asc) | 2026-01-27 – 2026-11-11 | 3 | ecef | +0.89 | −0.25 | 8.03 |  |
+| SAOCOM-1A StripMap S4 | CASLEO (41 asc) | 2026-01-24 – 2026-11-08 | 3 | ecef | +0.06 | −0.23 | 1.96 |  |
+| SAOCOM-1B StripMap S4 | CASLEO (41 asc) | 2026-01-16 – 2026-06-09 | 2 | ecef | −0.01 | −0.03 | 1.13 |  |
+| SAOCOM-1A StripMap S3 | El Sosneado (152 desc) | 2026-01-13 – 2026-07-24 | 2 | ecef | −0.02 | −0.85 | 3.79 |  |
+| SAOCOM-1B StripMap S3 | El Sosneado (152 desc) | 2026-02-06 – 2026-11-21 | 3 | ecef | +0.05 | −1.45 | 4.30 |  |
+| SAOCOM-1A StripMap S5 | El Sosneado (42 asc) | 2026-02-04 – 2026-11-19 | 3 | ecef | +0.03 | +0.10 | 1.96 |  |
+| SAOCOM-1B StripMap S5 | El Sosneado (42 asc) | 2026-01-27 – 2026-11-11 | 3 | ecef | −0.09 | −0.25 | 1.79 |  |
 | Sentinel-1D IW | Oklahoma (107 asc) | 2026-07-25 – 2026-09-23 | 6 | ecef | +0.01 | −0.01 | 0.20 |  |
 |  |  |  |  | pygmtsar | +1.63 | −0.10 | 6.45 |  |
 |  |  |  |  | ecef (RAW) | +0.01 | −0.01 | 0.16 |  |
@@ -111,4 +114,4 @@ RAW store keeps both bursts of an overlap).
 - Envisat and ERS-2 include the ESA geolocation corrections (the transmit-to-receive azimuth term R / c, the measured range constants and,
   for Envisat, the oscillator rate correction). ERS-2 had gyroscope failures, so its azimuth varies from date to date.
 
-Processors: git core 111464f3984d / 213cbd6d45d1 / 8006333c7c8c / eb0047e40386, modules 32cb8e41c9f2 / 64d500fdb100 / f6d255562439 / f8f8377d355f (dirty). 2026-12-24
+Processors: git core 111464f3984d / 213cbd6d45d1 / 27bdc691001e / 8006333c7c8c / 933fe150d724, modules 32cb8e41c9f2 / 64d500fdb100 / dc195765693f / f6d255562439 / f8f8377d355f (dirty). 2026-12-24
