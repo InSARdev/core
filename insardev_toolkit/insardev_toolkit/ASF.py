@@ -1903,14 +1903,20 @@ class ASF(progressbar_joblib):
         processingLevel='RRSD') gives it:
         'NISAR_L1_PR_RSLC_009_019_A_011_4005_DHDH_A_20251229T120541_20251229T120616_P05023_N_F_J_002-RRSD'; an ID whose
         RSLC fileID is not a NISAR product name raises a one-line ValueError before anything is downloaded. Per frame and
-        polarization one file is stored: the crop of one RRSD granule of the frame, its echo cubes cut to the
+        polarization one file is stored: the crop of the RRSD granule of the frame, its echo cubes cut to the
         pulses and columns that hold the echoes of the frame (with a bbox, of the bbox inside the frame) as their stored
         chunks, and every metadata dataset cut to them, with the RSLC's orbit (MOE or POE, its orbitType) added as
-        science/LSAR/RRSD/metadata/orbit (utils_nisar.download_raw). A frame may continue from one granule into the next;
-        the granules are not joined. With a bbox the crop is cut from the granule that has all its pulses, and a bbox whose
-        pulses lie in more than one raises ValueError naming them; without one, from the granule that overlaps the frame
-        most, with a WARNING naming the seconds of the frame it lacks. Its files are named as the RSLC files of the frame
-        with -RRSD before .h5 (utils_nisar.raw_path), <basedir>/019_011/NSR_019_011_20251229T120541_HH-RRSD.h5: raw and
+        science/LSAR/RRSD/metadata/orbit (utils_nisar.download_raw). A frame may continue from one granule into the next.
+        Granules that touch in time with equal radar settings are one recording: each that holds needed pulses gives its own
+        file, with the same range interval and a list of all of them (science/LSAR/RRSD/metadata/pieces, utils_nisar.raw_list);
+        this is decided per frequency (utils_nisar.raw_joined). At such a cut the crop also holds every synthetic aperture that crosses
+        it (with a bbox, of the bbox), past the outline of the frame (utils_nisar.raw_extended).
+        Granules that do not join are not combined: with a bbox the
+        crop is cut from the granule that has all its pulses, and a bbox whose pulses lie in more than one raises ValueError
+        naming them; without one, from the granule that overlaps the frame most, with a WARNING naming the seconds of the
+        frame it lacks. Its files are named as the RSLC files of the frame
+        with -RRSD before .h5 (utils_nisar.raw_path), <basedir>/019_011/NSR_019_011_20251229T120541_HH-RRSD.h5; of several
+        pieces the one with the most needed pulses has this name and the others their number in time order, ..._HH_2-RRSD.h5. Raw and
         SLC files do not collide and may share a base folder. The frequency is required as for NISAR. The catalog entries of the frames (the RSLC frame and the
         RRSD granules, utils_nisar.raw_catalog) are looked up before the download of any mission starts. The account is
         optional, as for NISAR: with one the granules are read directly from ASF, without one through the cache proxy
@@ -2038,7 +2044,7 @@ class ASF(progressbar_joblib):
             NISAR RRSD: the pulses and columns that hold the echoes of the bbox (utils_nisar.raw_window at the Doppler
             centroid of the RSLC frame, widened by half the synthetic aperture) inside those of the frame, rounded
             outward to the echo cube's chunks; a bbox whose echoes miss the frame's raises ValueError ('Bbox ... does
-            not intersect scene'), and one whose pulses lie in more than one RRSD granule raises too. The same 20 km
+            not intersect scene'), and one whose pulses lie in RRSD granules that do not join raises too. The same 20 km
             minimum and checks apply.
         session : asf_search.ASFSession, optional
             Authenticated session. Created automatically if None.
@@ -2067,8 +2073,8 @@ class ASF(progressbar_joblib):
             <S1x>_<DTID>_<POL>.dat and datatake/annotation/<S1x>_<DTID>_<POL>.safe, the key read from the burst's stored
             manifest, utils_S1.raw_exists): a burst whose files all exist is skipped without network access.
             The files of a NISAR RRSD frame are those of its RSLC fileID with -RRSD before .h5 (utils_nisar.raw_path,
-            utils_nisar.raw_complete), apart from its SLC files: a frame whose files all exist is skipped without network
-            access.
+            utils_nisar.raw_complete), apart from its SLC files, and every piece that they list: a frame whose files all exist
+            is skipped without network access.
         retries : int, optional
             Number of attempts of each request, the first one included; 0 makes one attempt, as 1 does
             (HTTP.attempts). For the byte ranges of NISAR, ALOS-2, ALOS-1 and S1 RAW (direct and cache proxy) the attempts
@@ -2376,7 +2382,7 @@ class ASF(progressbar_joblib):
             if df is not None:
                 results.append(df)
 
-        # Download NISAR raw (RRSD) frames: per frame and polarization the crop of its RRSD granule
+        # Download NISAR raw (RRSD) frames: per frame and polarization the crop of its RRSD granules
         if nisarraw_needed:
             df = utils_nisar.download_raw(self, basedir, nisarraw_needed, pols, frequency, bbox, n_jobs, skip_exist,
                                           retries, timeout_second, min_rate, min_rate_window, debug, nisarraw_catalog,

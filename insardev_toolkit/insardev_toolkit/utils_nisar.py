@@ -25,7 +25,9 @@ RSLC frames of ASF.search to them, raw_catalog finds the frames and granules of 
 centroid LUT and the outline of an RSLC frame for its raw crop, metadata_walk fetches a granule's HDF5 structure block by block (breadth first, one
 request per dependency step) before h5py reads it, in both formats of the granules (superblock version 0 with symbol
 table groups, and superblock version 2 with version 2 object headers, compact and dense links and dense attributes),
-and raw_metadata and raw_writer make the crop file of one polarization.
+and raw_metadata and raw_writer make the crop file of one polarization. One recording may be stored in several granules that touch in time:
+raw_joined and raw_pieces decide which granules continue it, in which frequencies; each gives its own file (raw_path with a
+piece number), and every file lists them all (raw_list, raw_listed).
 
 The crop of a NISAR raw (L0B RRSD) granule: the chunk index of an echo cube and the pulses and columns that hold the
 echoes of a region.
@@ -570,9 +572,15 @@ def direct_reader(url, auth_tuple, http_session, min_rate, min_rate_window, retr
     return read_ranges, read_block
 
 
-# The seconds before and after an RSLC frame's name times in which an RRSD granule can have echoes of the frame: the beam points
-# forward, so the echoes of a line come before its zero-Doppler time, and the synthetic aperture extends them on both sides
-_RAW_NEIGHBOUR_SECONDS = 10
+# The seconds before and after an RSLC frame's name times in which an RRSD granule can have echoes of its crop: the beam points
+# forward, so the echoes of a line come before its zero-Doppler time, the synthetic aperture extends them on both sides, and at a
+# joined cut the crop reaches up to two apertures farther (raw_extended)
+_RAW_NEIGHBOUR_SECONDS = 15
+# The largest pulse gap in seconds between two RRSD granules of one recording: a few pulse intervals. A longer gap leaves a hole in
+# the synthetic aperture
+_RAW_JOIN_GAP = 0.002
+# The group of a crop file that lists the files of its date (raw_list)
+_RAW_LIST = 'science/LSAR/RRSD/metadata/pieces'
 # NISAR raw (L0B RRSD) granule name (fileID), one observation (a piece of a datatake in one radar mode) without frame, mode or polarization:
 # level config product cycle track direction segment start stop crid coverage source counter
 RAW_NAME = re.compile(
@@ -1819,15 +1827,68 @@ def raw_window(orbit, utc, near_range, spacing, columns, bbox, wavelength, doppl
     utc = np.asarray(utc, dtype=float).ravel()
     start, end, nearest, farthest = raw_echoes(orbit, 0.5 * (utc[0] + utc[-1]), bbox, wavelength, doppler, heights,
                                                antenna_length, outline)
+    pulses = raw_pulses(utc, start, end)
+    span = raw_columns(near_range, spacing, columns, nearest, farthest, chirp_samples, column_offset)
+    return None if pulses is None or span is None else pulses + span
+
+
+def raw_pulses(utc, start, end):
+    """
+    The pulses of a granule that hold the times [start, end], as raw_window takes them.
+
+    Parameters
+    ----------
+    utc : array_like
+        The pulse times, ascending, in seconds.
+    start, end : float
+        The first and last time (raw_echoes), in the same seconds.
+
+    Returns
+    -------
+    tuple of int or None
+        ``(first, end)``, end exclusive: from the last pulse at or before start to the first pulse at or after end, clipped to
+        the granule; None when the times miss it.
+
+    Examples
+    --------
+    >>> raw_pulses([10.0, 10.5, 11.0, 11.5], 10.6, 10.9)
+    (1, 3)
+    """
+    utc = np.asarray(utc, dtype=float).ravel()
     if end < utc[0] or start > utc[-1]:
         return None
-    pulse_start = max(0, int(np.searchsorted(utc, start, side='right')) - 1)
-    pulse_end = min(len(utc) - 1, int(np.searchsorted(utc, end, side='left'))) + 1
-    column_start = int(math.floor((nearest - float(near_range)) / float(spacing) + float(column_offset)))
-    column_end = int(math.ceil((farthest - float(near_range)) / float(spacing) + float(column_offset))) + int(chirp_samples)
-    if column_end <= 0 or column_start >= int(columns):
+    return (max(0, int(np.searchsorted(utc, start, side='right')) - 1),
+            min(len(utc) - 1, int(np.searchsorted(utc, end, side='left'))) + 1)
+
+
+def raw_columns(near_range, spacing, columns, nearest, farthest, chirp_samples, column_offset):
+    """
+    The columns of an echo cube that hold the echoes from the slant ranges [nearest, farthest], as raw_window takes them.
+
+    The granules of one recording start at different slant ranges: the same range interval is other columns in each.
+
+    Parameters
+    ----------
+    near_range, spacing, columns, chirp_samples, column_offset
+        As raw_window takes them.
+    nearest, farthest : float
+        The slant ranges in metres (raw_echoes).
+
+    Returns
+    -------
+    tuple of int or None
+        ``(first, end)``, end exclusive, clipped to the cube; None when it holds none of them.
+
+    Examples
+    --------
+    >>> raw_columns(1000.0, 10.0, 200, 1500.0, 1800.0, 20, 0.5)
+    (50, 101)
+    """
+    first = int(math.floor((nearest - float(near_range)) / float(spacing) + float(column_offset)))
+    end = int(math.ceil((farthest - float(near_range)) / float(spacing) + float(column_offset))) + int(chirp_samples)
+    if end <= 0 or first >= int(columns):
         return None
-    return pulse_start, pulse_end, max(0, column_start), min(int(columns), column_end)
+    return max(0, first), min(int(columns), end)
 
 
 def raw_echoes(orbit, guess, bbox, wavelength, doppler, heights=(-500.0, 9000.0), antenna_length=12.0, outline=None):
@@ -1873,14 +1934,8 @@ def raw_echoes(orbit, guess, bbox, wavelength, doppler, heights=(-500.0, 9000.0)
         layers.append((height, beam_time, beam_range, zero_time, zero_range))
     beam_times = np.concatenate([layer[1] for layer in layers])
     far_range = float(max(layer[2].max() for layer in layers))
-    position, velocity = orbit_state(orbit, 0.5 * (float(beam_times.min()) + float(beam_times.max())))
-    distance = float(np.linalg.norm(position))
-    # the ellipsoid's geocentric radius under the satellite: a b / sqrt(b^2 cos^2 + a^2 sin^2) of its geocentric latitude
-    sine = float(position[2]) / distance
-    polar = _A * (1.0 - _F)
-    radius = _A * polar / math.sqrt(polar ** 2 * (1.0 - sine ** 2) + _A ** 2 * sine ** 2)
-    ground_speed = float(np.linalg.norm(velocity)) * radius / distance
-    half = float(wavelength) * far_range / (2.0 * float(antenna_length) * ground_speed)
+    middle = 0.5 * (float(beam_times.min()) + float(beam_times.max()))
+    half = 0.5 * raw_aperture(orbit, middle, wavelength, far_range, antenna_length)
     nearest, farthest = math.inf, -math.inf
     for height, beam_time, _, zero_time, zero_range in layers:
         points = _ecef(lon, lat, height)
@@ -1891,6 +1946,47 @@ def raw_echoes(orbit, guess, bbox, wavelength, doppler, heights=(-500.0, 9000.0)
         if inside.any():
             nearest = min(nearest, float(zero_range[inside].min()))
     return float(beam_times.min()) - half, float(beam_times.max()) + half, nearest, farthest
+
+
+def raw_aperture(orbit, time, wavelength, slant_range, antenna_length=12.0):
+    """
+    The synthetic aperture at a slant range: how long the beam sees one ground point, wavelength * R / (antenna_length * v_ground).
+
+    Parameters
+    ----------
+    orbit : dict
+        The orbit, as raw_window takes it.
+    time : float
+        The time of the ground speed, in seconds of the orbit's day.
+    wavelength : float
+        The radar wavelength in metres.
+    slant_range : float
+        The slant range R in metres.
+    antenna_length : float, optional
+        The antenna length along the track in metres, as raw_window takes it. Default 12.0.
+
+    Returns
+    -------
+    float
+        The full echo duration in seconds.
+
+    Raises
+    ------
+    ValueError
+        The time leaves the orbit.
+
+    Examples
+    --------
+    >>> raw_aperture(orbit, 43200.0, 0.2384, 950000.0)
+    """
+    position, velocity = orbit_state(orbit, float(time))
+    distance = float(np.linalg.norm(position))
+    # the ellipsoid's geocentric radius under the satellite: a b / sqrt(b^2 cos^2 + a^2 sin^2) of its geocentric latitude
+    sine = float(position[2]) / distance
+    polar = _A * (1.0 - _F)
+    radius = _A * polar / math.sqrt(polar ** 2 * (1.0 - sine ** 2) + _A ** 2 * sine ** 2)
+    ground_speed = float(np.linalg.norm(velocity)) * radius / distance
+    return float(wavelength) * float(slant_range) / (float(antenna_length) * ground_speed)
 
 
 def raw_overlaps(names, raws):
@@ -2017,6 +2113,210 @@ def raw_rows(frames, raws):
         print(f'WARNING: {len(dropped)} NISAR frames are dropped: no RRSD granule overlaps them '
               f'({dropped[0]} ...).')
     return gpd.GeoDataFrame.from_features(rows, crs='EPSG:4326')
+
+
+def raw_joined(before, after):
+    """
+    The frequencies in which an RRSD granule continues the recording of the granule before it.
+
+    The radar keeps its pulse sequence over such a cut: the first pulse of `after` follows the last one of `before` within
+    _RAW_JOIN_GAP, and a frequency joins when its radar settings are equal in both.
+
+    Parameters
+    ----------
+    before, after : dict
+        A granule: 'start' and 'stop', its first and last pulse time in seconds, and 'bands', {frequency: its radar settings, a
+        tuple (centre frequency, range bandwidth, chirp slope, chirp duration, slant range spacing)}.
+
+    Returns
+    -------
+    list of str
+        The frequencies that join ('A', 'B'); empty when none does.
+
+    Examples
+    --------
+    >>> a = {'start': 0.0, 'stop': 9.9995, 'bands': {'A': (1.239e9, 20e6), 'B': (1.2935e9, 5e6)}}
+    >>> b = {'start': 10.0, 'stop': 12.0, 'bands': {'A': (1.239e9, 40e6), 'B': (1.2935e9, 5e6)}}
+    >>> raw_joined(a, b)
+    ['B']
+    """
+    if not 0 < after['start'] - before['stop'] <= _RAW_JOIN_GAP:
+        return []
+    return [f for f in ('A', 'B') if f in before['bands'] and before['bands'][f] == after['bands'].get(f)]
+
+
+def raw_missing(needed, span):
+    """
+    The parts of the times needed that lie before and after a span of pulses.
+
+    Parameters
+    ----------
+    needed : tuple of float
+        The first and last time needed.
+    span : tuple of float
+        The first and last pulse time.
+
+    Returns
+    -------
+    list of tuple
+        The (start, end) of each part; empty when the span holds the times needed.
+
+    Examples
+    --------
+    >>> raw_missing((5.0, 12.0), (0.0, 10.0))
+    [(10.0, 12.0)]
+    """
+    parts = [(needed[0], min(needed[1], span[0])), (max(needed[0], span[1]), needed[1])]
+    return [(a, b) for a, b in parts if a < b]
+
+
+def raw_pieces(granules, needed, whole=False, main=None):
+    """
+    The granules a crop is cut from, in time order: those that hold needed pulses of one recording.
+
+    The granules that join one after another (raw_joined) make a chain. The chain is the first granule's; with `whole`, the first
+    one, in the order of the granules, that lacks no needed pulse which another granule holds. Of its granules those with
+    needed pulses are taken. The one with the most of them is the main piece (of equal ones the first in the order). A
+    frequency of another piece is used when it joins at every cut from the main piece to it; a piece with none is left out.
+
+    Parameters
+    ----------
+    granules : list of dict
+        The granules as raw_joined takes them, in the order of preference, each with 'raw' (its fileID), 'pulses' (how many
+        needed pulses it has) and 'held' (True: it has every echo cube of the crop, so that it can be the main piece).
+    needed : tuple of float
+        The first and last time needed.
+    whole : bool, optional
+        True: only a chain with every needed pulse that a granule holds. Default False.
+    main : str or None, optional
+        The 'raw' of the main piece, when it is known. Default None.
+
+    Returns
+    -------
+    list of dict or None
+        The granules used, each with 'joined' (its frequencies used) and 'main' (bool); None when no chain has all the pulses.
+
+    Examples
+    --------
+    >>> radar = {'A': (1.239e9, 40e6)}
+    >>> long = {'raw': 'long', 'start': 0.0, 'stop': 9.9995, 'bands': radar, 'pulses': 8000, 'held': True}
+    >>> tail = {'raw': 'tail', 'start': 10.0, 'stop': 12.0, 'bands': radar, 'pulses': 2000, 'held': True}
+    >>> [(p['raw'], p['joined'], p['main']) for p in raw_pieces([tail, long], (6.0, 11.0))]
+    [('long', ['A'], True), ('tail', ['A'], False)]
+    """
+    ordered = sorted(granules, key=lambda g: g['start'])
+    chains = [[ordered[0]]]
+    for before, after in zip(ordered, ordered[1:]):
+        if raw_joined(before, after):
+            chains[-1].append(after)
+        else:
+            chains.append([after])
+    names = [g['raw'] for g in granules]
+    for chain in sorted(chains, key=lambda c: min(names.index(g['raw']) for g in c)):
+        members = [g for g in chain if g['start'] < needed[1] and g['stop'] > needed[0]]
+        if not members and granules[0] in chain:
+            members = [granules[0]]
+        heads = [g for g in members if g['held'] and main in (None, g['raw'])]
+        if not heads:
+            continue
+        head = min(heads, key=lambda g: (-g['pulses'], names.index(g['raw'])))
+        at = members.index(head)
+        pieces = [{**head, 'joined': [f for f in ('A', 'B') if f in head['bands']], 'main': True}]
+        for step in (-1, 1):
+            joined, k = pieces[0 if step < 0 else -1]['joined'], at + step
+            while 0 <= k < len(members):
+                cut = (members[k], members[k - step]) if step < 0 else (members[k - step], members[k])
+                joined = [f for f in raw_joined(*cut) if f in joined]
+                if not joined:
+                    break
+                pieces.insert(0 if step < 0 else len(pieces), {**members[k], 'joined': joined, 'main': False})
+                k += step
+        if not whole or not any(g['start'] < b and a < g['stop'] for g in granules if g['held']
+                                for a, b in raw_missing(needed, (pieces[0]['start'], pieces[-1]['stop']))):
+            return pieces
+    return None
+
+
+def raw_cuts(granules, main, frequencies):
+    """
+    The joined cuts on both sides of a granule: where the recording goes on into the next granule in every frequency of the crop.
+
+    Parameters
+    ----------
+    granules : list of dict
+        The granules as raw_joined takes them, each with 'raw' (its fileID).
+    main : str
+        The 'raw' of the granule from which the cuts are followed, one granule after another.
+    frequencies : list of str
+        The frequencies of the crop ('A', 'B'), those of the granules' 'bands'. A cut at which one of them does not join ends the
+        recording.
+
+    Returns
+    -------
+    tuple
+        ``(cuts, (start, stop))``: the times of the cuts, ascending, and the first and last pulse time of the joined granules.
+
+    Examples
+    --------
+    >>> radar = {'A': (1.239e9, 40e6)}
+    >>> long = {'raw': 'long', 'start': 0.0, 'stop': 9.5, 'bands': radar}
+    >>> tail = {'raw': 'tail', 'start': 9.501, 'stop': 12.0, 'bands': radar}
+    >>> raw_cuts([tail, long], 'long', ['A'])
+    ([9.5005], (0.0, 12.0))
+    """
+    ordered = sorted(granules, key=lambda g: g['start'])
+    first = last = [g['raw'] for g in ordered].index(main)
+    while first > 0 and raw_joined(ordered[first - 1], ordered[first]) == sorted(frequencies):
+        first -= 1
+    while last < len(ordered) - 1 and raw_joined(ordered[last], ordered[last + 1]) == sorted(frequencies):
+        last += 1
+    cuts = [0.5 * (a['stop'] + b['start']) for a, b in zip(ordered[first:last], ordered[first + 1:last + 1])]
+    return cuts, (ordered[first]['start'], ordered[last]['stop'])
+
+
+def raw_extended(needed, cuts, recording, aperture, limits=(-math.inf, math.inf)):
+    """
+    The times needed of a frame, with every synthetic aperture that crosses a joined cut next to them.
+
+    An SLC frame ends short of a cut because the aperture of its last ground points would be split there. Joined echoes are not
+    split: the ground between the frames on both sides of the cut can be focused, when a crop holds its whole aperture. An aperture
+    that crosses the cut lies within one aperture of it, so the times needed are extended to that much on both sides of a cut
+    which they reach over or come within one aperture of. The rule looks at the times needed as given, never at the
+    extended ones: it does not run on from cut to cut.
+
+    Parameters
+    ----------
+    needed : tuple of float
+        The first and last time needed by the frame, or by the bbox inside the frame.
+    cuts, recording
+        The joined cuts and the first and last pulse time of the joined granules (raw_cuts). Nothing is extended beyond them.
+    aperture : float
+        The longest synthetic aperture of the crop in seconds (raw_aperture at its farthest slant range).
+    limits : tuple of float, optional
+        The first and last time that the bbox needs without the frame. The extension stays inside them, and a cut outside them
+        is not used: no aperture of the bbox crosses it. Default: no limits, without a bbox.
+
+    Returns
+    -------
+    tuple of float
+        The first and last time needed; never less than given.
+
+    Examples
+    --------
+    >>> raw_extended((0.0, 10.0), [12.0, 14.0], (0.0, 100.0), 3.0)
+    (0.0, 15.0)
+    >>> raw_extended((0.0, 10.0), [12.0], (0.0, 100.0), 3.0, (0.0, 11.0))
+    (0.0, 10.0)
+    """
+    start, end = needed
+    if start >= end:
+        # a bbox that misses the frame
+        return needed
+    for cut in cuts:
+        if limits[0] < cut < limits[1] and needed[0] - aperture <= cut <= needed[1] + aperture:
+            start = min(start, max(cut - aperture, limits[0], recording[0]))
+            end = max(end, min(cut + aperture, limits[1], recording[1]))
+    return start, end
 
 
 def raw_catalog(ids, retries, timeout_second):
@@ -2674,10 +2974,13 @@ def raw_writer(out_path, pol, entries, cubes):
     return contextlib.contextmanager(stream)()
 
 
-def raw_path(basedir, rslc_id, pol):
+def raw_path(basedir, rslc_id, pol, piece=None):
     """
     The file of one polarization of a NISAR raw (L0B RRSD) frame: the RSLC download's file name of the frame
     (ASF._nisar_path) with -RRSD before .h5, so that raw and SLC files of a frame may share a base folder.
+
+    A frame cut from several touching granules has one file per granule: the main piece's name is the one above, the others carry
+    their number before -RRSD.
 
     Parameters
     ----------
@@ -2687,26 +2990,149 @@ def raw_path(basedir, rslc_id, pol):
         The RSLC fileID of the frame (its RRSD ID without '-RRSD').
     pol : str
         The polarization, e.g. 'HH'.
+    piece : int or None, optional
+        The number of a piece other than the main one, from 1 in time order. Default None: the main piece, or the only one.
 
     Returns
     -------
     str
-        <basedir>/<track>_<frame>/NSR_<track>_<frame>_<start>_<pol>-RRSD.h5.
+        <basedir>/<track>_<frame>/NSR_<track>_<frame>_<start>_<pol>-RRSD.h5, with a piece number
+        NSR_<track>_<frame>_<start>_<pol>_<piece>-RRSD.h5.
 
     Examples
     --------
     >>> raw_path('raw', 'NISAR_L1_PR_RSLC_009_019_A_011_4005_DHDH_A_20251229T120541_20251229T120616_P05023_N_F_J_002', 'HH')
     'raw/019_011/NSR_019_011_20251229T120541_HH-RRSD.h5'
+    >>> raw_path('raw', 'NISAR_L1_PR_RSLC_009_019_A_011_4005_DHDH_A_20251229T120541_20251229T120616_P05023_N_F_J_002', 'HH', 2)
+    'raw/019_011/NSR_019_011_20251229T120541_HH_2-RRSD.h5'
     """
     from .ASF import ASF
     path = ASF._nisar_path(basedir, rslc_id, pol)
-    return path[:-len('.h5')] + '-RRSD.h5'
+    return path[:-len('.h5')] + ('' if piece is None else f'_{piece}') + '-RRSD.h5'
+
+
+def raw_list(pieces, number, units):
+    """
+    The group of a crop file that lists all the files of its date and polarization, as raw_writer's entries.
+
+    Written only when the crop has several pieces: a file without the group is the whole crop. Every file of the date holds the same
+    lists, one row per piece in time order, and its own number.
+
+    Parameters
+    ----------
+    pieces : list of dict
+        The pieces in time order, each with 'raw' (the granule's fileID), 'file' (the file name), 'joined' (its frequencies),
+        'span' (the first and last pulse time of the file) and 'ranges' ({frequency: the slant ranges in metres of the first
+        and last column of the file}).
+    number : int
+        The number of the file's own piece, from 1.
+    units : str
+        The units of the pulse times, 'seconds since <UTC>'.
+
+    Returns
+    -------
+    dict
+        The entries of science/LSAR/RRSD/metadata/pieces: the group, 'number', 'granuleId', 'fileName', 'listOfFrequencies' (such as
+        'AB'), 'UTCtime' (pieces x 2, with units) and per frequency 'slantRangeA', 'slantRangeB' (pieces x 2; NaN for a
+        piece without the frequency).
+
+    Examples
+    --------
+    >>> pieces = [{'raw': 'G1', 'file': 'a.h5', 'joined': ['A'], 'span': (1.0, 2.0), 'ranges': {'A': (9e5, 9.1e5)}},
+    ...           {'raw': 'G2', 'file': 'b.h5', 'joined': ['A'], 'span': (2.0005, 3.0), 'ranges': {'A': (9e5, 9.1e5)}}]
+    >>> raw_list(pieces, 2, 'seconds since 2025-12-29T00:00:00')['science/LSAR/RRSD/metadata/pieces/number']['value']
+    array(2, dtype=uint8)
+    """
+    none = (math.nan, math.nan)
+    values = {'number': np.asarray(number, dtype=np.uint8),
+              'granuleId': np.array([p['raw'].encode() for p in pieces]),
+              'fileName': np.array([p['file'].encode() for p in pieces]),
+              'listOfFrequencies': np.array([''.join(p['joined']).encode() for p in pieces]),
+              'UTCtime': np.array([p['span'] for p in pieces], dtype=float)}
+    for f in sorted({f for p in pieces for f in p['joined']}):
+        values[f'slantRange{f}'] = np.array([p['ranges'].get(f, none) for p in pieces], dtype=float)
+    entries = {_RAW_LIST: {'kind': 'group', 'attrs': {}}}
+    for name, value in values.items():
+        attrs = {'UTCtime': {'units': np.bytes_(units.encode())}}.get(
+            name, {'units': np.bytes_(b'meters')} if name.startswith('slantRange') else {})
+        entries[f'{_RAW_LIST}/{name}'] = {'kind': 'dataset', 'attrs': attrs, 'value': value, 'dtype': value.dtype, 'chunks': None,
+                                          'compression': None, 'compression_opts': None, 'shuffle': False}
+    return entries
+
+
+def raw_listed(path):
+    """
+    The list of pieces of an existing crop file, as raw_list wrote it.
+
+    Parameters
+    ----------
+    path : str
+        The crop file.
+
+    Returns
+    -------
+    dict
+        {name of the dataset: its value}; empty for a file without the list, whose crop has one piece.
+
+    Examples
+    --------
+    >>> raw_listed('raw/019_011/NSR_019_011_20251229T120541_HH-RRSD.h5')
+    """
+    from .utils_files import h5open
+    with h5open(path) as h5:
+        return {name: ds[()] for name, ds in h5[_RAW_LIST].items()} if _RAW_LIST in h5 else {}
+
+
+def raw_stored(basedir, rslc_id, pol):
+    """
+    Whether the crop of one polarization of a NISAR raw (RRSD) frame is stored: its file and every file that it lists, each with the
+    same list. A piece with another list belongs to a crop of another box, which an interrupted download did not replace.
+
+    Parameters
+    ----------
+    basedir, rslc_id, pol
+        As raw_path takes them.
+
+    Returns
+    -------
+    bool
+        False when a file is missing or lists other pieces; an empty file raises (utils_files.exists).
+
+    Examples
+    --------
+    >>> raw_stored('raw', 'NISAR_L1_PR_RSLC_009_019_A_011_4005_DHDH_A_20251229T120541_20251229T120616_P05023_N_F_J_002', 'HH')
+    False
+    """
+    import os
+    from .utils_files import exists
+    path = raw_path(basedir, rslc_id, pol)
+    if not exists(path):
+        return False
+    listed = raw_listed(path)
+
+    def held(number, name):
+        """Whether the listed file exists and is the piece `number` of the same list.
+
+        Examples
+        --------
+        >>> held(1, b'NSR_019_011_20251229T120541_HH-RRSD.h5')
+        """
+        file = os.path.join(os.path.dirname(path), name.decode())
+        if not exists(file):
+            return False
+        own = raw_listed(file)
+        return (own.keys() == listed.keys() and own['number'] == number
+                and all(np.array_equal(own[key], value, equal_nan=value.dtype.kind == 'f')
+                        for key, value in listed.items() if key != 'number'))
+
+    # every listed file is checked, so that an empty one raises
+    return all([held(number, name) for number, name in enumerate(listed.get('fileName', []), 1)])
 
 
 def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, retries, timeout_second, min_rate,
                  min_rate_window, debug, catalog, origin=None, store=None, compress=False):
-    """Internal: download NISAR raw (L0B RRSD) frames from ASF: per ID and polarization one crop file of one RRSD
-    granule of the frame, the echoes of the frame (or of the bbox inside it) and every metadata dataset cut to them.
+    """Internal: download NISAR raw (L0B RRSD) frames from ASF: per ID and polarization one crop file of each RRSD granule
+    that holds needed pulses, the echoes of the frame (or of the bbox inside it) and every metadata dataset cut to them.
 
     An ID is `<RSLC fileID>-RRSD` (ASF.search(..., processingLevel='RRSD')); its catalog entry (raw_catalog) names the RSLC
     frame, the RRSD granule that overlaps it most and the others that can have echoes of it. The IDs are downloaded one after
@@ -2749,20 +3175,30 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     measured. The pulses of all frequencies are their union, rounded out to the cubes' chunk rows and clipped to the
     pulses; the columns rounded out to the chunk columns and clipped.
 
-    The granule of the crop: a frame may continue from one granule into the next, and one file is cut from one granule (the
-    pieces are not joined). The pulses needed are the times of the window before any clipping (raw_echoes). With a bbox,
-    the granule that overlaps the frame most is used when it has them. When another granule of the frame has some of those
-    it lacks, in the same echo cubes, the granule that has them all is used instead, with one line naming it, and when no
-    granule has them all a ValueError names the granules. Without a bbox the granule that overlaps the frame most is used.
-    Pulses that the granule used lacks (without a bbox, those of its neighbours; the end of the datatake; a change of the
-    radar mode) are left out of the crop, with one WARNING naming their times.
+    The granules of the crop: a frame may continue from one granule into the next. The pulses needed are the times of the window
+    before any clipping (raw_echoes). When the granule that overlaps the frame most lacks some of them, the others of the
+    frame that can have them are read (metadata only), and raw_pieces takes those that hold needed pulses of one recording: the
+    pulses of one granule follow those of the one before within _RAW_JOIN_GAP, and the centre frequency, range bandwidth,
+    chirp and range spacing of a frequency are equal (raw_joined). Each gives one file. The piece with the most needed
+    pulses has the frame's file name, the others carry their number in time order (raw_path), and every file lists all of them
+    (raw_list); a crop of one piece has no list. The range interval is one for all pieces: the slant ranges of the window,
+    converted to columns with each piece's own first slant range and rounded out to its chunks. A frequency that does not join
+    at a cut is left out of the pieces beyond it, with a WARNING.
+    At a cut that joins in every frequency of the crop, the pulses needed are extended to hold each synthetic aperture that crosses
+    the cut (raw_cuts, raw_extended): the frame's outline ends short of the cut, where the SLC could not be focused, and joined
+    echoes can. The granules after a cut are therefore looked up also when the crop only comes near it, up to two apertures past
+    the pulses needed. A bbox is extended only inside the pulses that it needs itself.
+    Granules that join in no frequency are not combined: with a bbox, the granule that has all the pulses which any of
+    them has is used, with one line naming it, and when none has them all a ValueError names the granules; without a bbox
+    the granule that overlaps the frame most is used. Pulses that no piece has (without a bbox, also those of granules that do
+    not join; the end of the datatake; a change of the radar mode) are left out of the crop, with one WARNING naming their times.
 
     Per polarization (T + R for each transmit group T and R of its listOfRxPolarizations whose echo cube exists): the
     chunks of the window from the cube's chunk index (chunk_btree, chunk_index: the B-tree nodes of the window's chunk
     rows only), the metadata (raw_metadata) with the RSLC's orbit added as the group
     science/LSAR/RRSD/metadata/orbit (its datasets unchanged: values, attributes, dtype, chunks, compression; the group's
     attribute source the RSLC fileID), and the file written as its chunks arrive (raw_writer), named by raw_path of the
-    RSLC fileID: <basedir>/<track>_<frame>/NSR_<track>_<frame>_<start>_<pol>-RRSD.h5. Raw and SLC files do not collide:
+    RSLC fileID: <basedir>/<track>_<frame>/NSR_<track>_<frame>_<start>_<pol>-RRSD.h5 (and ..._<pol>_<piece>-RRSD.h5). Raw and SLC files do not collide:
     they may share a base folder.
 
     Parameters
@@ -2785,7 +3221,8 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
         Threads of the cache route's block reads (HTTP.download_jobs). None uses 8 for every mission, capped at two
         per CPU; 1 or debug reads them one after another. The direct route reads them one after another.
     skip_exist : bool
-        True skips the polarizations whose files exist (raw_path; an empty file raises); False downloads them again.
+        True skips the polarizations whose files exist, the listed pieces included (raw_stored; an empty file raises), and of an
+        incomplete one the pieces stored with the same list; False downloads them again.
     retries : int
         Attempts without a byte of each read, the first one included (HTTP.attempts, HTTP.resumed).
     timeout_second : float
@@ -2797,7 +3234,7 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     debug : bool
         Print the windows of every ID.
     catalog : dict
-        The catalog entries of the IDs as raw_catalog gives them: 'rslc', 'rslc_url', 'raw', 'url' and 'others' are read.
+        The catalog entries of the IDs as raw_catalog gives them.
     origin : str or None
         The base URL of ASF.download(origin=...): the cache route's requests read from it as plain files. Default None.
     store : str or None
@@ -2818,8 +3255,8 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
         <UTC>' units (naming the dataset); an orbit whose steps are not uniform (naming the granule); an RSLC without
         science/LSAR/RSLC/metadata/orbit, or an RRSD granule with science/LSAR/RRSD/metadata/orbit (naming it); frequencies A and B
         with other pulse times; echo cubes of other chunk rows; a frame that meets no pulse of the granule; a bbox whose
-        window does not meet the frame's ("Bbox ... does not intersect scene"); a bbox whose pulses lie in more than one
-        granule (naming the granules, their pulse times and the times needed); all before an echo of the ID is read.
+        window does not meet the frame's ("Bbox ... does not intersect scene"); a bbox whose pulses lie in granules that do not
+        join (naming the granules, their pulse times and the times needed); all before an echo of the ID is read.
 
     Examples
     --------
@@ -2857,25 +3294,30 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     linear = ['HH', 'HV', 'VH', 'VV']
     swaths = 'science/LSAR/RRSD/swaths'
 
-    def granule(gid, url, head=None, gap=16 * 1024 * 1024):
+    def granule(kept, gid, url, head=None, gap=16 * 1024 * 1024):
         """The file object of granule gid (_NisarRemoteFile, its size from the superblock, its first request head bytes:
         None is _NisarRemoteFile's default) and its readers on the route: (remote, read_ranges, read_block, read_single),
-        read_single None on the direct route; gap the merge gap of the direct route's read_ranges (direct_reader).
+        read_single None on the direct route; gap the merge gap of the direct route's read_ranges (direct_reader). kept
+        holds those of the granules of the ID already opened: their bytes are not read again.
 
         Examples
         --------
-        >>> remote, read_ranges, read_block, read_single = granule('NISAR_L0_PR_RRSD_...', url, _NISAR_RAW_HEAD_BYTES,
+        >>> remote, read_ranges, read_block, read_single = granule({}, 'NISAR_L0_PR_RRSD_...', url, _NISAR_RAW_HEAD_BYTES,
         ...                                                        _RAW_DIRECT_GAP)
         """
+        if gid in kept:
+            return kept[gid]
         if direct:
             read_ranges, read_block = direct_reader(url, (asf.username, asf.password), asf._get_asf_session(), min_rate,
                                                     min_rate_window, retries, timeout_second, gid, lambda: None, gap)
-            return _NisarRemoteFile(read_ranges, head=head), read_ranges, read_block, None
+            kept[gid] = _NisarRemoteFile(read_ranges, head=head), read_ranges, read_block, None
+            return kept[gid]
         held = []
         read_ranges, read_block, read_single = cache_reader(proxy, gid, lambda: held[0].size, min_rate, min_rate_window,
                                                             retries, timeout_second, plain, store, compress)
         held.append(_NisarRemoteFile(read_ranges, head=head))
-        return held[0], read_ranges, read_block, read_single
+        kept[gid] = held[0], read_ranges, read_block, read_single
+        return kept[gid]
 
     def epoch(h5, path, name):
         """The epoch of the 'seconds since <UTC>' units of the dataset path of h5; name is the granule, for the message.
@@ -2904,43 +3346,182 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
         return (min(w[0] for w in windows), max(w[1] for w in windows), min(w[2] for w in windows),
                 max(w[3] for w in windows))
 
-    def pulse_span(gid, url, cubes, day):
-        """The first and last pulse time of the RRSD granule gid in seconds of the day `day`, from its metadata; None when it
-        lacks one of the echo cubes (another radar mode, whose pulses are not those of the crop).
+    def piece(h5, remote, gid, cubes, txs, day, needed, spans):
+        """The RRSD granule gid (open: h5 over remote) as a piece of a crop, from its metadata, as raw_pieces takes it. cubes: {(pol, F):
+        path} of the echo cubes of the crop, txs: the transmit groups of its frequencies, day: the day of its times, needed: the
+        first and last time needed, spans: {F: (nearest, farthest, chirp samples, column offset or None)} the range interval of
+        the crop. 'bands' holds the frequencies that have the settings, every echo cube and a column of the interval,
+        'columns', 'slant' and 'chunks' their columns of the interval, slant ranges and chunk shape (cropped).
 
         Examples
         --------
-        >>> pulse_span('NISAR_L0_PR_RRSD_...', url, [f'{swaths}/frequencyA/txH/rxH/HH'], datetime(2025, 12, 29))
+        >>> piece(h5, remote, 'NISAR_L0_PR_RRSD_...', {('HH', 'A'): f'{swaths}/frequencyA/txH/rxH/HH'}, {'A': ['txH']},
+        ...       datetime(2025, 12, 29), (43200.0, 43203.0), {'A': (9e5, 9.1e5, 1571, 18.133)})
         """
-        remote = granule(gid, url, _NISAR_RAW_HEAD_BYTES, _RAW_DIRECT_GAP)[0]
-        metadata_walk(remote, _raw_skip(pols, letters))
-        with h5open(remote) as h5:
-            if any(cube not in h5 for cube in cubes):
-                return None
-            path = cubes[0].rsplit('/', 2)[0] + '/UTCtime'
-            shift = (epoch(h5, path, gid) - day).total_seconds()
-            return float(h5[path][0]) + shift, float(h5[path][-1]) + shift
+        settings = ('centerFrequency', 'rangeBandwidth', 'chirpSlope', 'chirpDuration', 'slantRangeSpacing')
+        found = {f: f'{swaths}/frequency{f}/{txs[f][0]}' for f in spans if all(c in h5 for (_, g), c in cubes.items() if g == f)}
+        if not found:
+            return None
+        # the RSLC's orbit is added to the crop of every piece
+        if 'science/LSAR/RRSD/metadata/orbit' in h5:
+            raise ValueError(f'NISAR RRSD {gid} holds science/LSAR/RRSD/metadata/orbit: the RSLC orbit cannot be added to its crop')
+        sieve = h5.id.get_access_plist().get_sieve_buf_size()
+        remote.prefetch([r for tx in found.values() for name, blocks in
+                         (('UTCtime', None), ('slantRange', None), *((name, None) for name in settings))
+                         if f'{tx}/{name}' in h5 for r in _value_ranges(h5[f'{tx}/{name}'], blocks, sieve)])
+        own = {'raw': gid, 'held': len(found) == len(spans), 'bands': {}, 'columns': {}, 'slant': {}, 'chunks': {}}
+        for f, tx in found.items():
+            path = f'{tx}/UTCtime'
+            utc = np.asarray(h5[path][()], dtype=float) + (epoch(h5, path, gid) - day).total_seconds()
+            if 'utc' not in own:
+                own.update(utc=utc, start=float(utc[0]), stop=float(utc[-1]))
+            if any(f'{tx}/{name}' not in h5 for name in settings) or not np.array_equal(utc, own['utc']):
+                continue
+            slant = h5[f'{tx}/slantRange'][()]
+            nearest, farthest, chirp, offset = spans[f]
+            values = tuple(float(h5[f'{tx}/{name}'][()]) for name in settings)
+            columns = ((0, len(slant)) if offset is None else
+                       raw_columns(slant[0], values[-1], len(slant), nearest, farthest, chirp, offset))
+            if columns is None or columns[0] >= columns[1]:
+                continue
+            own['bands'][f], own['columns'][f], own['slant'][f] = values, columns, slant
+            own['chunks'][f] = h5[next(c for (_, g), c in cubes.items() if g == f)].chunks
+        own['pulses'] = int(((own['utc'] >= needed[0]) & (own['utc'] <= needed[1])).sum())
+        return own
 
-    def missing(needed, span):
-        """The parts of the times needed (start, end) before and after the span (first, last) of a granule's pulses.
+    def cropped(own, needed):
+        """A piece (piece) with its crop for the times needed, rounded out to the chunks: 'window' {F: (P0, P1, C0, C1)}, 'span' the first
+        and last pulse time and 'ranges' {F: the first and last slant range} (raw_list).
 
         Examples
         --------
-        >>> missing((5.0, 12.0), (0.0, 10.0))
-        [(10.0, 12.0)]
+        >>> cropped(own, (43200.0, 43203.0))['window']
         """
-        parts = [(needed[0], min(needed[1], span[0])), (max(needed[0], span[1]), needed[1])]
-        return [(a, b) for a, b in parts if a < b]
+        utc, (first, end) = own['utc'], raw_pulses(own['utc'], *needed)
+        window, ranges = {}, {}
+        for f, (c0, c1) in own['columns'].items():
+            (rows, cols), slant = own['chunks'][f], own['slant'][f]
+            window[f] = (first // rows * rows, min(len(utc), -(-end // rows) * rows),
+                         c0 // cols * cols, min(len(slant), -(-c1 // cols) * cols))
+            ranges[f] = (float(slant[window[f][2]]), float(slant[window[f][3] - 1]))
+        p0, p1 = next(iter(window.values()))[:2]
+        return {**own, 'window': window, 'span': (float(utc[p0]), float(utc[p1 - 1])), 'ranges': ranges}
+
+    def same_list(path, listed):
+        """Whether the crop file path exists with the list of pieces `listed` (raw_list's entries): the same piece of the same crop.
+
+        Examples
+        --------
+        >>> same_list('raw/019_011/NSR_019_011_20251229T120541_HH_2-RRSD.h5', raw_list(pieces, 2, units))
+        """
+        if not exists(path):
+            return False
+        old = raw_listed(path)
+        new = {name.rsplit('/', 1)[1]: e['value'] for name, e in listed.items() if e['kind'] == 'dataset'}
+        return old.keys() == new.keys() and all(np.array_equal(old[k], v, equal_nan=v.dtype.kind == 'f') for k, v in new.items())
+
+    def indexes(raw, h5, read_ranges, cubes):
+        """The chunk index root and the chunk shape of every echo cube {(pol, F): path} of the granule raw, from its object header
+        (the hard link's address): ({(pol, F): chunk_btree's answer}, the chunk rows of them all).
+
+        Examples
+        --------
+        >>> trees, rows = indexes('NISAR_L0_PR_RRSD_...', h5, read_ranges, {('HH', 'A'): f'{swaths}/frequencyA/txH/rxH/HH'})
+        """
+        trees = {}
+        for key, path in cubes.items():
+            group, name = path.rsplit('/', 1)
+            # the group held while its link is read (a temporary group's identifier is closed under the call)
+            parent = h5[group]
+            trees[key] = chunk_btree(read_ranges, parent.id.links.get_info(name.encode()).u)
+        rows = {tree['chunk'][0] for tree in trees.values()}
+        if len(rows) != 1:
+            raise ValueError(f'NISAR RRSD {raw}: echo cubes of other chunk rows {sorted(rows)}')
+        columns_chunk = {}
+        for (pol, f), tree in trees.items():
+            if columns_chunk.setdefault(f, tree['chunk'][1]) != tree['chunk'][1]:
+                raise ValueError(f'NISAR RRSD {raw} frequency{f}: echo cubes of other chunk columns')
+        return trees, rows.pop()
+
+    def save(raw, h5, readers, trees, cubes_at, pol, pol_windows, added, out_path):
+        """Download the crop of one polarization of the granule raw (h5, open over readers[0] of granule()) to out_path: its chunks, its
+        metadata and the entries added. cubes_at: {(pol, F): path}, pol_windows: {F: (P0, P1, C0, C1)}.
+
+        Examples
+        --------
+        >>> save('NISAR_L0_PR_RRSD_...', h5, granule({}, 'NISAR_L0_PR_RRSD_...', url), trees, cubes, 'HH',
+        ...      {'A': (512, 1024, 0, 512)}, moe, 'raw/019_011/NSR_019_011_20251229T120541_HH-RRSD.h5')
+        """
+        remote, read_ranges, read_block, read_single = readers
+        cubes, kept = {}, {}
+        for f, (p0, p1, c0, c1) in pol_windows.items():
+            tree = trees[(pol, f)]
+            rows, cols = tree['chunk'][:2]
+            found = chunk_index(read_ranges, tree['btree'], tree['chunk'], (p0 // rows, -(-p1 // rows)))
+            kept[f] = [c for c in found if c0 // cols <= c['col'] < -(-c1 // cols)]
+            ds = h5[cubes_at[(pol, f)]]
+            cubes[f] = dict(shape=ds.shape, dtype=ds.dtype, chunks=ds.chunks, compression=ds.compression,
+                            compression_opts=ds.compression_opts, shuffle=ds.shuffle, attrs=dict(ds.attrs),
+                            window=(p0, p1, c0, c1))
+        entries = raw_metadata(h5, remote, pol, pol_windows)
+        entries.update(added)
+        out_name = os.path.basename(out_path)
+        # the chunks are written as they arrive; an upload (store) writes no file, the answers are stored
+        if store is None:
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            writer = raw_writer(out_path, pol, entries, cubes)
+        else:
+            writer = contextlib.nullcontext()
+        total = sum(c['size'] for chunks in kept.values() for c in chunks)
+        with tqdm(desc=out_name[:-len('.h5')], total=total, unit='B', unit_scale=True, unit_divisor=1024,
+                  smoothing=0) as pbar, writer as write:
+            for f, chunks in kept.items():
+                at = {c['offset']: c for c in chunks}
+                if direct:
+                    # chunk-aligned regions of at most _NISAR_BLOCK_BYTES, gaps up to 16 MB read through
+                    for start, length, region in ASF._nisar_merge_chunks_to_regions(
+                            chunks, 16 * 1024 * 1024, max_size=_NISAR_BLOCK_BYTES):
+                        data = memoryview(read_block(start, start + length, pbar,
+                                                     f'downloading {raw} bytes {start}..{start + length}'))
+                        for c in region:
+                            write(f, c['row'], c['col'], data[c['offset'] - start:c['offset'] - start + c['size']],
+                                  c['mask'])
+                        del data
+                    continue
+                # the cache route: the blocks of the multi-offset request, a block outside its limits chunk by
+                # chunk; the results in their order
+                p0, p1, c0, c1 = pol_windows[f]
+                rows, cols = trees[(pol, f)]['chunk'][:2]
+                plan = []
+                for block in bbox_blocks({'chunks': chunks}, p0 // rows, -(-p1 // rows), c0 // cols,
+                                         -(-c1 // cols)):
+                    if MIN_MULTI_BLOCK <= block['total_size'] <= MAX_MULTI_BLOCK:
+                        plan.append(('block', block['chunks'],
+                                     functools.partial(read_block, ASF._cache_runs(block['chunks']))))
+                    else:
+                        plan += [('single', [(o, n)], functools.partial(read_single, o, n))
+                                 for o, n in block['chunks']]
+                with contextlib.closing(in_order((task for _, _, task in plan), jobs)) as results:
+                    for (kind, pieces, _), result in zip(plan, results):
+                        # a block: (answers, cache_hit); a single chunk: (offset, length, content)
+                        pairs = block_chunks(pieces, result[0]) if kind == 'block' else [(result[0], result[2])]
+                        pbar.update(sum(n for _, n in pieces))
+                        if store is None:
+                            for offset, data in pairs:
+                                c = at[offset]
+                                write(f, c['row'], c['col'], data, c['mask'])
+                        del pairs, result
+        written.append(out_name)
 
     written = []
-    # an ID whose bbox lies in another granule of its frame returns to the queue with that granule
-    queue = [(i, catalog[i]) for i in dict.fromkeys(ids)]
+    # an ID whose main granule is another one of its frame returns to the queue with that granule and the readers opened
+    queue = [(i, catalog[i], {}) for i in dict.fromkeys(ids)]
     while queue:
-        i, entry = queue.pop(0)
+        i, entry, kept = queue.pop(0)
         rslc, raw = entry['rslc'], entry['raw']
 
         # b. the frame of each requested frequency from the RSLC (a frequency it lacks: A's frame, scaled below)
-        remote = granule(rslc, entry['rslc_url'])[0]
+        remote = granule(kept, rslc, entry['rslc_url'])[0]
         frames = {}
         with h5open(remote) as h5:
             parameters = 'science/LSAR/RSLC/metadata/processingInformation/parameters'
@@ -2977,7 +3558,8 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
 
         # c. the RRSD granule, open for the rest of the ID: its 16 MiB head, then its structure block by block
         # (metadata_walk, all but what the requested polarizations and frequencies leave out), before any h5py read
-        remote, read_ranges, read_block, read_single = granule(raw, entry['url'], _NISAR_RAW_HEAD_BYTES, _RAW_DIRECT_GAP)
+        readers = granule(kept, raw, entry['url'], _NISAR_RAW_HEAD_BYTES, _RAW_DIRECT_GAP)
+        remote, read_ranges = readers[:2]
         walked = metadata_walk(remote, _raw_skip(pols, letters))
         if debug:
             print(f'NISAR RRSD {raw}: structure {walked}')
@@ -3047,29 +3629,17 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
             todo = ASF._nisar_pols(pols, available, i)
             # the files that exist are not downloaded again (an upload checks no product)
             if skip_exist and store is None:
-                todo = [p for p in todo if not exists(raw_path(basedir, rslc, p))]
+                todo = [p for p in todo if not raw_stored(basedir, rslc, p)]
             if not todo:
                 continue
 
-            # the chunk index root and the chunk shape of every cube to read (its object header: the hard link's address)
-            trees = {}
-            for pol in todo:
-                for f, path in cubes_of[pol].items():
-                    group, name = path.rsplit('/', 1)
-                    # the group held while its link is read (a temporary group's identifier is closed under the call)
-                    parent = h5[group]
-                    trees[(pol, f)] = chunk_btree(read_ranges, parent.id.links.get_info(name.encode()).u)
-            rows = {tree['chunk'][0] for tree in trees.values()}
-            if len(rows) != 1:
-                raise ValueError(f'NISAR RRSD {raw}: echo cubes of other chunk rows {sorted(rows)}')
-            rows = rows.pop()
-            columns_chunk = {}
-            for (pol, f), tree in trees.items():
-                if columns_chunk.setdefault(f, tree['chunk'][1]) != tree['chunk'][1]:
-                    raise ValueError(f'NISAR RRSD {raw} frequency{f}: echo cubes of other chunk columns')
+            # the chunk index root and the chunk shape of every cube to read
+            cubes = {(pol, f): path for pol in todo for f, path in cubes_of[pol].items()}
+            trees, rows = indexes(raw, h5, read_ranges, cubes)
+            columns_chunk = {f: tree['chunk'][1] for (pol, f), tree in trees.items()}
 
             # d. the window of each frequency: the frame's, and with a bbox its intersection with the bbox's
-            windows, spans = {}, []
+            windows, spans, intervals, limits = {}, [], {}, []
             guess = 0.5 * (utc[present[0]][0] + utc[present[0]][-1])
             for f in sorted({f for pol, f in trees}):
                 frame, g = frames[f]
@@ -3100,6 +3670,7 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
                     raise ValueError(f'NISAR RRSD {i}: the frame meets no pulse and column of {raw}')
                 echoes = [raw_echoes(orbit, guess, None, wavelength[f], line, outline=frame['outline']) for line in lines]
                 span = (min(e[0] for e in echoes), max(e[1] for e in echoes))
+                interval = (min(e[2] for e in echoes), max(e[3] for e in echoes))
                 if bbox is not None:
                     # the region the transform processes: its grid rectangles of the bbox plus 100 m
                     # (utils_grid.transform_region), in every UTM zone of the frame outline's longitude span (its
@@ -3117,14 +3688,27 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
                         window = None
                     echoes = [raw_echoes(orbit, guess, region, wavelength[f], line) for line in lines]
                     span = (max(span[0], min(e[0] for e in echoes)), min(span[1], max(e[1] for e in echoes)))
+                    interval = (max(interval[0], min(e[2] for e in echoes)), min(interval[1], max(e[3] for e in echoes)))
+                    limits.append((min(e[0] for e in echoes), max(e[1] for e in echoes)))
                 if window is not None and not offset:
                     window = (window[0], window[1], 0, columns)
                 windows[f] = (window, columns)
                 spans.append(span)
-            # the granule of the crop: the first of the frame's granules that lacks no pulse needed which another one has
+                intervals[f] = (*interval, chirp, offset.get('column_offset'))
+            # the granules of the crop: this one, and when it lacks pulses needed those of the frame that have them
             needed = (min(s[0] for s in spans), max(s[1] for s in spans))
-            held = {raw: (float(utc[present[0]][0]), float(utc[present[0]][-1]))}
-            lost = missing(needed, held[raw])
+            held = (float(utc[present[0]][0]), float(utc[present[0]][-1]))
+            lost = raw_missing(needed, held)
+            # the longest synthetic aperture of the crop, and the times the bbox needs without the frame (raw_extended)
+            aperture = max(raw_aperture(orbit, 0.5 * (needed[0] + needed[1]), wavelength[f], intervals[f][1]) for f in intervals)
+            limits = (min(t[0] for t in limits), max(t[1] for t in limits)) if limits else (-math.inf, math.inf)
+            # the times that can be needed: past an end of this granule within one aperture, two apertures more
+            reach = (min(needed[0], max(needed[0] - 2 * aperture, limits[0]))
+                     if held[0] >= needed[0] - aperture and held[0] > limits[0] else needed[0],
+                     max(needed[1], min(needed[1] + 2 * aperture, limits[1]))
+                     if held[1] <= needed[1] + aperture and held[1] < limits[1] else needed[1])
+            extended = False
+            pieces = []
 
             def clock(span):
                 """The times of a span, seconds of the day of UTCtime's epoch, as 'HH:MM:SS.sss to HH:MM:SS.sss'.
@@ -3136,104 +3720,101 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
                 """
                 return ' to '.join((day + timedelta(seconds=t)).strftime('%H:%M:%S.%f')[:-3] for t in span)
 
-            if lost and bbox is not None:
-                for other in entry['others']:
-                    # the times of a name are whole seconds: a granule that can have a lost pulse is read
-                    first, last = ((other[k] - day).total_seconds() for k in ('start', 'stop'))
-                    if any(first - 1 < b and a < last + 1 for a, b in lost):
-                        found = pulse_span(other['raw'], other['url'], [cubes_of[pol][f] for pol, f in trees], day)
-                        if found is not None:
-                            held[other['raw']] = found
-                chosen = [g for g, own in held.items()
-                          if not any(first < b and a < last for a, b in missing(needed, own) for first, last in held.values())]
-                if not chosen:
+            area = 'frame' if bbox is None else 'bbox'
+            # the times of a name are whole seconds: a granule that can have a pulse needed is read
+            near = [o for o in entry['others'] if any((o['start'] - day).total_seconds() - 1 < b
+                                                      and a < (o['stop'] - day).total_seconds() + 1
+                                                      for a, b in raw_missing(reach, held))]
+            if near:
+                found = [piece(h5, remote, raw, cubes, txs, day, needed, intervals)]
+                for other in near:
+                    other_remote = granule(kept, other['raw'], other['url'], _NISAR_RAW_HEAD_BYTES, _RAW_DIRECT_GAP)[0]
+                    metadata_walk(other_remote, _raw_skip(pols, letters))
+                    with h5open(other_remote) as other_h5:
+                        own = piece(other_h5, other_remote, other['raw'], cubes, txs, day, needed, intervals)
+                    if own is not None:
+                        found.append(own)
+                pieces = raw_pieces(found, needed, bbox is not None, raw if entry.get('main') else None)
+                if pieces is None:
                     raise ValueError(f'NISAR RRSD {i}: the pulses of bbox {bbox}, {clock(needed)}, lie in more than one '
                                      f'granule, which are not joined (take a bbox inside one): '
-                                     f'{", ".join(f"{g} {clock(own)}" for g, own in held.items())}')
-                if chosen[0] != raw:
-                    print(f'NISAR RRSD {i}: the pulses of the bbox, {clock(needed)}, are taken from {chosen[0]}, not {raw}')
-                    other = next(o for o in entry['others'] if o['raw'] == chosen[0])
-                    queue.insert(0, (i, {**entry, **other, 'others': []}))
+                                     + ', '.join(f'{g["raw"]} {clock((g["start"], g["stop"]))}' for g in found if g['held']))
+                main = next(p['raw'] for p in pieces if p['main'])
+                wider = raw_extended(needed, *raw_cuts(found, main, list(intervals)), aperture, limits)
+                if wider != needed:
+                    needed, extended = wider, True
+                    pieces = raw_pieces(found, needed, bbox is not None, main)
+                if main != raw:
+                    if len(pieces) == 1:
+                        print(f'NISAR RRSD {i}: the pulses of the {area}, {clock(needed)}, are taken from {main}, not {raw}')
+                    # the same crop with the main piece as its granule; the other pieces stay with it
+                    names = [p['raw'] for p in pieces if not p['main']]
+                    others = [{k: entry[k] for k in ('raw', 'url', 'bytes', 'start', 'stop')}, *entry['others']]
+                    chosen = next(o for o in others if o['raw'] == main)
+                    queue.insert(0, (i, {**entry, **chosen, 'others': [o for o in others if o['raw'] in names], 'main': True}, kept))
                     continue
+                lost = raw_missing(needed, (pieces[0]['start'], pieces[-1]['stop']))
+            if len(pieces) > 1:
+                print(f'NISAR RRSD {i}: the pulses of the {area}, {clock(needed)}, lie in {len(pieces)} granules of one '
+                      f'recording, one file each: '
+                      + ', '.join(f'{p["raw"]} {clock((p["start"], p["stop"]))}' for p in pieces))
+                for f in windows:
+                    apart = [p['raw'] for p in pieces if f not in p['joined']]
+                    if apart:
+                        print(f'WARNING: NISAR RRSD {i} frequency{f}: the recording of {raw} does not continue in '
+                              f'{", ".join(apart)}: no echoes of frequency{f} are taken from there.')
             if lost:
-                print(f'WARNING: NISAR RRSD {i}: {raw} lacks {sum(b - a for a, b in lost):.1f} s of the '
-                      f'{needed[1] - needed[0]:.1f} s of pulses of the {"frame" if bbox is None else "bbox"} '
+                lacking = f'{raw} lacks' if len(pieces) < 2 else f'{", ".join(p["raw"] for p in pieces)} lack'
+                print(f'WARNING: NISAR RRSD {i}: {lacking} {sum(b - a for a, b in lost):.1f} s of the '
+                      f'{needed[1] - needed[0]:.1f} s of pulses of the {area} '
                       f'({", ".join(clock(part) for part in lost)}).')
             if any(w is None for w, _ in windows.values()):
                 raise ValueError(f"Bbox {bbox} does not intersect scene")
             # the pulses of all frequencies, and the columns, rounded out to the chunks and clipped
-            first_pulse = min(w[0] for w, _ in windows.values()) // rows * rows
-            end_pulse = min(pulses, -(-max(w[1] for w, _ in windows.values()) // rows) * rows)
+            spans = [w[:2] for w, _ in windows.values()] + ([raw_pulses(utc[present[0]], *needed)] if extended else [])
+            first_pulse = min(first for first, _ in spans) // rows * rows
+            end_pulse = min(pulses, -(-max(end for _, end in spans) // rows) * rows)
             windows = {f: (first_pulse, end_pulse, w[2] // columns_chunk[f] * columns_chunk[f],
                            min(columns, -(-w[3] // columns_chunk[f]) * columns_chunk[f]))
                        for f, (w, columns) in windows.items()}
             if debug:
                 print(f'NISAR RRSD {i}: {raw} windows (pulses and columns) {windows}')
 
-            # f. each polarization: its chunks, its metadata, its file
+            # f. each piece and polarization: its chunks, its metadata, its file; the files of a date list each other
+            pieces = [cropped(p, needed) for p in pieces] if len(pieces) > 1 else []
+            units = day.strftime('seconds since %Y-%m-%dT%H:%M:%S')
+            lists = {}
+            for pol in todo:
+                # a polarization without a frequency that joins has the main piece only
+                files = [{**p, 'joined': [f for f in p['joined'] if (pol, f) in cubes]} for p in pieces]
+                files = [p for p in files if p['joined']]
+                files = files if len(files) > 1 else []
+                for number, p in enumerate(files, 1):
+                    p['path'] = raw_path(basedir, rslc, pol, None if p['main'] else number)
+                    p['file'] = os.path.basename(p['path'])
+                    p['ranges'] = {f: p['ranges'][f] for f in p['joined']}
+                lists[pol] = {p['raw']: (p, raw_list(files, number, units)) for number, p in enumerate(files, 1)}
             for pol in todo:
                 pol_windows = {f: windows[f] for f in ('A', 'B') if f in cubes_of[pol] and f in windows}
-                cubes, kept = {}, {}
-                for f, (p0, p1, c0, c1) in pol_windows.items():
-                    tree = trees[(pol, f)]
-                    cols = tree['chunk'][1]
-                    found = chunk_index(read_ranges, tree['btree'], tree['chunk'], (p0 // rows, -(-p1 // rows)))
-                    kept[f] = [c for c in found if c0 // cols <= c['col'] < -(-c1 // cols)]
-                    ds = h5[cubes_of[pol][f]]
-                    cubes[f] = dict(shape=ds.shape, dtype=ds.dtype, chunks=ds.chunks, compression=ds.compression,
-                                    compression_opts=ds.compression_opts, shuffle=ds.shuffle, attrs=dict(ds.attrs),
-                                    window=(p0, p1, c0, c1))
-                entries = raw_metadata(h5, remote, pol, pol_windows)
-                entries.update(moe)
-                out_path = raw_path(basedir, rslc, pol)
-                out_name = os.path.basename(out_path)
-                # the chunks are written as they arrive; an upload (store) writes no file, the answers are stored
-                if store is None:
-                    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                    writer = raw_writer(out_path, pol, entries, cubes)
-                else:
-                    writer = contextlib.nullcontext()
-                total = sum(c['size'] for chunks in kept.values() for c in chunks)
-                with tqdm(desc=out_name[:-len('.h5')], total=total, unit='B', unit_scale=True, unit_divisor=1024,
-                          smoothing=0) as pbar, writer as write:
-                    for f, chunks in kept.items():
-                        at = {c['offset']: c for c in chunks}
-                        if direct:
-                            # chunk-aligned regions of at most _NISAR_BLOCK_BYTES, gaps up to 16 MB read through
-                            for start, length, region in ASF._nisar_merge_chunks_to_regions(
-                                    chunks, 16 * 1024 * 1024, max_size=_NISAR_BLOCK_BYTES):
-                                data = memoryview(read_block(start, start + length, pbar,
-                                                             f'downloading {raw} bytes {start}..{start + length}'))
-                                for c in region:
-                                    write(f, c['row'], c['col'], data[c['offset'] - start:c['offset'] - start + c['size']],
-                                          c['mask'])
-                                del data
-                            continue
-                        # the cache route: the blocks of the multi-offset request, a block outside its limits chunk by
-                        # chunk; the results in their order
-                        p0, p1, c0, c1 = pol_windows[f]
-                        cols = trees[(pol, f)]['chunk'][1]
-                        plan = []
-                        for block in bbox_blocks({'chunks': chunks}, p0 // rows, -(-p1 // rows), c0 // cols,
-                                                 -(-c1 // cols)):
-                            if MIN_MULTI_BLOCK <= block['total_size'] <= MAX_MULTI_BLOCK:
-                                plan.append(('block', block['chunks'],
-                                             functools.partial(read_block, ASF._cache_runs(block['chunks']))))
-                            else:
-                                plan += [('single', [(o, n)], functools.partial(read_single, o, n))
-                                         for o, n in block['chunks']]
-                        with contextlib.closing(in_order((task for _, _, task in plan), jobs)) as results:
-                            for (kind, pieces, _), result in zip(plan, results):
-                                # a block: (answers, cache_hit); a single chunk: (offset, length, content)
-                                pairs = block_chunks(pieces, result[0]) if kind == 'block' else [(result[0], result[2])]
-                                pbar.update(sum(n for _, n in pieces))
-                                if store is None:
-                                    for offset, data in pairs:
-                                        c = at[offset]
-                                        write(f, c['row'], c['col'], data, c['mask'])
-                                del pairs, result
-                written.append(out_name)
-        del remote
+                p, listed = lists[pol].get(raw, ({'path': raw_path(basedir, rslc, pol)}, {}))
+                if not (skip_exist and store is None and listed and same_list(p['path'], listed)):
+                    save(raw, h5, readers, trees, cubes, pol, pol_windows, {**moe, **listed}, p['path'])
+            for own in pieces:
+                wanted = [] if own['main'] else [pol for pol in todo if own['raw'] in lists[pol]]
+                wanted = [pol for pol in wanted if not (skip_exist and store is None and same_list(
+                    lists[pol][own['raw']][0]['path'], lists[pol][own['raw']][1]))]
+                if not wanted:
+                    continue
+                other_readers = kept[own['raw']]
+                with h5open(other_readers[0]) as other_h5:
+                    other_cubes = {key: path for key, path in cubes.items() if key[0] in wanted and key[1] in own['joined']}
+                    other_trees, _ = indexes(own['raw'], other_h5, other_readers[1], other_cubes)
+                    for pol in wanted:
+                        p, listed = lists[pol][own['raw']]
+                        save(own['raw'], other_h5, other_readers, other_trees, other_cubes, pol,
+                             {f: own['window'][f] for f in p['joined']}, {**moe, **listed}, p['path'])
+        del remote, readers
+        kept.clear()
 
     if written:
         return pd.DataFrame({'file': written})
@@ -3244,7 +3825,7 @@ def raw_complete(basedir, rslc_id, pols):
     """Whether every file of a NISAR raw (RRSD) frame already exists, for skip_exist=True (as ASF._nisar_complete).
 
     The files are raw_path's (-RRSD before .h5), so the SLC files of the frame in the same base folder are not counted:
-    raw and SLC files may share a base folder.
+    raw and SLC files may share a base folder. A file that lists the pieces of its date (raw_list) is complete with all of them.
 
     Parameters
     ----------
@@ -3273,13 +3854,13 @@ def raw_complete(basedir, rslc_id, pols):
     linear = ['HH', 'HV', 'VH', 'VV']
 
     def present(names):
-        """Whether each file of names exists: every one is checked, so that an empty one raises.
+        """Whether the crop of each polarization of names is stored (raw_stored): every one is checked, so that an empty file raises.
 
         Examples
         --------
         >>> present(['HH', 'HV'])
         """
-        return [exists(raw_path(basedir, rslc_id, p)) for p in names]
+        return [raw_stored(basedir, rslc_id, p) for p in names]
 
     if pols is None:
         first = next((p for p in linear if exists(raw_path(basedir, rslc_id, p))), None)
