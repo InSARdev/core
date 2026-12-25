@@ -157,7 +157,8 @@ def dem_interp_cubic(dem, dem_path, lat, lon):
 # The geoid at the point: the DEM-at-point step adds it to the orthometric DEM height. No DEM-size geoid array is built: the
 # native B-spline coefficients of insardev_toolkit utils_geoid.geoid_coefficients() are cropped (lazily) to the supports of
 # the points and materialised per call, as read_dem() reads the DEM window per call (only the grid handle is cached, in
-# utils_geoid), and the 16 weights are accumulated in place.
+# utils_geoid), and the 16 weights are accumulated in place. A solve that iterates over its points holds the window for its own
+# duration, as it holds its DEM window (satellite_rat2llt).
 
 
 def _bspline_geoid_points(coef, cr0, cc0, cstep, lat, lon, out):
@@ -223,10 +224,21 @@ def _geoid_window(lat_min, lat_max, lon_min, lon_max, datum):
     return coef, r0, c0, step, support
 
 
-def _geoid_at_points(lat, lon, datum):
+def _geoid_covers(window, lat_min, lat_max, lon_min, lon_max):
+    """Whether a window of _geoid_window holds the 4 x 4 supports of all points of a box of degrees."""
+    import math
+    coef, r0, c0, step, _ = window
+    return (r0 <= math.floor((lat_min + 90.0) / step) - 1 and math.floor((lat_max + 90.0) / step) + 2 < r0 + coef.shape[0]
+            and c0 <= math.floor((lon_min + 180.0) / step) - 1
+            and math.floor((lon_max + 180.0) / step) + 2 < c0 + coef.shape[1])
+
+
+def _geoid_at_points(lat, lon, datum, held=None):
     """The geoid of datum at points (degrees, the shape of lat), float64, NaN where lat or lon is NaN; None for no geoid.
 
-    The coefficient window is the one of the points' box (_geoid_window): one window per call, not one per point.
+    The coefficient window is the one of the points' box (_geoid_window): one window per call, not one per point. held: a dict of
+    the caller, which keeps the window for the caller's next call; a window that covers the points of that call is not read again.
+    The coefficient of a node does not depend on the window it is read in, so the heights do not depend on held.
     """
     from insardev_toolkit import utils_geoid
     if datum is None or utils_geoid.datum_name(datum) == utils_geoid.ELLIPSOID:
@@ -239,7 +251,13 @@ def _geoid_at_points(lat, lon, datum):
     if ok.any():
         if not ok.all():
             la, lo = la[ok], lo[ok]
-        coef, r0, c0, step, _ = _geoid_window(float(la.min()), float(la.max()), float(lo.min()), float(lo.max()), datum)
+        box = float(la.min()), float(la.max()), float(lo.min()), float(lo.max())
+        window = held.get('window') if held else None
+        if window is None or not _geoid_covers(window, *box):
+            window = _geoid_window(*box, datum)
+            if held is not None:
+                held['window'] = window
+        coef, r0, c0, step, _ = window
         if ok.all():
             _bspline_geoid_points(coef, r0, c0, step, la, lo, out)
         else:
@@ -1719,6 +1737,9 @@ def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
     # Chunk size aligned with HDF5 chunks (512x512) - 8192 = 16x512
     CHUNK_SIZE = 8192
 
+    # the geoid window of the iterations below: the points move by less than the window's margin from one to the next
+    geoid_held = {}
+
     def fast_dem_interp(lat_pts, lon_pts):
         """Fast cubic interpolation using cv2.remap with 2D chunking for large grids."""
         original_shape = lat_pts.shape
@@ -1775,9 +1796,9 @@ def satellite_rat2llt(azi, rng, orbit_time, orbit_pos, orbit_vel,
                                                  borderMode=cv2.BORDER_CONSTANT, borderValue=0)
                         result[iy:jy, ix:jx] = chunk_result
 
-        # the geoid of datum at the in-bounds points (one coefficient window per call): the DEM heights are orthometric
+        # the geoid of datum at the in-bounds points (its coefficient window held over the iterations): the DEM heights are orthometric
         inside = ~out_of_bounds
-        geo = _geoid_at_points(lat_pts[inside], lon_pts[inside], datum)
+        geo = _geoid_at_points(lat_pts[inside], lon_pts[inside], datum, held=geoid_held)
         if geo is not None:
             result[inside] = result[inside] + geo
         result[out_of_bounds] = np.nan
