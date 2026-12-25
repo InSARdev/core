@@ -20,9 +20,9 @@ into its chunks.
 The functions use the transport of ASF (ASF._cache_range, ASF._cache_pieces, ASF._cache_groups, ASF._byte_range) and
 its constants, imported inside each function: ASF imports this module, so a module-level import would be a cycle.
 
-The NISAR raw (L0B RRSD) granules: raw_rows joins the RSLC frames of ASF.search to the RRSD granules that hold them,
-raw_catalog finds the frames and granules of RRSD IDs, raw_frame reads the Doppler centroid LUT and the outline of an
-RSLC frame for its raw crop, metadata_walk fetches a granule's HDF5 structure block by block (breadth first, one
+The NISAR raw (L0B RRSD) granules: raw_overlaps finds the RRSD granules that overlap an RSLC frame, raw_rows joins the
+RSLC frames of ASF.search to them, raw_catalog finds the frames and granules of RRSD IDs, raw_frame reads the Doppler
+centroid LUT and the outline of an RSLC frame for its raw crop, metadata_walk fetches a granule's HDF5 structure block by block (breadth first, one
 request per dependency step) before h5py reads it, in both formats of the granules (superblock version 0 with symbol
 table groups, and superblock version 2 with version 2 object headers, compact and dense links and dense attributes),
 and raw_metadata and raw_writer make the crop file of one polarization.
@@ -45,8 +45,8 @@ NISAR's beam points forward (Doppler centroid about 950-973 Hz): a target is at 
 zero-Doppler time. raw_window maps a region on height layers to its beam-centre times (geo2rdr at the Doppler centroid
 that doppler_line fits to the RSLC's dopplerCentroid LUT), widens them by half the synthetic aperture as the ALOS-1 raw
 window does (utils_alos2_orbit.raw_window), and gives the pulses of that span and the columns of the slant ranges over
-it, the chirp included.
-These four functions (chunk_btree, chunk_index, doppler_line, raw_window) are pure: no network and no
+it, the chirp included; raw_echoes gives the times and slant ranges themselves, before they are clipped to a granule.
+These five functions (chunk_btree, chunk_index, doppler_line, raw_echoes, raw_window) are pure: no network and no
 file access (chunk_btree and chunk_index read through a callable).
 """
 import math
@@ -570,7 +570,10 @@ def direct_reader(url, auth_tuple, http_session, min_rate, min_rate_window, retr
     return read_ranges, read_block
 
 
-# NISAR raw (L0B RRSD) granule name (fileID), a datatake segment of 7-11 min without frame, mode or polarization:
+# The seconds before and after an RSLC frame's name times in which an RRSD granule can have echoes of the frame: the beam points
+# forward, so the echoes of a line come before its zero-Doppler time, and the synthetic aperture extends them on both sides
+_RAW_NEIGHBOUR_SECONDS = 10
+# NISAR raw (L0B RRSD) granule name (fileID), one observation (a piece of a datatake in one radar mode) without frame, mode or polarization:
 # level config product cycle track direction segment start stop crid coverage source counter
 RAW_NAME = re.compile(
     r'^NISAR_L(?P<level>\d)_(?P<config>[A-Z]{2})_(?P<product>RRSD)_(?P<cycle>\d{3})_(?P<track>\d{3})'
@@ -1752,7 +1755,8 @@ def raw_window(orbit, utc, near_range, spacing, columns, bbox, wavelength, doppl
     when t0 lies inside.
 
     The pulses run from the last pulse at or before min(t_b) - h to the first pulse at or after max(t_b) + h, both
-    included, clipped to the cube. The columns run from floor((min range - near_range) / spacing + column_offset) to
+    included, clipped to the cube (raw_echoes gives the times before the clipping).
+    The columns run from floor((min range - near_range) / spacing + column_offset) to
     ceil((max range - near_range) / spacing + column_offset) + chirp_samples (end exclusive), clipped to [0, columns):
     the column c holds the echo from the slant range ``near_range + (c - column_offset) * spacing``, and an echo fills
     chirp_samples columns from there.
@@ -1813,7 +1817,47 @@ def raw_window(orbit, utc, near_range, spacing, columns, bbox, wavelength, doppl
     ...            outline=([-72.3, -72.0, -72.0, -72.3], [-40.6, -40.6, -40.4, -40.4], [120.0, 95.0, 410.0, 300.0]))
     """
     utc = np.asarray(utc, dtype=float).ravel()
-    guess = 0.5 * (utc[0] + utc[-1])
+    start, end, nearest, farthest = raw_echoes(orbit, 0.5 * (utc[0] + utc[-1]), bbox, wavelength, doppler, heights,
+                                               antenna_length, outline)
+    if end < utc[0] or start > utc[-1]:
+        return None
+    pulse_start = max(0, int(np.searchsorted(utc, start, side='right')) - 1)
+    pulse_end = min(len(utc) - 1, int(np.searchsorted(utc, end, side='left'))) + 1
+    column_start = int(math.floor((nearest - float(near_range)) / float(spacing) + float(column_offset)))
+    column_end = int(math.ceil((farthest - float(near_range)) / float(spacing) + float(column_offset))) + int(chirp_samples)
+    if column_end <= 0 or column_start >= int(columns):
+        return None
+    return pulse_start, pulse_end, max(0, column_start), min(int(columns), column_end)
+
+
+def raw_echoes(orbit, guess, bbox, wavelength, doppler, heights=(-500.0, 9000.0), antenna_length=12.0, outline=None):
+    """
+    The time and slant range spans of every echo of a region, as raw_window computes them, whatever pulses a granule holds.
+
+    Parameters
+    ----------
+    orbit : dict
+        The orbit, as raw_window takes it.
+    guess : float
+        The start time of the geometry's iterations in seconds of the orbit's day, such as the middle of the pulse times.
+    bbox, wavelength, doppler, heights, antenna_length, outline
+        As raw_window takes them.
+
+    Returns
+    -------
+    tuple of float
+        ``(start, end, nearest, farthest)``: the first and last time in seconds of the orbit's day (min(t_b) - h and
+        max(t_b) + h of raw_window) and the smallest and largest slant range in metres.
+
+    Raises
+    ------
+    ValueError
+        geo2rdr does not converge, or a time leaves the orbit.
+
+    Examples
+    --------
+    >>> raw_echoes(orbit, 43200.0, (-72.3, -40.6, -72.0, -40.4), 0.2384, (965.0, 1e-5))
+    """
     if outline is None:
         lon, lat = _outline(bbox)
         levels = np.linspace(heights[0], heights[1], 20)
@@ -1846,30 +1890,84 @@ def raw_window(orbit, utc, near_range, spacing, columns, bbox, wavelength, doppl
         farthest = max(farthest, float(np.maximum(*ends).max()))
         if inside.any():
             nearest = min(nearest, float(zero_range[inside].min()))
-    start, end = float(beam_times.min()) - half, float(beam_times.max()) + half
-    if end < utc[0] or start > utc[-1]:
-        return None
-    pulse_start = max(0, int(np.searchsorted(utc, start, side='right')) - 1)
-    pulse_end = min(len(utc) - 1, int(np.searchsorted(utc, end, side='left'))) + 1
-    column_start = int(math.floor((nearest - float(near_range)) / float(spacing) + float(column_offset)))
-    column_end = int(math.ceil((farthest - float(near_range)) / float(spacing) + float(column_offset))) + int(chirp_samples)
-    if column_end <= 0 or column_start >= int(columns):
-        return None
-    return pulse_start, pulse_end, max(0, column_start), min(int(columns), column_end)
+    return float(beam_times.min()) - half, float(beam_times.max()) + half, nearest, farthest
+
+
+def raw_overlaps(names, raws):
+    """
+    The NISAR RRSD (L0B raw) granules that overlap each RSLC frame, the longest overlap first.
+
+    An RRSD granule (RAW_NAME) is a piece of a datatake: a segment of several minutes, or a shorter piece where the radar
+    mode changes, so that a frame may continue from one granule into the next. Of the granules of one (cycle, track,
+    direction, segment, start) of the name only the most recent is kept, ranked as ASF._nisar_latest ranks products: the
+    config PR (production) above any other, then the five digits of the CRID as a number, then the counter as a number; a
+    feature whose fileID is not an RRSD name is not used. A granule overlaps a frame when their name intervals (whole
+    seconds) share some time, whatever the track and direction of its name: they are those of its start, and a granule runs
+    on over the turn of the orbit and into the next track. The longest overlap is first, of equal ones the latest start: a
+    granule that holds the whole frame comes before any that holds a part of it. The granules within _RAW_NEIGHBOUR_SECONDS
+    of an overlapped frame follow, the nearest first: they can have echoes of its first and last lines.
+
+    Parameters
+    ----------
+    names : list of str
+        The fileIDs of the RSLC frames; one that is not a NISAR product name (_NISAR_NAME) overlaps nothing.
+    raws : list of dict
+        The GeoJSON features of the NISAR RRSD granules as the catalog returns them (properties with fileID and url).
+
+    Returns
+    -------
+    dict
+        {fileID of the frame: [(start, stop, feature), ...]}: the name times (datetime) and the feature of each
+        overlapping granule and of the neighbours after them; an empty list when no granule overlaps the frame.
+
+    Examples
+    --------
+    >>> frame = 'NISAR_L1_PR_RSLC_009_019_A_011_4005_DHDH_A_20251229T120541_20251229T120616_P05023_N_F_J_002'
+    >>> raw = {'type': 'Feature', 'geometry': None, 'properties': {'url': 'https://example.org/granule.h5',
+    ...        'fileID': 'NISAR_L0_PR_RRSD_009_019_A_156S_20251229T120500_20251229T121145_P05023_F_J_001'}}
+    >>> [feature['properties']['url'] for start, stop, feature in raw_overlaps([frame], [raw])[frame]]
+    ['https://example.org/granule.h5']
+    """
+    from datetime import datetime
+    from .ASF import _NISAR_NAME
+
+    def when(text):
+        return datetime.strptime(text, '%Y%m%dT%H%M%S')
+
+    # the granules: per (cycle, track, direction, segment, start) the most recent one, as (rank, match, feature)
+    best = {}
+    for raw in raws:
+        m = RAW_NAME.match(raw['properties'].get('fileID') or '')
+        if m is None:
+            continue
+        key = tuple(m.group(name) for name in ('cycle', 'track', 'direction', 'segment', 'start'))
+        rank = (m.group('config') == 'PR', int(m.group('crid')[1:]), int(m.group('counter')))
+        if key not in best or rank > best[key][0]:
+            best[key] = (rank, m, raw)
+    granules = [(when(m.group('start')), when(m.group('stop')), raw) for _, m, raw in best.values()]
+
+    overlaps = {}
+    for name in names:
+        overlaps[name] = []
+        m = _NISAR_NAME.match(name)
+        if m is None:
+            continue
+        first, last = when(m.group('start')), when(m.group('stop'))
+        # (the overlap, negative for a neighbour; the start), the largest first
+        near = sorted((((min(last, g[1]) - max(first, g[0])).total_seconds(), g[0], g) for g in granules),
+                      key=lambda n: n[:2], reverse=True)
+        if near and near[0][0] > 0:
+            overlaps[name] = [g for overlap, _, g in near if overlap > -_RAW_NEIGHBOUR_SECONDS]
+    return overlaps
 
 
 def raw_rows(frames, raws):
     """
-    The rows of ASF.search for NISAR RRSD (L0B raw): one row per RSLC frame, the RRSD granule that holds it.
+    The rows of ASF.search for NISAR RRSD (L0B raw): one row per RSLC frame, with the RRSD granule that overlaps it most.
 
-    An RRSD granule (RAW_NAME) is a datatake segment of 7-11 min that holds the frames of its pass. Of the
-    granules of one (cycle, track, direction, segment, start) of the name only the most recent is kept, ranked as
-    ASF._nisar_latest ranks products: the config PR (production) above any other, then the five digits of the CRID
-    as a number, then the counter as a number; a feature whose fileID is not an RRSD name is not used. A frame (an
-    RSLC feature, its fileID a NISAR product name, _NISAR_NAME) is held by a granule of the same cycle, track and
-    direction whose name start <= the frame's name start and the frame's name stop <= the granule's name stop
-    (whole seconds); of several, the one with the latest start. A frame that no granule holds is dropped, with one
-    WARNING for all of them naming the first.
+    A frame (an RSLC feature, its fileID a NISAR product name) takes the first granule of raw_overlaps: the one that
+    holds it, or, when the frame continues from one granule into the next, the one with the longest part of it. A frame
+    that no granule overlaps is dropped, with one WARNING for all of them naming the first.
 
     Parameters
     ----------
@@ -1898,38 +1996,17 @@ def raw_rows(frames, raws):
     >>> raw_rows([frame], [raw])[['sceneName', 'rawScene']].values.tolist()
     [['NISAR_L1_PR_RSLC_009_019_A_011_4005_DHDH_A_20251229T120541_20251229T120616_P05023_N_F_J_002-RRSD', 'NISAR_L0_PR_RRSD_009_019_A_156S_20251229T120500_20251229T121145_P05023_F_J_001']]
     """
-    from datetime import datetime
     import geopandas as gpd
-    from .ASF import _NISAR_NAME
 
-    def when(text):
-        return datetime.strptime(text, '%Y%m%dT%H%M%S')
-
-    # the granules: per (cycle, track, direction, segment, start) the most recent one, as (rank, match, feature)
-    best = {}
-    for raw in raws:
-        m = RAW_NAME.match(raw['properties'].get('fileID') or '')
-        if m is None:
-            continue
-        key = tuple(m.group(name) for name in ('cycle', 'track', 'direction', 'segment', 'start'))
-        rank = (m.group('config') == 'PR', int(m.group('crid')[1:]), int(m.group('counter')))
-        if key not in best or rank > best[key][0]:
-            best[key] = (rank, m, raw)
-    granules = [(m.group('cycle'), m.group('track'), m.group('direction'), when(m.group('start')),
-                 when(m.group('stop')), raw) for _, m, raw in best.values()]
-
+    overlaps = raw_overlaps([frame['properties'].get('fileID') or '' for frame in frames], raws)
     rows, dropped = [], []
     for frame in frames:
         props = dict(frame['properties'])
         fileID = props.get('fileID') or ''
-        m = _NISAR_NAME.match(fileID)
-        candidates = [] if m is None else \
-            [g for g in granules if g[:3] == (m.group('cycle'), m.group('track'), m.group('direction'))
-             and g[3] <= when(m.group('start')) and when(m.group('stop')) <= g[4]]
-        if not candidates:
+        if not overlaps[fileID]:
             dropped.append(fileID)
             continue
-        raw = max(candidates, key=lambda g: g[3])[5]
+        raw = overlaps[fileID][0][2]
         rawname = f'{fileID}-RRSD'
         for key in ('bytes', 'fileName', 'md5sum', 's3Urls', 'additionalUrls', 'browse'):
             props.pop(key, None)
@@ -1937,23 +2014,23 @@ def raw_rows(frames, raws):
                      url=raw['properties'].get('url'), rawScene=raw['properties']['fileID'])
         rows.append({'type': 'Feature', 'geometry': frame['geometry'], 'properties': props})
     if dropped:
-        print(f'WARNING: {len(dropped)} NISAR frames are dropped: no RRSD granule holds them '
+        print(f'WARNING: {len(dropped)} NISAR frames are dropped: no RRSD granule overlaps them '
               f'({dropped[0]} ...).')
     return gpd.GeoDataFrame.from_features(rows, crs='EPSG:4326')
 
 
 def raw_catalog(ids, retries, timeout_second):
     """
-    The catalog entries of NISAR raw (RRSD) frames: the RSLC frame of each ID and the RRSD granule that holds it,
+    The catalog entries of NISAR raw (RRSD) frames: the RSLC frame of each ID and the RRSD granules that overlap it,
     found by catalog searches before any of them is downloaded.
 
     An ID is `<RSLC fileID>-RRSD` (the sceneName of ASF.search(..., processingLevel='RRSD')), its RSLC fileID a
     NISAR product name (_NISAR_NAME). One catalog request of the RSLC fileIDs (asf_search.granule_search) gives the
     frames and their urls. The frames are grouped by the (cycle, track, direction) of their names; per group one
     request of the RRSD granules (platform 'NISAR', processingLevel 'RRSD') over [the earliest frame name start -
-    15 min, the latest frame name stop + 15 min] (a granule holding a frame can start up to 11 min before it, as
-    ASF.search widens its interval). Frames and granules are joined by raw_rows: the most recent version
-    of a granule of the same cycle, track and direction whose name start and stop hold the frame's.
+    15 min, the latest frame name stop + 15 min], as ASF.search widens its interval (the catalog answers every granule
+    that overlaps it). Frames and granules are joined by raw_overlaps: the frame's granule is the one with
+    the longest overlap, as in raw_rows, and the other granules that can have echoes of the frame are listed with it.
 
     Parameters
     ----------
@@ -1971,13 +2048,15 @@ def raw_catalog(ids, retries, timeout_second):
         {ID: {'rslc': the RSLC fileID, 'rslc_url': its url, 'raw': the RRSD granule's fileID, 'url': its url,
         'bytes': its size from the catalog (int): the 'bytes' of the entry '<RRSD fileID>.h5' of the granule's
         'bytes' property, a dict by file name ({'<fileID>.h5': {'bytes': ..., 'format': 'HDF5'},
-        '<fileID>.h5.iso.xml': {...}, ...})}}.
+        '<fileID>.h5.iso.xml': {...}, ...}), 'start', 'stop': its name times (datetime), 'others': the other granules
+        of raw_overlaps in its order, each {'raw', 'url', 'bytes', 'start', 'stop'} ('bytes' None when the catalog lists
+        none)}}.
 
     Raises
     ------
     ValueError
         One line naming the IDs, before any download: an ID that is not `<NISAR product fileID>-RRSD`, an ID whose
-        RSLC frame is not in the catalog, a frame that no RRSD granule of the catalog holds, or a frame whose RRSD
+        RSLC frame is not in the catalog, a frame that no RRSD granule of the catalog overlaps, or a frame whose RRSD
         granule has no '<RRSD fileID>.h5' entry in its 'bytes'.
 
     Examples
@@ -2025,23 +2104,23 @@ def raw_catalog(ids, retries, timeout_second):
             fileID = raw['properties'].get('fileID')
             entry = (raw['properties'].get('bytes') or {}).get(f'{fileID}.h5')
             sizes[fileID] = None if entry is None or entry.get('bytes') is None else int(entry['bytes'])
-        rows = raw_rows([rslc[frames[i][0]] for i in members], raws)
-        held = {} if len(rows) == 0 else \
-            {fileID: (url, raw) for fileID, url, raw in rows[['fileID', 'url', 'rawScene']].itertuples(index=False)}
+        overlaps = raw_overlaps([frames[i][0] for i in members], raws)
         for i in members:
-            if i not in held:
+            name = frames[i][0]
+            granules = [{'raw': raw['properties']['fileID'], 'url': raw['properties'].get('url'),
+                         'bytes': sizes[raw['properties']['fileID']], 'start': first, 'stop': last}
+                        for first, last, raw in overlaps[name]]
+            if not granules:
                 unheld.append(i)
                 continue
-            url, raw = held[i]
-            if sizes.get(raw) is None:
+            if granules[0]['bytes'] is None:
                 unsized.append(i)
                 continue
-            name = frames[i][0]
-            catalog[i] = {'rslc': name, 'rslc_url': rslc[name]['properties'].get('url'), 'raw': raw, 'url': url,
-                          'bytes': sizes[raw]}
-            found.add(raw)
+            catalog[i] = {'rslc': name, 'rslc_url': rslc[name]['properties'].get('url'), **granules[0],
+                          'others': granules[1:]}
+            found.add(granules[0]['raw'])
     if unheld:
-        raise ValueError(f"NISAR RRSD frames that no RRSD granule in ASF holds: {unheld}")
+        raise ValueError(f"NISAR RRSD frames that no RRSD granule in ASF overlaps: {unheld}")
     if unsized:
         raise ValueError(f"NISAR RRSD frames whose RRSD granule in ASF lists no .h5 size: {unsized}")
     print(f"Searching ASF for {len(frames)} NISAR RRSD frame(s)... done ({len(found)} RRSD granule(s) found)")
@@ -2626,11 +2705,12 @@ def raw_path(basedir, rslc_id, pol):
 
 def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, retries, timeout_second, min_rate,
                  min_rate_window, debug, catalog, origin=None, store=None, compress=False):
-    """Internal: download NISAR raw (L0B RRSD) frames from ASF: per ID and polarization one crop file of the RRSD granule
-    that holds the frame, the echoes of the frame (or of the bbox inside it) and every metadata dataset cut to them.
+    """Internal: download NISAR raw (L0B RRSD) frames from ASF: per ID and polarization one crop file of one RRSD
+    granule of the frame, the echoes of the frame (or of the bbox inside it) and every metadata dataset cut to them.
 
     An ID is `<RSLC fileID>-RRSD` (ASF.search(..., processingLevel='RRSD')); its catalog entry (raw_catalog) names the RSLC
-    frame and the RRSD granule. The IDs are downloaded one after another, each as follows.
+    frame, the RRSD granule that overlaps it most and the others that can have echoes of it. The IDs are downloaded one after
+    another, each as follows.
 
     Route, as the RSLC download: with an account and no origin and no store, the direct route (direct_reader over the
     catalog urls on the ASF login session, the data blocks read one after another, as ASF._download_nisar); otherwise the
@@ -2668,6 +2748,14 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     width (columns 0 to its columns) and a WARNING per ID and frequency names its bandwidth, whose column offset is not
     measured. The pulses of all frequencies are their union, rounded out to the cubes' chunk rows and clipped to the
     pulses; the columns rounded out to the chunk columns and clipped.
+
+    The granule of the crop: a frame may continue from one granule into the next, and one file is cut from one granule (the
+    pieces are not joined). The pulses needed are the times of the window before any clipping (raw_echoes). With a bbox,
+    the granule that overlaps the frame most is used when it has them. When another granule of the frame has some of those
+    it lacks, in the same echo cubes, the granule that has them all is used instead, with one line naming it, and when no
+    granule has them all a ValueError names the granules. Without a bbox the granule that overlaps the frame most is used.
+    Pulses that the granule used lacks (without a bbox, those of its neighbours; the end of the datatake; a change of the
+    radar mode) are left out of the crop, with one WARNING naming their times.
 
     Per polarization (T + R for each transmit group T and R of its listOfRxPolarizations whose echo cube exists): the
     chunks of the window from the cube's chunk index (chunk_btree, chunk_index: the B-tree nodes of the window's chunk
@@ -2709,7 +2797,7 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     debug : bool
         Print the windows of every ID.
     catalog : dict
-        The catalog entries of the IDs as raw_catalog gives them: 'rslc', 'rslc_url', 'raw' and 'url' are read.
+        The catalog entries of the IDs as raw_catalog gives them: 'rslc', 'rslc_url', 'raw', 'url' and 'others' are read.
     origin : str or None
         The base URL of ASF.download(origin=...): the cache route's requests read from it as plain files. Default None.
     store : str or None
@@ -2730,7 +2818,8 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
         <UTC>' units (naming the dataset); an orbit whose steps are not uniform (naming the granule); an RSLC without
         science/LSAR/RSLC/metadata/orbit, or an RRSD granule with science/LSAR/RRSD/metadata/orbit (naming it); frequencies A and B
         with other pulse times; echo cubes of other chunk rows; a frame that meets no pulse of the granule; a bbox whose
-        window does not meet the frame's ("Bbox ... does not intersect scene"); all before the file of the ID is written.
+        window does not meet the frame's ("Bbox ... does not intersect scene"); a bbox whose pulses lie in more than one
+        granule (naming the granules, their pulse times and the times needed); all before an echo of the ID is read.
 
     Examples
     --------
@@ -2741,7 +2830,7 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     import contextlib
     import functools
     import os
-    from datetime import datetime
+    from datetime import datetime, timedelta
     import h5py
     import pandas as pd
     from tqdm.auto import tqdm
@@ -2815,9 +2904,39 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
         return (min(w[0] for w in windows), max(w[1] for w in windows), min(w[2] for w in windows),
                 max(w[3] for w in windows))
 
+    def pulse_span(gid, url, cubes, day):
+        """The first and last pulse time of the RRSD granule gid in seconds of the day `day`, from its metadata; None when it
+        lacks one of the echo cubes (another radar mode, whose pulses are not those of the crop).
+
+        Examples
+        --------
+        >>> pulse_span('NISAR_L0_PR_RRSD_...', url, [f'{swaths}/frequencyA/txH/rxH/HH'], datetime(2025, 12, 29))
+        """
+        remote = granule(gid, url, _NISAR_RAW_HEAD_BYTES, _RAW_DIRECT_GAP)[0]
+        metadata_walk(remote, _raw_skip(pols, letters))
+        with h5open(remote) as h5:
+            if any(cube not in h5 for cube in cubes):
+                return None
+            path = cubes[0].rsplit('/', 2)[0] + '/UTCtime'
+            shift = (epoch(h5, path, gid) - day).total_seconds()
+            return float(h5[path][0]) + shift, float(h5[path][-1]) + shift
+
+    def missing(needed, span):
+        """The parts of the times needed (start, end) before and after the span (first, last) of a granule's pulses.
+
+        Examples
+        --------
+        >>> missing((5.0, 12.0), (0.0, 10.0))
+        [(10.0, 12.0)]
+        """
+        parts = [(needed[0], min(needed[1], span[0])), (max(needed[0], span[1]), needed[1])]
+        return [(a, b) for a, b in parts if a < b]
+
     written = []
-    for i in dict.fromkeys(ids):
-        entry = catalog[i]
+    # an ID whose bbox lies in another granule of its frame returns to the queue with that granule
+    queue = [(i, catalog[i]) for i in dict.fromkeys(ids)]
+    while queue:
+        i, entry = queue.pop(0)
         rslc, raw = entry['rslc'], entry['raw']
 
         # b. the frame of each requested frequency from the RSLC (a frequency it lacks: A's frame, scaled below)
@@ -2950,7 +3069,8 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
                     raise ValueError(f'NISAR RRSD {raw} frequency{f}: echo cubes of other chunk columns')
 
             # d. the window of each frequency: the frame's, and with a bbox its intersection with the bbox's
-            windows = {}
+            windows, spans = {}, []
+            guess = 0.5 * (utc[present[0]][0] + utc[present[0]][-1])
             for f in sorted({f for pol, f in trees}):
                 frame, g = frames[f]
                 lut_times, lut_ranges, lut = frame['doppler']
@@ -2978,6 +3098,8 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
                                            outline=frame['outline'], **offset) for line in lines])
                 if window is None:
                     raise ValueError(f'NISAR RRSD {i}: the frame meets no pulse and column of {raw}')
+                echoes = [raw_echoes(orbit, guess, None, wavelength[f], line, outline=frame['outline']) for line in lines]
+                span = (min(e[0] for e in echoes), max(e[1] for e in echoes))
                 if bbox is not None:
                     # the region the transform processes: its grid rectangles of the bbox plus 100 m
                     # (utils_grid.transform_region), in every UTM zone of the frame outline's longitude span (its
@@ -2991,11 +3113,54 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
                                             chirp, **offset) for line in lines])
                     window = None if box is None else (max(window[0], box[0]), min(window[1], box[1]),
                                                        max(window[2], box[2]), min(window[3], box[3]))
-                    if window is None or window[0] >= window[1] or window[2] >= window[3]:
-                        raise ValueError(f"Bbox {bbox} does not intersect scene")
-                if not offset:
+                    if window is not None and (window[0] >= window[1] or window[2] >= window[3]):
+                        window = None
+                    echoes = [raw_echoes(orbit, guess, region, wavelength[f], line) for line in lines]
+                    span = (max(span[0], min(e[0] for e in echoes)), min(span[1], max(e[1] for e in echoes)))
+                if window is not None and not offset:
                     window = (window[0], window[1], 0, columns)
                 windows[f] = (window, columns)
+                spans.append(span)
+            # the granule of the crop: the first of the frame's granules that lacks no pulse needed which another one has
+            needed = (min(s[0] for s in spans), max(s[1] for s in spans))
+            held = {raw: (float(utc[present[0]][0]), float(utc[present[0]][-1]))}
+            lost = missing(needed, held[raw])
+
+            def clock(span):
+                """The times of a span, seconds of the day of UTCtime's epoch, as 'HH:MM:SS.sss to HH:MM:SS.sss'.
+
+                Examples
+                --------
+                >>> clock((43200.0, 43201.5))
+                '12:00:00.000 to 12:00:01.500'
+                """
+                return ' to '.join((day + timedelta(seconds=t)).strftime('%H:%M:%S.%f')[:-3] for t in span)
+
+            if lost and bbox is not None:
+                for other in entry['others']:
+                    # the times of a name are whole seconds: a granule that can have a lost pulse is read
+                    first, last = ((other[k] - day).total_seconds() for k in ('start', 'stop'))
+                    if any(first - 1 < b and a < last + 1 for a, b in lost):
+                        found = pulse_span(other['raw'], other['url'], [cubes_of[pol][f] for pol, f in trees], day)
+                        if found is not None:
+                            held[other['raw']] = found
+                chosen = [g for g, own in held.items()
+                          if not any(first < b and a < last for a, b in missing(needed, own) for first, last in held.values())]
+                if not chosen:
+                    raise ValueError(f'NISAR RRSD {i}: the pulses of bbox {bbox}, {clock(needed)}, lie in more than one '
+                                     f'granule, which are not joined (take a bbox inside one): '
+                                     f'{", ".join(f"{g} {clock(own)}" for g, own in held.items())}')
+                if chosen[0] != raw:
+                    print(f'NISAR RRSD {i}: the pulses of the bbox, {clock(needed)}, are taken from {chosen[0]}, not {raw}')
+                    other = next(o for o in entry['others'] if o['raw'] == chosen[0])
+                    queue.insert(0, (i, {**entry, **other, 'others': []}))
+                    continue
+            if lost:
+                print(f'WARNING: NISAR RRSD {i}: {raw} lacks {sum(b - a for a, b in lost):.1f} s of the '
+                      f'{needed[1] - needed[0]:.1f} s of pulses of the {"frame" if bbox is None else "bbox"} '
+                      f'({", ".join(clock(part) for part in lost)}).')
+            if any(w is None for w, _ in windows.values()):
+                raise ValueError(f"Bbox {bbox} does not intersect scene")
             # the pulses of all frequencies, and the columns, rounded out to the chunks and clipped
             first_pulse = min(w[0] for w, _ in windows.values()) // rows * rows
             end_pulse = min(pulses, -(-max(w[1] for w, _ in windows.values()) // rows) * rows)

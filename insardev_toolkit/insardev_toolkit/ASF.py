@@ -1903,13 +1903,16 @@ class ASF(progressbar_joblib):
         processingLevel='RRSD') gives it:
         'NISAR_L1_PR_RSLC_009_019_A_011_4005_DHDH_A_20251229T120541_20251229T120616_P05023_N_F_J_002-RRSD'; an ID whose
         RSLC fileID is not a NISAR product name raises a one-line ValueError before anything is downloaded. Per frame and
-        polarization one file is stored: the crop of the RRSD granule that holds the frame, its echo cubes cut to the
+        polarization one file is stored: the crop of one RRSD granule of the frame, its echo cubes cut to the
         pulses and columns that hold the echoes of the frame (with a bbox, of the bbox inside the frame) as their stored
         chunks, and every metadata dataset cut to them, with the RSLC's orbit (MOE or POE, its orbitType) added as
-        science/LSAR/RRSD/metadata/orbit (utils_nisar.download_raw). Its files are named as the RSLC files of the frame
+        science/LSAR/RRSD/metadata/orbit (utils_nisar.download_raw). A frame may continue from one granule into the next;
+        the granules are not joined. With a bbox the crop is cut from the granule that has all its pulses, and a bbox whose
+        pulses lie in more than one raises ValueError naming them; without one, from the granule that overlaps the frame
+        most, with a WARNING naming the seconds of the frame it lacks. Its files are named as the RSLC files of the frame
         with -RRSD before .h5 (utils_nisar.raw_path), <basedir>/019_011/NSR_019_011_20251229T120541_HH-RRSD.h5: raw and
         SLC files do not collide and may share a base folder. The frequency is required as for NISAR. The catalog entries of the frames (the RSLC frame and the
-        RRSD granule, utils_nisar.raw_catalog) are looked up before the download of any mission starts. The account is
+        RRSD granules, utils_nisar.raw_catalog) are looked up before the download of any mission starts. The account is
         optional, as for NISAR: with one the granules are read directly from ASF, without one through the cache proxy
         nisar-cache-asf.insar.dev.
 
@@ -2035,7 +2038,8 @@ class ASF(progressbar_joblib):
             NISAR RRSD: the pulses and columns that hold the echoes of the bbox (utils_nisar.raw_window at the Doppler
             centroid of the RSLC frame, widened by half the synthetic aperture) inside those of the frame, rounded
             outward to the echo cube's chunks; a bbox whose echoes miss the frame's raises ValueError ('Bbox ... does
-            not intersect scene'). The same 20 km minimum and checks apply.
+            not intersect scene'), and one whose pulses lie in more than one RRSD granule raises too. The same 20 km
+            minimum and checks apply.
         session : asf_search.ASFSession, optional
             Authenticated session. Created automatically if None.
         n_jobs : int or None, optional
@@ -7439,11 +7443,12 @@ class ASF(progressbar_joblib):
         NISAR RRSD (L0B raw, processingLevel='RRSD', searched alone): one row per RSLC frame, its RRSD granule found
         (utils_nisar.raw_rows), as Sentinel-1 RAW lists one row per burst. Two requests are sent per AOI part: the frames
         at the level 'RSLC' with the given polarization (the most recent product per acquisition, as above), and the
-        RRSD granules of the same platform, direction and AOI, every polarization, the interval widened by 15 min each
-        side (a granule, a datatake segment of 7-11 min, can start up to 11 min before a frame it holds). Each frame
-        takes the most recent granule of its cycle, track and direction whose name start and stop span the frame's
-        (whole seconds), the one with the latest start when several do; a frame that no granule holds is dropped with
-        a WARNING. The columns sceneName and fileID are `<RSLC fileID>-RRSD`, rawScene the RRSD fileID, url the
+        RRSD granules of the same platform and AOI, every direction and polarization, the interval widened by 15 min each
+        side (the catalog answers every granule that overlaps the interval). Each frame takes, of the most recent granules,
+        the one whose name start and stop (whole seconds) overlap the frame's longest, the one with the latest start when several do: the granule that holds
+        the frame, or the longest part of a frame that continues into the next granule. A frame that no granule
+        overlaps is dropped with a WARNING.
+        The columns sceneName and fileID are `<RSLC fileID>-RRSD`, rawScene the RRSD fileID, url the
         granule's url and processingLevel 'RRSD', with the frame footprint and the frame's catalog columns (pathNumber,
         frameNumber).
 
@@ -7592,7 +7597,7 @@ class ASF(progressbar_joblib):
                 if levels != {'RAW'}:
                     raise ValueError("Sentinel-1 RAW is searched alone: processingLevel='RAW'")
                 s1raw = True
-        # NISAR RRSD: the RSLC frames and the RRSD granules are searched, one row per frame in the granule holding it
+        # NISAR RRSD: the RSLC frames and the RRSD granules are searched, one row per frame, its main granule
         nisarraw = False
         if nisar and processingLevel is not None:
             levels = [processingLevel] if isinstance(processingLevel, str) else list(processingLevel)
@@ -7674,13 +7679,12 @@ class ASF(progressbar_joblib):
         if nisarraw:
             import pandas as pd
             features = ASF._nisar_latest(features)
-            # the RRSD granules of the same AOI, every polarization, the interval widened by 15 min each side (a
-            # granule holding a frame can start up to 11 min before it)
+            # the RRSD granules of the same AOI, every polarization and flight direction (a granule has that of its start and
+            # runs on over the turn of the orbit), the interval widened by 15 min each side
             widen = pd.Timedelta(minutes=15)
             raws = merge([[product.geojson() for product in asf_search.search(
                 start=(pd.Timestamp(startTime) - widen).isoformat(),
                 end=(pd.Timestamp(stopTime) + widen).isoformat(),
-                flightDirection=flightDirection,
                 intersectsWith=part.wkt,
                 platform=','.join(names) if names else platform,
                 processingLevel='RRSD',
