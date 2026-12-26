@@ -105,22 +105,22 @@ RAW store keeps both bursts of an overlap).
 |  |  |  |  | ecef (RAW) | +0.01 | 0.00 | 0.19 |  |
 | Sentinel-1A IW | Queensland (9 asc) | 2019-12-15 – 2020-02-13 | 6 | ecef | +0.05 | +0.01 | 0.31 |  |
 |  |  |  |  | pygmtsar | +1.57 | −0.02 | 5.71 |  |
-|  |  |  |  | ecef (RAW) | +0.01 | 0.00 | 0.25 |  |
-| Sentinel-1A IW | Rosamond (64 asc) | 2022-10-16 | 1 | ecef | +0.04 | 0.00 | 0.35 |  |
+|  |  |  |  | ecef (RAW) | +0.01 | −0.01 | 0.25 |  |
+| Sentinel-1A IW | Rosamond (64 asc) | 2022-10-16 | 1 | ecef | +0.04 | 0.00 | 0.36 |  |
 |  |  |  |  | pygmtsar | +1.38 | −0.07 | 6.09 |  |
 |  |  |  |  | ecef (RAW) | −0.01 | 0.00 | 0.35 |  |
 | Sentinel-1C IW | Rosamond (64 asc) | 2026-07-28 – 2026-08-21 | 2 | ecef | +0.01 | +0.01 | 0.32 |  |
 |  |  |  |  | pygmtsar | +1.41 | −0.06 | 6.36 |  |
-|  |  |  |  | ecef (RAW) | +0.01 | +0.01 | 0.29 |  |
+|  |  |  |  | ecef (RAW) | +0.01 | 0.00 | 0.31 |  |
 | Sentinel-1D IW | Rosamond (64 asc) | 2026-07-22 – 2026-08-27 | 4 | ecef | −0.01 | +0.01 | 0.39 |  |
 |  |  |  |  | pygmtsar | +1.37 | −0.07 | 5.99 |  |
-|  |  |  |  | ecef (RAW) | −0.01 | +0.01 | 0.45 |  |
+|  |  |  |  | ecef (RAW) | −0.01 | +0.01 | 0.42 |  |
 | Sentinel-1C IW | Rosamond (71 desc) | 2026-07-28 – 2026-08-21 | 3 | ecef | 0.00 | −0.01 | 0.14 |  |
 |  |  |  |  | pygmtsar | +1.36 | −0.22 | 5.78 |  |
-|  |  |  |  | ecef (RAW) | 0.00 | −0.01 | 0.16 |  |
+|  |  |  |  | ecef (RAW) | 0.00 | −0.01 | 0.19 |  |
 | Sentinel-1D IW | Rosamond (71 desc) | 2026-07-22 – 2026-08-15 | 3 | ecef | −0.01 | −0.01 | 0.14 |  |
 |  |  |  |  | pygmtsar | +1.41 | −0.20 | 5.75 |  |
-|  |  |  |  | ecef (RAW) | 0.00 | 0.00 | 0.11 |  |
+|  |  |  |  | ecef (RAW) | 0.00 | −0.01 | 0.14 |  |
 
 [1] JAXA, 9.3 m RMS, SCV13 Table 2: 'Geometric 9.3m(RMS): Strip mode', 615 data, specification 100 m, page 4.
 [2] JAXA, 60.77 m maximum, page 2.
@@ -131,4 +131,4 @@ RAW store keeps both bursts of an overlap).
 - Envisat and ERS-2 include the ESA geolocation corrections (the transmit-to-receive azimuth term R / c, the measured range constants and,
   for Envisat, the oscillator rate correction). ERS-2 had gyroscope failures, so its azimuth varies from date to date.
 
-Processors: git core 8006333c7c8c / 933fe150d724 / ba09bba990cd, modules 1fa4fd79910f / 32cb8e41c9f2 / dc195765693f (dirty). 2026-12-25
+Processors: git core 76567bbe78d6 / ba09bba990cd, modules 1fa4fd79910f / 6224c3179381 (dirty). 2026-12-25
