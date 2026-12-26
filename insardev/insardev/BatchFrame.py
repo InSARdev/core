@@ -14,6 +14,9 @@ from .BatchCore import BatchCore
 # the row index of the table: partition x _ROWS + the row's number in its partition
 _ROWS = 10**9
 
+# the heights above and below the DEM (m) that the footprints of a converted table cover
+_FOOTPRINT_HEIGHT = 1000.0
+
 
 class BatchFrame(tuple):
     """
@@ -250,7 +253,54 @@ class BatchFrame(tuple):
         return utils_io.open(store=store, storage_options=storage_options, n_jobs=-1, debug=debug)
 
     @staticmethod
-    def _model_to_los(model, wavelength, units):
+    def _height_geometry(transform, keys) -> dict:
+        """{burst: (its radar geometry, the constant its fit took for elevation_phase())} of the bursts `keys`: what turns their
+        heights into metres and moves the table's points. The geometry is the reference date's, or that of the date of the
+        smallest baseline when the reference date is not in the stack."""
+        import numpy as np
+        from . import utils_geometry as ug
+        from .Batch import Batch, _computed, _crs_wkt, _ele_midpoint
+        from .Stack import Stack
+
+        if isinstance(transform, Stack):
+            transform = transform.transform()
+        names = ug.SCALARS + ('BPR', 'ref_height')
+        missing = [key for key in keys if key not in transform]
+        if missing:
+            raise KeyError(f"displacement_los(): the stack has no burst {', '.join(map(str, missing))}")
+        bursts = Batch({key: transform[key] for key in keys})
+        for key, ds in bursts.items():
+            missing = [name for name in names if name not in ds.variables]
+            if missing:
+                raise KeyError(f"displacement_los(): heights need the geometry of burst {key}: no {missing[0]} in the stack")
+        centre = Batch._elevation_phase_approximate(bursts)
+        out = {}
+        for key, ds in bursts.items():
+            values = {name: np.ravel(value) for name, value in _computed(ds, names).items()}
+            i = int(np.argmin(np.abs(values['BPR'].astype(np.float64))))
+            h_ref, dem_mode = ug._ref_mode(values['ref_height'])
+            scalars = {name: values[name][i if values[name].size > 1 else 0] for name in ug.SCALARS}
+            geo = ug.burst_geometry(scalars, _crs_wkt(ds), h_ref, dem_mode, _ele_midpoint(ds, key, 'displacement_los()') or 0.0)
+            out[key] = geo, float(centre[key])
+        return out
+
+    @staticmethod
+    def _height_plane(ds, plane, geo, centre):
+        """centre / elevation_phase() on the grid of the height `plane`, in its chunks: lazy for a lazy plane."""
+        import numpy as np
+        from . import utils_geometry as ug
+        from .Batch import _geometry_grid
+
+        y, x = ds['y'].values, ds['x'].values
+        if plane.chunks is None:
+            factor = ug.elevation_phase_block(np.arange(len(y)), np.arange(len(x)), geo=geo, ycoord=np.asarray(y, np.float64),
+                                              xcoord=np.asarray(x, np.float64))
+        else:
+            factor = _geometry_grid(ug.elevation_phase_block, geo, y, x, plane.transpose('y', 'x').chunks)
+        return plane.transpose('y', 'x').copy(data=np.float32(centre) / factor)
+
+    @staticmethod
+    def _model_to_los(model, wavelength, units, geometry):
         """The model's planes (radians) as line-of-sight displacement: see displacement_los()."""
         from . import utils_geometry as ug
 
@@ -264,8 +314,8 @@ class BatchFrame(tuple):
                     # a magnitude: the minus sign of the LOS scale is undone
                     los = ug.phase_to_los(-plane, wavelength, units)
                 elif name == 'height':
-                    # a height, positive up: always metres
-                    los = ug.phase_to_los(-plane, wavelength)
+                    # a height, positive up: always metres. The fit takes one elevation_phase() for the burst, the pixel has its own
+                    los = ug.phase_to_los(-plane, wavelength) * BatchFrame._height_plane(ds, plane, *geometry[key])
                 else:
                     continue
                 planes[name] = los.astype(plane.dtype)
@@ -273,8 +323,10 @@ class BatchFrame(tuple):
         return type(model)(out)
 
     @staticmethod
-    def _table_to_los(table, wavelength, units):
-        """One part of the table (radians) as line-of-sight displacement: see displacement_los()."""
+    def _table_to_los(table, wavelength, units, geometry):
+        """One part of the table (radians) as line-of-sight displacement, its points moved by their heights: see
+        displacement_los()."""
+        import geopandas as gpd
         import numpy as np
         from . import utils_geometry as ug
         from .utils_export import _tre_name
@@ -287,7 +339,13 @@ class BatchFrame(tuple):
             elif name == 'seasonal_amplitude':
                 los = ug.phase_to_los(-column, wavelength, units)
             elif name == 'height':
-                los = ug.phase_to_los(-column, wavelength)
+                burst, y, x = table['burst'].astype(str).to_numpy(), table['y'].to_numpy().copy(), table['x'].to_numpy().copy()
+                los = ug.phase_to_los(-column, wavelength).astype(np.float64)
+                for key in np.unique(burst):
+                    rows, (geo, centre) = burst == key, geometry[key]
+                    los[rows] *= centre / ug.elevation_phase_points(geo, y[rows], x[rows])
+                    y[rows], x[rows] = ug.height_shift(geo, y[rows], x[rows], los[rows].to_numpy())
+                columns.update(y=y, x=x, geometry=gpd.points_from_xy(x, y, crs=table.crs))
             elif name == 'seasonal_phase':
                 # the minus sign turns the annual maximum into a minimum: half a year
                 los = np.mod(column.astype(np.float64) + np.pi, 2 * np.pi)
@@ -296,19 +354,42 @@ class BatchFrame(tuple):
             columns[name] = los.astype(column.dtype)
         return table.assign(**columns)
 
+    @staticmethod
+    def _footprints_to_los(footprints, geometry):
+        """The footprints of the table's parts, wider by the way of a point of _FOOTPRINT_HEIGHT metres above or below the DEM:
+        `table.cx` misses no point."""
+        import geopandas as gpd
+        import numpy as np
+        from shapely.geometry import box
+        from . import utils_geometry as ug
+
+        bounds = footprints.bounds.to_numpy()
+        x, y = bounds[:, [0, 2, 0, 2]].ravel(), bounds[:, [1, 1, 3, 3]].ravel()
+        reach = np.zeros(2)
+        for geo, _ in geometry.values():
+            for dh in (-_FOOTPRINT_HEIGHT, _FOOTPRINT_HEIGHT):
+                Y, X = ug.height_shift(geo, y, x, np.full(len(x), dh))
+                if len(x):
+                    reach = np.maximum(reach, [np.abs(X - x).max(), np.abs(Y - y).max()])
+        return gpd.GeoSeries([box(a - reach[0], b - reach[1], c + reach[0], d + reach[1]) for a, b, c, d in bounds],
+                             index=footprints.index, crs=footprints.crs)
+
     def displacement_los(self, transform, units: str = 'm') -> BatchFrame:
         """
         Convert the model and the table from phase to line-of-sight displacement, positive toward the satellite.
 
         The input is in radians in the model's sign (positive away from the satellite). Velocity, acceleration, the seasonal
         term and the table's dates change sign and are in units; `rmse` and `seasonal_amplitude` are magnitudes in units;
-        `seasonal_phase` (radians) moves by half a year; `height` is always in metres, positive up. Everything else is
-        unchanged. A lazy frame stays lazy.
+        `seasonal_phase` (radians) moves by half a year. Everything else is unchanged. A lazy frame stays lazy.
+
+        `height` is always in metres above the DEM, positive up, by the exact geometry of every pixel. The table's points (`y`,
+        `x`, the geometry) move from the centres of their pixels to the scatterers' own places: about height / tan(incidence) away
+        from the satellite, or towards it for a negative height. The model stays on the grid of the stack.
 
         Parameters
         ----------
         transform : Batch or Stack
-            The Stack or its transform() Batch, providing radar_wavelength.
+            The Stack or its transform() Batch, providing radar_wavelength and, for a frame with heights, the radar geometry.
         units : str, optional
             'm' (default) for meters or 'mm' for millimeters; the rates are per year.
 
@@ -329,13 +410,17 @@ class BatchFrame(tuple):
         wavelength = Batch._radar_wavelength(transform)
         # wrong units raise here, not on a worker
         ug.phase_to_los(np.zeros(0), wavelength, units)
-        model = BatchFrame._model_to_los(self[0], wavelength, units)
+        heights = 'height' in self._meta.columns if self._parts is not None else False
+        keys = [key for key, ds in self[0].items() if heights or 'height' in BatchCore._vars_of(ds)]
+        geometry = BatchFrame._height_geometry(transform, keys) if keys else {}
+        model = BatchFrame._model_to_los(self[0], wavelength, units, geometry)
         if self._parts is None:
             return BatchFrame(model)
         table_to_los = dask.delayed(BatchFrame._table_to_los, pure=True)
-        parts = [(table_to_los if dask.is_dask_collection(part) else BatchFrame._table_to_los)(part, wavelength, units)
+        parts = [(table_to_los if dask.is_dask_collection(part) else BatchFrame._table_to_los)(part, wavelength, units, geometry)
                  for part in self._parts]
-        return BatchFrame(model, parts, self._meta, self._footprints, self._divisions)
+        footprints = BatchFrame._footprints_to_los(self._footprints, geometry) if heights and self._footprints is not None else self._footprints
+        return BatchFrame(model, parts, self._meta, footprints, self._divisions)
 
     def to_geopackage(self, filename: str, crs: str | int | None = 4326, layer: str | None = None,
                       overwrite: bool = True) -> None:

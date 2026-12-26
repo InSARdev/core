@@ -497,6 +497,43 @@ def elevation_phase_block(gy, gx, *, geo, ycoord, xcoord):
     return _bilinear(_Pix(geo, lat, lon, geo['h_attr']).tan_fac(geo['h_attr'])[0], jy, wy, jx, wx)
 
 
+def elevation_phase_points(geo, y, x):
+    """elevation_phase_block() at the map points (y, x) themselves, float64: radians of phase per metre of height per metre
+    of perpendicular baseline at the terrain height h_attr."""
+    lat, lon = _latlon(geo['crs'], x, y)
+    return _Pix(geo, lat, lon, geo['h_attr']).tan_fac(geo['h_attr'])[0]
+
+
+def height_shift(geo, y, x, dh):
+    """The map points (y, x) of scatterers that stand dh metres above the DEM at the centres (y, x) of their pixels.
+
+    The radar puts a scatterer into the pixel whose DEM point has its range and its zero-Doppler line. So the way from the DEM
+    point G to the scatterer, dh up and (e, n) along the ground, is across the line of sight and in the zero-Doppler plane of G:
+    about dh / tan(incidence) away from the satellite (towards it when dh is negative) and a hundredth of dh along the track.
+    The two conditions are solved for (e, n) at every point, at the terrain height h_attr. A dh that is not finite does not move."""
+    from pyproj import Transformer
+    y, x, dh = (np.asarray(v, np.float64) for v in (y, x, dh))
+    dh = np.where(np.isfinite(dh), dh, 0.0)
+    lat, lon = _latlon(geo['crs'], x, y)
+    h = geo['h_attr']
+    G = _geo2ecef(lat, lon, np.broadcast_to(h, np.shape(lat)))
+    line, _, sat = _radar(geo, G)
+    f = (line / (geo['L'] - 1.0))[..., None]
+    sl, cl, so, co = np.sin(lat), np.cos(lat), np.sin(lon), np.cos(lon)
+    enu = np.stack([-so, co, 0.0 * so, -sl * co, -sl * so, cl, cl * co, cl * so, sl], axis=-1).reshape(np.shape(lat) + (3, 3))
+    # the line of sight and the normal of the zero-Doppler plane in east, north, up
+    a, b = ((enu @ v[..., None])[..., 0] for v in (G - sat, (1.0 - f) * geo['n0'] + f * geo['n3']))
+    det = a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+    e = dh * (a[..., 1] * b[..., 2] - a[..., 2] * b[..., 1]) / det
+    n = dh * (a[..., 2] * b[..., 0] - a[..., 0] * b[..., 2]) / det
+    w = 1.0 - E2_WGS * sl ** 2
+    N = A_WGS / np.sqrt(w)
+    lat2 = lat + n / (N * (1.0 - E2_WGS) / w + h)
+    lon2 = lon + e / ((N + h) * cl)
+    X, Y = Transformer.from_crs('EPSG:4326', geo['crs'], always_xy=True).transform(np.degrees(lon2), np.degrees(lat2))
+    return np.where(dh == 0.0, y, Y), np.where(dh == 0.0, x, X)
+
+
 def _ref_mode(values) -> tuple:
     """(reference height, DEM mode) from a burst's ref_height values, the rule of _ref_height_stored(): NaN on
     every date is DEM mode (height 0.0), else the finite value of largest magnitude is the flat-earth height."""
