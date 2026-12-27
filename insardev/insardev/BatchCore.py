@@ -5741,6 +5741,14 @@ class BatchCore(dict):
         graph_check('gaussian', out, self)
         return type(self)(out)
 
+    @staticmethod
+    def _path_subswath(bid: str) -> tuple[str, str]:
+        """The path and the subswath of a burst or scene name: the first and the third part of 'path_burst_subswath'
+        ('123_262883_IW2'). A name of fewer parts is of a mission without subswaths ('113_079', NISAR track_frame): the
+        subswath is '', the same for all its scenes, so the scenes of one path count as one swath."""
+        parts = bid.split('_')
+        return parts[0], parts[2] if len(parts) > 2 else ''
+
     def residuals(self, polarization: str | None = None, debug: bool = False) -> float | list[float]:
         """
         Measure phase offset discrepancy across all burst overlaps.
@@ -5809,17 +5817,8 @@ class BatchCore(dict):
         n_pairs = sample_da.sizes.get('pair', 1)
         has_pair_dim = 'pair' in sample_da.dims
 
-        # Extract pathNumber and subswath from burst ID (format: "123_262883_IW2")
-        burst_subswath = {}
-        burst_track = {}  # pathNumber + subswath for detailed debug output
-        for bid in ids:
-            parts = bid.split('_')
-            if len(parts) < 3:
-                raise ValueError(f"Burst '{bid}' has invalid format, expected 'pathNumber_burstNumber_subswath'")
-            path_num = parts[0]
-            subswath = parts[2]
-            burst_subswath[bid] = subswath
-            burst_track[bid] = f"{path_num}{subswath}"
+        # pathNumber + subswath for detailed debug output: "123IW2", or "113" for a mission without subswaths
+        burst_track = {bid: ''.join(BatchCore._path_subswath(bid)) for bid in ids}
 
         extents = {}
         for bid in ids:
@@ -5981,18 +5980,14 @@ class BatchCore(dict):
         if debug:
             print(f'_align_coeffs(degree={degree}): {n_bursts} bursts, {n_pairs} pair(s), pol={polarization}', flush=True)
 
-        # Extract pathNumber and subswath from burst ID (format: "123_262883_IW2")
+        # Extract pathNumber and subswath from burst ID ("123_262883_IW2", or "113_079" without a subswath)
         # Used to skip same-path different-subswath overlaps (small x-extent, diagonal connection)
         # but allow cross-path overlaps which can have large x-extent with significant iono ramps
         burst_path = {}  # pathNumber (e.g., '33')
-        burst_subswath = {}  # subswath (e.g., 'IW3')
+        burst_subswath = {}  # subswath (e.g., 'IW3'), '' for a mission without subswaths: no overlap is skipped
         for bid in ids:
             if degree == 1:
-                parts = bid.split('_')
-                if len(parts) < 3:
-                    raise ValueError(f"Burst '{bid}' has invalid format, expected 'pathNumber_burstNumber_subswath'")
-                burst_path[bid] = parts[0]
-                burst_subswath[bid] = parts[2]
+                burst_path[bid], burst_subswath[bid] = BatchCore._path_subswath(bid)
 
         extents = {}
         x_centers = {}
