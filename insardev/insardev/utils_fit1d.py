@@ -2671,6 +2671,27 @@ def _3d_lap_solve(ai, aj, w, N, D, threads=1, rtol=1e-12, maxiter=20000):
 _ARC_CAP = 36
 
 
+def _3d_arc_cap(ai, aj, gk):
+    """The arcs that at least one end takes: the mask of the arcs (ai, aj) among the
+    `_ARC_CAP` most coherent (`gk`) of their first end or of their second end, each
+    end's list its own; equal coherences rank in the order given.
+
+    >>> gk = np.linspace(0.9, 0.5, _ARC_CAP + 2)
+    >>> keep = _3d_arc_cap(np.zeros(_ARC_CAP + 2, int), np.r_[np.ones(_ARC_CAP + 1, int), 2], gk)
+    >>> np.flatnonzero(~keep).tolist() == [_ARC_CAP]
+    True
+    """
+    keep = np.zeros(len(ai), dtype=bool)
+    for ends in (ai, aj):
+        o = np.lexsort((-gk, ends))
+        e = ends[o]
+        first = np.r_[True, e[1:] != e[:-1]]
+        rank = np.arange(len(e))
+        rank -= np.maximum.accumulate(np.where(first, rank, 0))
+        keep[o[rank < _ARC_CAP]] = True
+    return keep
+
+
 def _3d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
                    threshold=0.5, geometry, budget=None, consensus,
                    iterations=8, max_dh=25.0, max_dv=25.0, step_dh=8.0,
@@ -2721,8 +2742,14 @@ def _3d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
     # sized by `budget`, and a batch's survivors are appended before the next
     # batch exists. The pair list the tree would hand back in one piece and
     # the per-pair results -- tens of gigabytes on a dense scene, for a set
-    # the threshold and the cap then threw away -- never exist. The cap below
-    # still sees the complete set it always saw: everything above threshold.
+    # the threshold and the cap then threw away -- never exist.
+    #
+    # NOR ARE ALL THE SURVIVORS. On a dense coherent scene most of them clear
+    # the threshold and the cap (`_3d_arc_cap`) then drops nearly all, so the
+    # cap is applied to the arcs held whenever they have doubled since the
+    # last time. An arc it drops there has `_ARC_CAP` better ones at both of
+    # its ends, and arcs met later only push it further down: the cap over the
+    # arcs left is the cap over all of them.
     hy, hx = max(pey // 2, 1), max(pex // 2, 1)
     _thr = float(threshold)
     # a batch's own arrays -- two indices, coherence, height, rate, seasonal
@@ -2730,7 +2757,8 @@ def _3d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
     # against the same budget inside
     _B = max(_nth * 4, int(_3d_budget_mb(budget) * 1024 * 1024 // 64))
     _acc = {k: [] for k in ('i', 'j', 'g', 'dh', 'dv', 'ds')}
-    _n_fit = 0
+    _n_fit = _n_good = _held = 0
+    _hold = _most = 4 * _B              # the arcs held before the next cap, and the least of it
 
     def _fit_batch(a_, b_):
         """One batch of arcs, threaded across `_nth` slices."""
@@ -2777,7 +2805,7 @@ def _3d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
         return g_, dh_, dv_, ds2
 
     def _batches(a_, b_):
-        nonlocal _n_fit
+        nonlocal _n_fit, _n_good, _held, _hold
         for b0 in range(0, len(a_), _B):
             sl = slice(b0, min(b0 + _B, len(a_)))
             g_, dh_, dv_, ds2 = _fit_batch(a_[sl], b_[sl])
@@ -2790,6 +2818,16 @@ def _3d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
                 _acc['dh'].append(dh_[ok])
                 _acc['dv'].append(dv_[ok])
                 _acc['ds'].append(ds2[ok])
+                _m = len(_acc['g'][-1])
+                _n_good += _m
+                _held += _m
+            if _ARC_CAP and _held > _hold:
+                _k = _3d_arc_cap(*(np.concatenate(_acc[k]) for k in ('i', 'j', 'g')))
+                for k in _acc:
+                    # one array at a time: the held arcs never exist twice
+                    _acc[k] = [np.concatenate(_acc[k])[_k]]
+                _held = len(_acc['g'][0])
+                _hold = max(_most, 2 * _held)
 
     if arcs is None:
         # A CHUNK OF NODES AT A TIME: the chunk's nodes are queried against
@@ -2844,23 +2882,16 @@ def _3d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
         del pairs
     if _n_fit < 3:
         return None
-    _n_good = sum(len(v) for v in _acc['g'])
     _lap, _mark = _3d_lap(_mark)
     if debug:
         print(f'DEBUG: arcs     {_n_fit:,} pairs fitted, {_n_good:,} '
               f'>= {_thr}  ({100 * _n_good / max(_n_fit, 1):.1f}%)'
               f'   {_lap:.1f}s', flush=True)
-        if _n_good:
-            _gk = np.concatenate(_acc['g'])
-            print(f'DEBUG:          arc gamma p50 {np.median(_gk):.3f}  '
-                  f'p90 {np.percentile(_gk, 90):.3f}  max {_gk.max():.3f}',
-                  flush=True)
-            del _gk
     if _n_good < 3:
         if debug:
             print('DEBUG: fewer than 3 arcs cleared the threshold', flush=True)
         return None
-    ai, aj, gk, dh, dv, ds_ = (np.concatenate(_acc[k]) for k in
+    ai, aj, gk, dh, dv, ds_ = (np.concatenate(_acc.pop(k)) for k in
                                ('i', 'j', 'g', 'dh', 'dv', 'ds'))
     del _acc
 
@@ -2887,22 +2918,20 @@ def _3d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
     # what a node can use is rationed, and the robust pass below decides which
     # of the rest the network believes.
     if _ARC_CAP and len(ai) > 1:
-        _cap_keep = np.zeros(len(ai), dtype=bool)
-        for _ends in (ai, aj):
-            _o = np.lexsort((-gk, _ends))
-            _e = _ends[_o]
-            _starts = np.r_[0, np.flatnonzero(np.diff(_e)) + 1]
-            _group = np.cumsum(np.r_[True, np.diff(_e) != 0]) - 1
-            _cap_keep[_o[np.arange(len(_e)) - _starts[_group] < _ARC_CAP]] = True
+        _cap_keep = _3d_arc_cap(ai, aj, gk)
         if not _cap_keep.all():
-            _lap, _mark = _3d_lap(_mark)
-            if debug:
-                print(f'DEBUG: cap      {int((~_cap_keep).sum()):,} of '
-                      f'{len(ai):,} arcs beyond {_ARC_CAP} per node dropped'
-                      f'   {_lap:.1f}s', flush=True)
             ai, aj = ai[_cap_keep], aj[_cap_keep]
             dh, dv, ds_ = dh[_cap_keep], dv[_cap_keep], ds_[_cap_keep]
             gk = gk[_cap_keep]
+        _lap, _mark = _3d_lap(_mark)
+    if debug:
+        if len(ai) < _n_good:
+            print(f'DEBUG: cap      {_n_good - len(ai):,} of '
+                  f'{_n_good:,} arcs beyond {_ARC_CAP} per node dropped'
+                  f'   {_lap:.1f}s', flush=True)
+        print(f'DEBUG:          gamma of the arcs kept p50 {np.median(gk):.3f}  '
+              f'p90 {np.percentile(gk, 90):.3f}  max {gk.max():.3f}',
+              flush=True)
     # ONE ORDER FOR THE SOLVE. The arcs arrive in whatever order the tree or
     # a caller enumerated them, and the solve below is iterative: its last
     # bits, and with them a knife-edge rejection, follow the row order.
