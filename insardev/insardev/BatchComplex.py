@@ -138,7 +138,8 @@ class BatchComplex(BatchCore):
 
         Notes
         -----
-        One task per spatial chunk, with the date axis contracted. With
+        One task per spatial chunk, with the date axis contracted: the task
+        reads the chunk's date blocks where they lie, without joining them. With
         `adaptive` the chunk is also the screen's block, so rechunking the
         stack (e.g. chunk2d()) changes the result.
 
@@ -239,10 +240,12 @@ class BatchComplex(BatchCore):
                                                      _sh, _sv, _thr, _adaptive)
 
             # one task per spatial chunk, dates contracted; with `adaptive` the
-            # screen couples the pixels of a block
+            # screen couples the pixels of a block. The date blocks of a chunk
+            # reach the task as a list (concatenate=False) and are never joined:
+            # a joined copy would hold the dates of the chunk twice
             stacked = da.blockwise(
                 _fit_block, 'nyx', data_dask, 'dyx',
-                new_axes={'n': 4}, concatenate=True, dtype=np.complex64,
+                new_axes={'n': 4}, concatenate=False, dtype=np.complex64,
                 meta=np.empty((0, 0, 0), dtype=np.complex64))
 
             coords = {kk: vv for kk, vv in data_da.coords.items()
@@ -267,7 +270,7 @@ class BatchComplex(BatchCore):
 
         Reconstructs, for every date in this stack,
 
-            phi_d = velocity * t_d + height * ele2phase_d + Re(car_d * conj(seasonal))
+            phi_d = velocity * t_d + height * ele2phase_d + Re(car_d * conj(seasonal)) + acceleration / 2 * q_d
 
         with `t_d` in years from the stack's origin date (the date of the
         smallest |BPR| of THIS stack, whatever `baseline` says, the first date
@@ -282,6 +285,14 @@ class BatchComplex(BatchCore):
         every difference, `ref=` and pair prediction is independent of it. An
         older stored model with a scalar `date` coordinate predicts as without
         it: the value is ignored.
+
+        The acceleration term is there when the model has the variable (a
+        fit3d_network() model). `q_d` is the fit's curve at the date, rebuilt
+        on any stack's dates from the two attributes the fit wrote on the
+        variable, `centre` and `slope` (utils_fit1d.acceleration_curve); it is
+        zero at the centre of the fit's dates, which sets the level of an
+        unreferenced series only. A model without the variable predicts as
+        before.
 
         The scatterer's constant phase is NOT part of the model: fit1d_network() profiles
         it out by rotation rather than gauging it to an epoch, so the prediction
@@ -474,7 +485,13 @@ class BatchComplex(BatchCore):
             # OPTIONAL: fit1d_network() fits an annual term and fit1d() does not, and
             # a model without the variable HAS none rather than an unknown one.
             sea = mds['seasonal'].data if 'seasonal' in mds else None
-            pred = utils_fit1d.predict_dates(vel, hgt, sea, t, ele2phase, t_cal)
+            if 'acceleration' in mds:
+                # OPTIONAL as the annual: only fit3d_network() fits an acceleration, on a curve its two attributes rebuild
+                _acc = mds['acceleration']
+                pred = utils_fit1d.predict_dates(vel, hgt, sea, t, ele2phase, t_cal, acc=_acc.data,
+                                                 q=utils_fit1d.acceleration_curve(t_cal, _acc.attrs['centre'], _acc.attrs['slope']))
+            else:
+                pred = utils_fit1d.predict_dates(vel, hgt, sea, t, ele2phase, t_cal)
             if ref is not None:
                 # WHICH ACQUISITION READS ZERO -- see the docstring. Every
                 # difference is invariant to this, so it cannot change a
@@ -576,6 +593,10 @@ class BatchComplex(BatchCore):
         >>> # smooth model for comparison -- same convention, no noise:
         >>> stack.predict(model=model, baseline=None)
         """
+        import os
+        import warnings
+        warnings.warn('mix() of a date stack is deprecated: use stack.to_table(model, dates=True)', DeprecationWarning,
+                      skip_file_prefixes=(os.path.dirname(__file__),))
         if baseline:
             # the height term reads the Dataset's baselines and radar geometry; a
             # Dataset without them raises too: the height term was dropped, silently
@@ -1601,7 +1622,9 @@ class BatchComplex(BatchCore):
         by quantity:
 
           `velocity`   rad/yr
-          `height`     rad per unit ele2phase
+          `height`     rad per unit ele2phase, each burst in its own factor
+                       (union=True too: the joint network is solved in the
+                       earliest burst's and scaled per burst)
           `seasonal`   complex rad, the fitted annual
           `coherence`  arc coherence tying the pixel to the network
           `rmse`       sqrt(-2 ln coherence), rad
@@ -1918,19 +1941,20 @@ class BatchComplex(BatchCore):
             return utils_fit1d._fit3d_union(self, union=union, **_kw)
         # union=False: EACH BURST ITS OWN SCENE, as trend2d() fits each burst
         # on its own pixels. The same driver runs once per burst -- there is
-        # no second code path -- and the bursts share ONE chain, so the
-        # cluster never holds more heavy tasks at once than a single scene
-        # would. Where bursts overlap the two models disagree over the shared
-        # ground, exactly as two per-burst trends do; union=True is the way
-        # to ask for one answer there.
-        chain = utils_fit1d._Fit3dChain()
+        # no second code path -- and a scene waits for the ones before it
+        # (`after`) without depending on them, so the cluster never holds more
+        # heavy tasks at once than a single scene would and a compute of one
+        # burst runs that burst only. Where bursts overlap the two models
+        # disagree over the shared ground, exactly as two per-burst trends do;
+        # union=True is the way to ask for one answer there.
+        after = []
         # ONCE FOR THE CALL, not once per burst: a missing ref_height warns
         # once, naming every burst. Each burst's value is its own either way.
         ep = Batch._elevation_phase_approximate(self)
         out = {}
         for k in self.keys():
             out.update(utils_fit1d._fit3d_union(type(self)({k: self[k]}),
-                chain=chain, tag=f' [{k}]', ep=ep, **_kw).items())
+                after=after, tag=f' [{k}]', ep=ep, **_kw).items())
         graph_check('fit1d_network', out, self)
         return Batch(out)
 

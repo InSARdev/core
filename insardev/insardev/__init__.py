@@ -57,7 +57,7 @@ from .BatchWrap import BatchWrap
 from .BatchUnit import BatchUnit
 from .BatchComplex import BatchComplex
 from .Batches import Batches
-from .BatchFrame import BatchFrame
+from .Table import Table
 from .Baseline import Baseline
 
 # Auto-load extensions if available

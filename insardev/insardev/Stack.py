@@ -616,6 +616,48 @@ class Stack:
             *vars, transform=self.transform() if transform is None else transform, **kwargs))
     trend2d.__doc__ = BatchComplex.trend2d.__doc__
 
+    def to_table(self, model, dates: bool = False) -> 'Table':
+        """
+        The solved pixels of a model as a table of points, lazy: one row per pixel of a burst whose `velocity` is a number.
+
+        Works with the model of fit3d_network(), fit1d_network() and fit1d(), on the grid of this stack. The columns:
+        `y`, `x`, `burst`, then what the model has: `level`, `label` (its `conncomp`), `velocity` (rad/yr), `height` (rad
+        per unit ele2phase), `coherence`, `rmse`, `acceleration` (rad/yr^2), `seasonal_amplitude` (rad) and
+        `seasonal_phase` (rad in [0, 2 pi): the annual maximum falls at seasonal_phase / 2 pi of a year after 1 January),
+        and the point `geometry` at the pixel's centre. Radians in the model's sign; Table.displacement_los() converts them
+        and moves every point to its scatterer's place.
+
+        dates=False (default) reads the model and the geometry numbers of the stack's bursts, never its phases.
+        dates=True adds one float32 column per date of this stack, named by the ISO date (radians): the model's trend from
+        the first date (rate, acceleration and annual; no height) plus what the pixel's own phase leaves around the model,
+        wrapped to (-pi, pi] around the pixel's mean (the residual of mix()). The value is the pixel's alone: nothing of
+        its neighbours enters, so a filter is applied to the stack before the call. The stack may be another one than the
+        fit's (other dates, another polarisation) on the same grid; it holds one polarisation (stack.drop_vars('VH')).
+
+        A partition of the table is one chunk of a burst of this stack; each stack chunk is read once and only its solved
+        pixels are kept.
+
+        Parameters
+        ----------
+        model : Batch
+            The model: `velocity`, `height` and what else the fit wrote.
+        dates : bool, optional
+            Add the date columns. Default False.
+
+        Returns
+        -------
+        Table
+            The lazy table.
+
+        Examples
+        --------
+        >>> table = stack.to_table(model)
+        >>> stack.to_table(model).displacement_los(units='mm').to_geopackage('insardev.gpkg')
+        >>> table = stack.drop_vars('VH').to_table(model, dates=True).compute()
+        """
+        from .Table import Table
+        return Table._from_model(self, model, dates)
+
     def predict(self, model, baseline: 'str | None' = 'BPR', ref=None, vars=None, strict: bool = True) -> 'Batch':
         # an insardev_polsar trend3d() FIELD is evaluated by its predict3d() at the stack's pixels and elevation,
         # as stack.predict3d(field) does: `ele` is on the stack, BatchComplex(self) leaves it out
@@ -1880,7 +1922,7 @@ class Stack:
 
     def snapshot(self, *args, store: str | None = None, storage_options: dict[str, str] | None = None,
                 caption: str | None = None, debug=False, overwrite: bool = True):
-        """Open or save a snapshot: of Batch objects, of one BatchFrame, or of the Stack itself.
+        """Open or save a snapshot: of Batch objects, of one Table, or of the Stack itself.
 
         With Batch arguments it saves them (a passthrough to Batches.snapshot()). With a store path only it depends on the Stack:
         an EMPTY Stack() opens the existing store; a NON-EMPTY Stack saves ITSELF to the store, replacing what the store holds
@@ -1889,8 +1931,8 @@ class Stack:
 
         Parameters
         ----------
-        *args : BatchCore, BatchFrame or str
-            Batch objects or one BatchFrame to save, or store path string.
+        *args : BatchCore, Table or str
+            Batch objects or one Table to save, or store path string.
         store : str, optional
             Path to the Zarr store (alternative to first positional arg).
         storage_options : dict, optional
@@ -1904,7 +1946,7 @@ class Stack:
 
         Returns
         -------
-        Batches, BatchFrame or tuple
+        Batches, Table or tuple
             Opened or saved Batch objects.
 
         Examples
@@ -1916,11 +1958,11 @@ class Stack:
         >>> stack = stack.snapshot('stack_snapshot')
         >>> # Save batches
         >>> mintf, mcorr = stack.snapshot(mintf, mcorr, store='mintf_corr')
-        >>> # Save a BatchFrame
-        >>> model, table = stack.snapshot(frame, store='fit3d')
+        >>> # Save a Table
+        >>> table = stack.snapshot(table, store='fit3d_table')
         """
         from .Batches import Batches
-        from .BatchFrame import BatchFrame
+        from .Table import Table
         from . import utils_io
 
         # Handle case where first arg is store path
@@ -1939,12 +1981,11 @@ class Stack:
             return utils_io.open(store=store, storage_options=storage_options,
                                 n_jobs=-1, debug=debug)
 
-        # Save mode - one BatchFrame
-        if any(isinstance(arg, BatchFrame) for arg in args):
+        # Save mode - one Table
+        if any(isinstance(arg, Table) for arg in args):
             if len(args) > 1:
-                raise ValueError('snapshot(): a BatchFrame is saved alone, one per store')
-            return args[0].snapshot(store=store, storage_options=storage_options, caption=caption or 'Snapshotting...',
-                                    debug=debug, overwrite=overwrite)
+                raise ValueError('snapshot(): a Table is saved alone, one per store')
+            return args[0].snapshot(store=store, storage_options=storage_options, debug=debug, overwrite=overwrite)
 
         # Save mode - args are batches
         return Batches(args).snapshot(store=store, storage_options=storage_options, caption=caption, debug=debug,

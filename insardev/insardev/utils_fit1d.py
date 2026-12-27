@@ -18,6 +18,7 @@ from .BatchCore import BatchCore
 from . import utils_xarray
 from .utils_circular import wrap_phase
 from .utils_dask import graph_check
+from .utils_sweep import _TileSource, _tile_close, _tile_limit, _tile_read, _tile_window
 
 # pixels a tile: the loops over a tile's pixels are innermost, so the compiler vectorises them
 _TILE = 64
@@ -862,6 +863,37 @@ def calendar_years(days):
     return np.asarray(days, dtype=np.float64) / 365.25
 
 
+def acceleration_curve(cal, centre, slope):
+    """
+    The curve of the acceleration term on calendar years: (cal - centre)^2 - slope * (cal - centre), years^2.
+
+    A model's acceleration a (radians per year^2) adds the phase a / 2 * curve. `centre` and `slope` are the two
+    attributes of the model's `acceleration` variable, written by the fit: the mean of the fit's dates in calendar
+    years (calendar_years()) and the slope of the least-squares line the fit took out of its parabola, so the curve
+    is the fit's own on any date, less one constant. The constant cancels in every difference of two dates.
+
+    Parameters
+    ----------
+    cal : np.ndarray
+        Calendar years of the dates, calendar_years() of the day counts.
+    centre : float
+        The model's `acceleration` attribute `centre`, calendar years.
+    slope : float
+        The model's `acceleration` attribute `slope`, years.
+
+    Returns
+    -------
+    np.ndarray
+        Float64, years^2.
+
+    Examples
+    --------
+    >>> q = acceleration_curve(calendar_years(np.array([19000.0, 19365.25])), 52.5, 0.0)
+    """
+    tt = np.asarray(cal, dtype=np.float64) - float(centre)
+    return tt * tt - float(slope) * tt
+
+
 def elevation_to_phase(baseline, wavelength, fac):
     """
     Perpendicular baseline to the height-to-phase factor: baseline / ((4 pi / wavelength) / fac).
@@ -893,28 +925,34 @@ def _asdask(a):
     return a if isinstance(a, da.Array) else da.asarray(a)
 
 
-def _unpack(blocks, use_hgt, use_sea):
-    """The model's blocks of one YX block: vel, then hgt and sea where they are used."""
+def _unpack(blocks, use_hgt, use_sea, use_acc):
+    """The model's blocks of one YX block: vel, then hgt, sea and acc where they are used."""
     vel = blocks[0]
     i = 1
-    hgt = sea = None
+    hgt = sea = acc = None
     if use_hgt:
         hgt = blocks[i]
         i += 1
     if use_sea:
         sea = blocks[i]
-    return vel, hgt, sea
+        i += 1
+    if use_acc:
+        acc = blocks[i]
+    return vel, hgt, sea, acc
 
 
-def _predict_dates_block(*blocks, t, e2p, use_hgt, use_sea, t_cal=None):
-    """All dates of one YX block: the dates looped in numpy inside the one task. The annual term runs on t_cal (t when None)."""
-    vel, hgt, sea = _unpack(blocks, use_hgt, use_sea)
+def _predict_dates_block(*blocks, t, e2p, use_hgt, use_sea, t_cal=None, use_acc=False, q=None):
+    """All dates of one YX block: the dates looped in numpy inside the one task. The annual term runs on t_cal (t when None),
+    the acceleration term on the curve q (acceleration_curve())."""
+    vel, hgt, sea, acc = _unpack(blocks, use_hgt, use_sea, use_acc)
     if sea is not None:
         # seasonal is NaN where its fit was not solved; as for height, a NaN contributes nothing instead of poisoning the pixel
         sea = np.nan_to_num(sea)
     out = np.empty((len(t),) + vel.shape, dtype=np.float32)
     for i in range(len(t)):
         phi = vel * float(t[i])
+        if acc is not None:
+            phi = phi + acc * float(0.5 * q[i])
         if e2p is not None:
             # height is NaN where no baseline was available; a NaN would poison the whole date
             phi = phi - np.nan_to_num(hgt) * float(e2p[i])
@@ -925,9 +963,10 @@ def _predict_dates_block(*blocks, t, e2p, use_hgt, use_sea, t_cal=None):
     return out
 
 
-def _predict_pairs_block(*blocks, t_ref, t_rep, e2p, use_hgt, use_sea, cal_ref=None, cal_rep=None):
-    """All pairs of one YX block: the pairs looped in numpy inside the one task. The annual terms run on cal_ref, cal_rep (t_ref, t_rep when None)."""
-    vel, hgt, sea = _unpack(blocks, use_hgt, use_sea)
+def _predict_pairs_block(*blocks, t_ref, t_rep, e2p, use_hgt, use_sea, cal_ref=None, cal_rep=None, use_acc=False, q_ref=None, q_rep=None):
+    """All pairs of one YX block: the pairs looped in numpy inside the one task. The annual terms run on cal_ref, cal_rep (t_ref, t_rep when None),
+    the acceleration term on the difference of the curves q_rep - q_ref (acceleration_curve())."""
+    vel, hgt, sea, acc = _unpack(blocks, use_hgt, use_sea, use_acc)
     if sea is not None:
         # seasonal is NaN where its fit was not solved; as for height, a NaN contributes nothing instead of poisoning the pixel
         sea = np.nan_to_num(sea)
@@ -935,6 +974,8 @@ def _predict_pairs_block(*blocks, t_ref, t_rep, e2p, use_hgt, use_sea, cal_ref=N
     for i in range(len(t_rep)):
         # the pair convention, exactly fit1d's columns
         phi = vel * float(t_rep[i] - t_ref[i])
+        if acc is not None:
+            phi = phi + acc * float(0.5 * (q_rep[i] - q_ref[i]))
         if e2p is not None:
             phi = phi - np.nan_to_num(hgt) * float(e2p[i])
         if sea is not None:
@@ -947,7 +988,7 @@ def _predict_pairs_block(*blocks, t_ref, t_rep, e2p, use_hgt, use_sea, cal_ref=N
     return out
 
 
-def _model_blockwise(kernel, n, vel, hgt, sea, use_hgt, use_sea, **kw):
+def _model_blockwise(kernel, n, vel, hgt, sea, acc, use_hgt, use_sea, **kw):
     """One kernel per YX block of the model, its chunks as they are; the n dates or pairs are one date block."""
     import dask.array as da
     arrays = [_asdask(vel)]
@@ -955,16 +996,18 @@ def _model_blockwise(kernel, n, vel, hgt, sea, use_hgt, use_sea, **kw):
         arrays.append(_asdask(hgt))
     if use_sea:
         arrays.append(_asdask(sea))
+    if acc is not None:
+        arrays.append(_asdask(acc))
     args = []
     for a in arrays:
         args += [a, 'yx']
     return da.blockwise(kernel, 'zyx', *args, new_axes={'z': n}, dtype=np.float32,
-                        use_hgt=use_hgt, use_sea=use_sea, **kw)
+                        use_hgt=use_hgt, use_sea=use_sea, use_acc=acc is not None, **kw)
 
 
-def predict_dates(vel, hgt, sea, t, e2p, t_cal=None):
+def predict_dates(vel, hgt, sea, t, e2p, t_cal=None, acc=None, q=None):
     """
-    Modelled phase per DATE, one plane per date: vel*t - hgt*e2p + the annual term.
+    Modelled phase per DATE, one plane per date: vel*t - hgt*e2p + the annual term + acc/2*q.
 
     The per-date series of predict(), published as master*conj(date) so that it is the same radians
     displacement_los() converts: an SLC phase runs opposite to a pair in velocity and seasonal, and
@@ -986,6 +1029,10 @@ def predict_dates(vel, hgt, sea, t, e2p, t_cal=None):
     t_cal : np.ndarray or None
         Calendar years of each date, calendar_years() of the day counts, float64 (n,); the annual term. None: the annual
         runs on t, right only where t is already calendar years.
+    acc : dask array or np.ndarray or None
+        Acceleration per pixel, radians per year^2, (y, x); None when the model has none.
+    q : np.ndarray or None
+        The acceleration's curve per date, acceleration_curve() of the calendar years, float64 (n,); with acc.
 
     Returns
     -------
@@ -996,17 +1043,19 @@ def predict_dates(vel, hgt, sea, t, e2p, t_cal=None):
     --------
     >>> planes = predict_dates(vel, hgt, sea, t, e2p)
     >>> planes = predict_dates(vel, hgt, sea, t, e2p, t_cal=calendar_years(np.array([0.0, 365.25])))
+    >>> planes = predict_dates(vel, hgt, sea, t, e2p, acc=acc, q=acceleration_curve(calendar_years(np.array([0.0, 365.25])), 0.5, 0.0))
     """
     t = np.asarray(t, dtype=np.float64)
     e2p = None if e2p is None else np.asarray(e2p)
     t_cal = None if t_cal is None else np.asarray(t_cal, dtype=np.float64)
-    return _model_blockwise(_predict_dates_block, len(t), vel, hgt, sea, e2p is not None, sea is not None,
-                            t=t, e2p=e2p, t_cal=t_cal)
+    q = None if acc is None else np.asarray(q, dtype=np.float64)
+    return _model_blockwise(_predict_dates_block, len(t), vel, hgt, sea, acc, e2p is not None, sea is not None,
+                            t=t, e2p=e2p, t_cal=t_cal, q=q)
 
 
-def predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p, cal_ref=None, cal_rep=None):
+def predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p, cal_ref=None, cal_rep=None, acc=None, q_ref=None, q_rep=None):
     """
-    Modelled phase per PAIR, one plane per pair: vel*(t_rep - t_ref) - hgt*e2p + the annual difference.
+    Modelled phase per PAIR, one plane per pair: vel*(t_rep - t_ref) - hgt*e2p + the annual difference + acc/2*(q_rep - q_ref).
 
     The pair convention of fit1d(): the columns of its design, so the prediction subtracts from the
     pairs directly. The annual term is Re(seasonal)*dcos + Im(seasonal)*dsin, with the cosine and sine
@@ -1029,6 +1078,11 @@ def predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p, cal_ref=None, cal_rep=None):
     cal_ref, cal_rep : np.ndarray or None
         Calendar years of each pair's reference and repeat date, calendar_years() of the day counts, float64 (n,); the
         annual term. None: the annual runs on t_ref, t_rep, right only where those are already calendar years.
+    acc : dask array or np.ndarray or None
+        Acceleration per pixel, radians per year^2, (y, x); None when the model has none.
+    q_ref, q_rep : np.ndarray or None
+        The acceleration's curve at each pair's reference and repeat date, acceleration_curve() of the calendar years,
+        float64 (n,); with acc.
 
     Returns
     -------
@@ -1045,8 +1099,10 @@ def predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p, cal_ref=None, cal_rep=None):
     e2p = None if e2p is None else np.asarray(e2p)
     cal_ref = None if cal_ref is None else np.asarray(cal_ref, dtype=np.float64)
     cal_rep = None if cal_rep is None else np.asarray(cal_rep, dtype=np.float64)
-    return _model_blockwise(_predict_pairs_block, len(t_rep), vel, hgt, sea, e2p is not None, sea is not None,
-                            t_ref=t_ref, t_rep=t_rep, e2p=e2p, cal_ref=cal_ref, cal_rep=cal_rep)
+    q_ref = None if acc is None else np.asarray(q_ref, dtype=np.float64)
+    q_rep = None if acc is None else np.asarray(q_rep, dtype=np.float64)
+    return _model_blockwise(_predict_pairs_block, len(t_rep), vel, hgt, sea, acc, e2p is not None, sea is not None,
+                            t_ref=t_ref, t_rep=t_rep, e2p=e2p, cal_ref=cal_ref, cal_rep=cal_rep, q_ref=q_ref, q_rep=q_rep)
 
 
 def reference_plane(planes, index):
@@ -1236,6 +1292,16 @@ _SEED_TOL_H = 8.0
 
 
 _SEED_TOL_V = 4.0
+
+
+# THE SMALLEST MATRIX PRODUCT ASKED OF BLAS (`_3d_gemm_rows`), as dates x
+# candidates x arcs. Accelerate answers a small product with other kernels
+# than a large one, and its last bits differ; a block of too few arcs is padded
+# with zero arcs, so an arc's values do not depend on how many arcs shared its
+# product, i.e. on the memory budget that cut the batches. The size is above the
+# largest product that takes the small kernels; a product of one arc is a
+# matrix-vector product and is padded too.
+_GEMM_MINSIZE = 2 ** 15
 
 
 # The most components one solve may return. It is the int8 label's capacity,
@@ -1730,7 +1796,7 @@ def _3d_arc_fit(arc, ele2phase, t, meter2rad, max_dh=25.0, max_dv=25.0,
         _amax = np.empty(m, dtype=np.float32)    # the lattice coherence
         for _b0 in range(0, m, _blk):
             _sl = slice(_b0, min(_b0 + _blk, m))
-            _A = np.abs(Z[:, _sl].T @ C)
+            _A = np.abs(_3d_gemm_rows(Z[:, _sl], C))
             k[_sl] = _3d_argmax_first(_A)
             _amax[_sl] = _A[np.arange(_A.shape[0]), k[_sl]]
             del _A
@@ -1801,7 +1867,7 @@ def _3d_arc_fit(arc, ele2phase, t, meter2rad, max_dh=25.0, max_dv=25.0,
                 _sl = _zs[_b0:_b0 + _blk]
                 Zr = _3d_rotate(Z[:, _sl], np.outer(hh, TH[_sl, 0])
                                 + np.outer(tt, TH[_sl, 1]))
-                A_ = np.abs(Zr.T @ Cf)
+                A_ = np.abs(_3d_gemm_rows(Zr, Cf))
                 kf = _3d_argmax_first(A_)
                 TH[_sl] += F[kf]
                 gam[_sl] = A_[np.arange(len(kf)), kf] / np.maximum(nv[_sl], 1)
@@ -1837,6 +1903,33 @@ def _3d_arc_fit(arc, ele2phase, t, meter2rad, max_dh=25.0, max_dv=25.0,
             np.where(bad, np.nan, dh),                 # rad per unit ele2phase
             np.where(bad, np.nan, dv),                 # rad/yr
             np.where(bad, np.nan, seas))               # rad, complex
+
+
+def _3d_gemm_rows(Z, C):
+    """The rows of Z.T @ C (Z dates x arcs, C dates x candidates) as the rows
+    of a large product: a block of fewer arcs than fill `_GEMM_MINSIZE` is
+    padded with zero arcs and its rows are returned as a copy, so the padded product
+    is not held. An arc's row then does not depend on the other arcs of its
+    product: the last batch of a few arcs gives the bits a full batch gives.
+
+    >>> rng = np.random.default_rng(0)
+    >>> Z = (rng.standard_normal((91, 300)) + 1j * rng.standard_normal((91, 300))).astype(np.complex64)
+    >>> C = (rng.standard_normal((91, 15)) + 1j * rng.standard_normal((91, 15))).astype(np.complex64)
+    >>> W = Z.T @ C
+    >>> all((_3d_gemm_rows(Z[:, :k], C) == W[:k]).all() for k in (1, 2, 3, 8, 16, 255, 256))
+    True
+    >>> _3d_gemm_rows(Z[:, :2], C).base is None
+    True
+    """
+    m = Z.shape[1]
+    rows = max(4, _GEMM_MINSIZE // (Z.shape[0] * C.shape[1]) + 1)
+    if m >= rows:
+        return Z.T @ C
+    # the zero arcs pad the same orientation (Z.T, date-major), so the
+    # product takes the BLAS path an unpadded block of more rows takes
+    Zp = np.zeros((Z.shape[0], rows), Z.dtype)
+    Zp[:, :m] = Z
+    return (Zp.T @ C)[:m].copy()
 
 
 def _3d_budget_mb(budget):
@@ -1947,6 +2040,18 @@ def _3d_ds_solve(n_ds, ei, ep, e_dv, e_dh, e_g, ps_vel, ps_hgt, err_v,
     different elevations inside one window -- passes the gate and its height
     enters the answer unchallenged, so the heights could not be trusted even
     where the rates were sound.
+
+    EACH PIXEL'S GATE READS ONLY ITS OWN EQUATIONS, so the values do not depend
+    on which pixels share the call: the gate stops when no arc of the call
+    changed or after `passes`, and a pixel whose gate keeps 0 or 1 arcs ends
+    with them (`n_anchor` 0 or 1, NaN values at 0).
+
+    A lone DS whose three arcs disagree keeps none of them:
+
+    >>> v, h, n = _3d_ds_solve(1, np.zeros(3, int), np.zeros(3, int), np.array([0., 2., 1.]), np.array([0., 0., 20.]),
+    ...                        np.array([.9, .8, .7]), np.zeros(1), np.zeros(1), .5, 5., 10)
+    >>> n.tolist(), bool(np.isnan(v[0]))
+    ([0], True)
     """
     # published per thread for the debug readers; nothing iterates here
     _3d_ds_solve._tl.conv = []
@@ -1992,7 +2097,7 @@ def _3d_ds_solve(n_ds, ei, ep, e_dv, e_dh, e_g, ps_vel, ps_hgt, err_v,
     for _ in range(max(1, int(passes))):
         xv, xh = _both(w, live)
         keep = live & (_z(xv, xh) <= 1.0)
-        if keep.sum() == live.sum() or keep.sum() < 2:
+        if keep.sum() == live.sum():
             break
         live = keep
     vel, hgt = _both(w, live)
@@ -2271,10 +2376,11 @@ def _3d_partner_consensus(src, ga, good, v_abs, nsrc, min_agreeing,
     fin = np.isfinite(V)
     Gf = np.where(fin, G, 0.0)
     sw = np.maximum(Gf.sum(axis=1), 1e-30)
-    with warnings.catch_warnings():
-        # numpy's 'All-NaN slice encountered' (RuntimeWarning) of np.nanmedian for a row without partners: its median is NaN
-        warnings.filterwarnings('ignore', message='All-NaN slice encountered', category=RuntimeWarning)
-        med_v = np.nanmedian(V, axis=1)
+    # the median of the rows with a partner, NaN for the others: numpy warns on an all-NaN row, and a warning filter
+    # belongs to the process, not to the thread
+    has = np.flatnonzero(fin.any(axis=1))
+    med_v = np.full(nsrc, np.nan)
+    med_v[has] = np.nanmedian(V[has], axis=1)
     cen_v = (Gf * np.where(fin, V, 0.0)).sum(axis=1) / sw
     keep = fin & (np.abs(V - med_v[:, None]) <= float(err_v))
     cen_h = None
@@ -2283,10 +2389,8 @@ def _3d_partner_consensus(src, ga, good, v_abs, nsrc, min_agreeing,
         Hm[row, col] = np.asarray(h_abs)[o2]
         cen_h = (Gf * np.where(fin, Hm, 0.0)).sum(axis=1) / sw
         if err_h is not None:
-            with warnings.catch_warnings():
-                # numpy's 'All-NaN slice encountered' (RuntimeWarning) of np.nanmedian for a row without partners
-                warnings.filterwarnings('ignore', message='All-NaN slice encountered', category=RuntimeWarning)
-                med_h = np.nanmedian(Hm, axis=1)
+            med_h = np.full(nsrc, np.nan)
+            med_h[has] = np.nanmedian(Hm[has], axis=1)
             keep &= np.abs(Hm - med_h[:, None]) <= float(err_h)
     nkeep = keep.sum(axis=1)
     if _ma is not None:
@@ -4120,14 +4224,17 @@ def _cascade_pass1(block, owned, origin, wy, wx, cell, thr, consensus,
     """One chunk of the cascade's dense scan: the DS-candidate rank raster and
     the PS-candidate winners, from a single pass over the chunk's data.
 
-    `block` is the chunk WITH its full-window halo; `owned` = (y0, y1, x0, x1)
+    `block` is the owned region WITH its halo; `owned` = (y0, y1, x0, x1)
     names the region this task answers for, in block-local indices, and
     `origin` = (gy, gx) is the block's [0,0] in FULL-raster coordinates -- the
     winner cells live on the GLOBAL PS lattice (`_3d_ps_lattice(cell)`, two
-    independence cells a side), so a chunk that does not start on a lattice
-    line must still cut cells where the raster does. The halo is a full DS window per
-    side because a winner cell owned by its origin reaches half a window past
-    the owned edge, and gating those pixels needs THEIR windows complete.
+    independence cells a side), so a region that does not start on a lattice
+    line must still cut cells where the raster does. A winner cell is owned by
+    its origin, so the scan runs to the first lattice line at or after the
+    owned end, and a pixel's count reads the pixels within half a DS window of
+    it: the halo is half a window beyond that line, each side. The tiles of
+    fit1d_network() end on lattice lines (`_fit3d_scan_step`), so their halo
+    is half a window.
 
     Returns (rank, Wser, wiy, wix):
       rank : (owned) float32 -- best arc coherence where the pixel holds at
@@ -4408,9 +4515,11 @@ def _cascade_ps(Wser, wiy, wix, ele2phase, t, meter2rad, wy, wx, py, px,
     return gamma, dh, dv, arcs
 
 
-def _fit3d_scan_for_dask(block, owned, origin, cell_origin, kw, threads,
-                         token=None):
-    """PASS 1: the cascade's dense scan, one chunk, read inside the task.
+def _fit3d_scan_for_dask(block, owned, origin, kw, threads):
+    """PASS 1: the cascade's dense scan of one window: `block` is a sub tile of
+    the scan's sweep with half a DS window on every side, clipped to the burst
+    (`_fit3d_scan_step`), `owned` the tile in it and `origin` the window's
+    first pixel in scene pixels.
 
     What leaves is what the plan always specified: the DS-candidate RANK
     RASTER for the owned pixels, and the PS-candidate WINNER GRID -- one
@@ -4419,13 +4528,8 @@ def _fit3d_scan_for_dask(block, owned, origin, cell_origin, kw, threads,
     candidates weigh megabytes and the PS test can be asked ONCE, over all of
     them, instead of once per chunk against whatever that chunk happened to
     contain.
-
-    `cell_origin` names where this chunk's winner grid sits on the scene's own
-    cell lattice, so the level-1 stage can lay the parts side by side.
     """
     import numpy as np
-    if isinstance(block, _Fit3dSlice):
-        block = block.read(threads)
     # PARTIAL PER-DATE COVERAGE IS NORMAL AND TOLERATED. A pixel valid on some
     # dates and NaN on others is not a broken stack: the burst footprint drifts
     # sub-pixel between acquisitions, so a thin strip along the slanted edge is
@@ -4602,9 +4706,172 @@ def _fit3d_level1_for_dask(parts, kw, threads):
         threads=threads, debug=kw['debug'])
 
 
-def _fit3d_attach_for_dask(block, part, net, kw, origin, threads, token=None,
+def _fit3d_scan_step(source, t, state, scan):
+    """PASS 1 of fit1d_network(), step t of a burst's sweep (`utils_sweep`, the tile reader): (the rank pieces
+    [(tile, rank raster)] of the step's sub tiles, their winner grids [((W, wiy, wix), cell origin)], the state for
+    step t + 1).
+
+    The step asks the cluster for its chunk ONCE, whole, and scans the pixels whose windows became complete with it:
+    the chunk's box moved back by half a DS window (the source's reach) and cut on the PS lattice, in sub tiles whose
+    windows hold at most the source's byte bound. `scan` is the scan's stage function (`_fit3d_scan_for_dask`): it
+    gets each sub tile's window, the tile in it and the window's origin in scene pixels. A tile ends on a line of the
+    PS lattice (or at the burst's end), so the winner cells of a tile are whole cells of the scene's lattice, and a
+    tile's grid sits at the cell of its first lattice line. The last tile's window drops the chunk and every piece
+    this step used before the scan runs. `state` is the state the step before returned (None, another sweep's or an
+    empty one: everything is asked for again); the values never depend on it.
+    """
+    import time
+    t0 = time.perf_counter()
+    c, blocks, pieces, rec, mine = _tile_read(source, t, state)
+    oy, ox = source.offset
+    ly, lx = source.lattice
+    tiles = source.tiles(c)
+    later = {k: v for k, v in pieces.items() if source.pos(k[1]) > t}
+    ranks, wins = [], []
+    t1 = time.perf_counter()
+    peak = 0
+    for n, tile in enumerate(tiles):
+        w = source.halo(tile)
+        win = _tile_window(source, c, w, blocks, pieces)[0]
+        peak = max(peak, win.nbytes)
+        if n == len(tiles) - 1:
+            blocks = pieces = None
+            if mine:
+                state.whole.clear()
+                state.pieces.clear()
+        owned = (tile[0] - w[0], tile[1] - w[0], tile[2] - w[2], tile[3] - w[2])
+        rank, W, wiy, wix = scan(win, owned, (oy + w[0], ox + w[2]), source.kw, source.threads)
+        win = None
+        # the rank as its own array: a view would keep the raster of the whole window
+        ranks.append((tile, np.array(rank)))
+        wins.append(((W, wiy, wix), (-(-(oy + tile[0]) // ly), -(-(ox + tile[2]) // lx))))
+    blocks = pieces = None
+    if mine:
+        state.whole.clear()
+        state.pieces.clear()
+    return ranks, wins, _tile_close(source, rec, state, later, len(tiles), peak, t0, t1)
+
+
+def _fit3d_level1_of_steps(level1, kw, threads, last, *wins):
+    """The PS test and the network (`level1`: `_fit3d_level1_for_dask`) over the winner grids of every scan step
+    (`wins`: per step a list of `((W, wiy, wix), cell origin)`, a sub tile each; the bursts in order). `last` is the
+    state of the last step, not read: with it the last step has two consumers in every compute, as the others have."""
+    return level1([part for step in wins for part in step], kw, threads)
+
+
+def _fit3d_rank(box, pieces):
+    """The rank raster of one chunk (`box` = (y0, y1, x0, x1) in the burst), float32, pasted from the rank pieces
+    `pieces` [(tile, raster)] of the scan steps whose regions touch it. Every pixel is written (the count is checked).
+
+    >>> _fit3d_rank((0, 2, 1, 3), [((0, 1, 0, 4), np.ones((1, 4), np.float32)), ((1, 3, 0, 4), np.zeros((2, 4), np.float32))]).tolist()
+    [[1.0, 1.0], [0.0, 0.0]]
+    """
+    out = np.empty((box[1] - box[0], box[3] - box[2]), dtype=np.float32)
+    got = 0
+    for b, a in pieces:
+        ya, yb, xa, xb = max(b[0], box[0]), min(b[1], box[1]), max(b[2], box[2]), min(b[3], box[3])
+        if ya >= yb or xa >= xb:
+            continue
+        out[ya - box[0]:yb - box[0], xa - box[2]:xb - box[2]] = a[ya - b[0]:yb - b[0], xa - b[2]:xb - b[2]]
+        got += (yb - ya) * (xb - xa)
+    if got != out.shape[0] * out.shape[1]:
+        raise RuntimeError(f'fit1d_network(): the rank raster of chunk {box}: {got} of {out.shape[0] * out.shape[1]} pixels pasted')
+    return out
+
+
+# the cores of one band of rows (`_fit3d_attach_step`): the attach of one band gains little from more threads, so the
+# cores of a step are shared out among bands
+_ATTACH_THREADS = 2
+
+
+def _fit3d_bands(rank, n):
+    """The rows of a chunk in at most `n` bands [(a, b)] that hold about the same number of candidates (the pixels with a rank).
+
+    >>> _fit3d_bands(np.array([[1, np.nan], [np.nan, np.nan], [1, 1], [1, np.nan]]), 2), _fit3d_bands(np.full((3, 2), np.nan), 4)
+    ([(0, 3), (3, 4)], [(0, 3)])
+    """
+    ny = rank.shape[0]
+    done = np.cumsum(np.isfinite(rank).sum(axis=1))
+    if not ny or not done[-1]:
+        return [(0, ny)]
+    cuts = np.searchsorted(done, done[-1] * np.arange(1, n) / n) + 1
+    edges = sorted({0, ny, *(int(c) for c in cuts if c < ny)})
+    return list(zip(edges, edges[1:]))
+
+
+def _fit3d_attach_step(source, t, state, attach, net, *ranks):
+    """PASS 2 of fit1d_network(), step t of a burst's sweep (`utils_sweep`, the tile reader): (the six planes (6, y, x)
+    complex64 of the step's chunk, the node tables of its bands, the state for step t + 1).
+
+    The source has no reach and no lattice, so a step's region is its input chunk: the step asks the cluster for the
+    chunk ONCE, whole, and `attach` (`_fit3d_attach_for_dask`) writes the network `net` onto it, a band of rows at a
+    time per `_ATTACH_THREADS` cores: a pixel is attached on its own, so the bands change no value, and they keep all
+    the cores busy where one attach does not. A band works in half the memory budget: with a smaller share its threads
+    wait for each other, with the whole budget it is no faster.
+    The chunk's rank raster is pasted from the rank pieces `ranks` of the scan steps whose regions touch it
+    (`_fit3d_rank`). `state` is the state the step before returned (None for a burst's first step): it makes the
+    steps one chain, one at a time; no piece travels in it.
+    """
+    import time
+    t0 = time.perf_counter()
+    c, blocks, pieces, rec, mine = _tile_read(source, t, state)
+    box = source.box(c)
+    oy, ox = source.offset
+    later = {k: v for k, v in pieces.items() if source.pos(k[1]) > t}
+    t1 = time.perf_counter()
+    if blocks is None:
+        # a chunk without pixels: its planes and its table are the attach's own for an empty block
+        block = np.empty((source.arrays[0].shape[0], box[1] - box[0], box[3] - box[2]), dtype=source.arrays[0].dtype)
+    else:
+        block = _tile_window(source, c, box, blocks, pieces)[0]
+    blocks = pieces = None
+    if mine:
+        state.whole.clear()
+        state.pieces.clear()
+    rank = _fit3d_rank(box, [piece for step in ranks for piece in step])
+    bands = _fit3d_bands(rank, max(1, source.threads // _ATTACH_THREADS))
+    kw = dict(source.kw, budget=source.kw['budget'] / 2)
+
+    def band(ab):
+        a, b = ab
+        return attach(block[:, a:b], rank[a:b], net, kw, (oy + box[0] + a, ox + box[2]), max(1, source.threads // len(bands)), emit_nodes=True)
+    if len(bands) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(len(bands)) as ex:
+            got = list(ex.map(band, bands))
+        out = np.concatenate([g[0] for g in got], axis=1)
+    else:
+        got = [band(bands[0])]
+        out = got[0][0]
+    nodes = [g[1] for g in got]
+    return out, nodes, _tile_close(source, rec, state, later, 1, block.nbytes, t0, t1)
+
+
+def _fit3d_part(step, n, source=None):
+    """Element `n` of a step's result. `source` is not read: with two inputs the task is no linear chain with its step, so
+    no optimizer fuses the two and a step keeps its key in every compute (the next scene of a `union=False` call waits
+    for that key, `_TileSource.after`).
+
+    >>> _fit3d_part(('planes', 'nodes', 'state'), 1)
+    'nodes'
+    """
+    return step[n]
+
+
+def _fit3d_tables(*tables):
+    """The node tables of the attach steps, a list per step, as ONE list in the order given (the input of `_fit3d_level_report`).
+
+    >>> _fit3d_tables(['a', 'b'], ['c'])
+    ['a', 'b', 'c']
+    """
+    return [t for step in tables for t in step]
+
+
+def _fit3d_attach_for_dask(block, part, net, kw, origin, threads,
                            emit_nodes=False):
-    """PASS 2 of the union: the shared network written onto this block's grid.
+    """PASS 2 of the union: the shared network written onto this block's grid
+    (`block`: a band of rows of an input chunk, `part` its rank raster, `origin`
+    its first pixel in scene pixels; `_fit3d_attach_step`).
 
     The block is read a SECOND time. That is the price of solving one network:
     pass 1 could not keep the pixels -- keeping them is what overloaded the
@@ -4613,25 +4880,21 @@ def _fit3d_attach_for_dask(block, part, net, kw, origin, threads, token=None,
     it carries is the one the whole scene agreed on.
     """
     import numpy as np
-    if isinstance(block, _Fit3dSlice):
-        block = block.read(threads)
     n, ny, nx = block.shape
     q = part
-    # THE NODES WITHIN THIS BLOCK'S PS EXTENT, in the block's own index space.
-    # Nodes outside the block are partners and nothing else -- the extent is a
-    # full box centred on a pixel, so a candidate here reaches half of it
-    # either side and no further. That bound is what lets the attachment go on
-    # ranking against every node it is handed: a block is narrower than the
-    # extent, so inside one burst the two rules already agreed, and across the
-    # seam this is the reach the window always claimed. Handing it the whole
-    # scene instead would rank a candidate against nodes its own window
-    # refuses, which is neither cheaper nor right.
+    # THE NODES WITHIN HALF A DS WINDOW OF THIS BLOCK, in the block's own index
+    # space: a candidate's partners are the nodes within half a DS window of
+    # it (`_3d_ps_attach`), so no other node is read. Across a burst seam the
+    # rule is the same.
     nodes = None
+    # the network's heights in this burst's unit; the node table leaves in
+    # the network's (`_fit3d_setup`)
+    _unit = float(kw.get('height_unit', 1.0))
     if net is not None and len(np.asarray(net['iy'])):
         _iy = np.asarray(net['iy']) - int(origin[0])
         _ix = np.asarray(net['ix']) - int(origin[1])
-        _ry = max(int(kw['window'][2]) // 2, 1)
-        _rx = max(int(kw['window'][3]) // 2, 1)
+        _ry = max(int(kw['window'][0]) // 2, 1)
+        _rx = max(int(kw['window'][1]) // 2, 1)
         m = ((_iy >= -_ry) & (_iy < ny + _ry)
              & (_ix >= -_rx) & (_ix < nx + _rx))
         if m.any():
@@ -4639,18 +4902,9 @@ def _fit3d_attach_for_dask(block, part, net, kw, origin, threads, token=None,
                          U=np.ascontiguousarray(net['U'][:, m]),
                          label=np.asarray(net['label'])[m],
                          vel=np.asarray(net['vel'])[m],
-                         hgt=np.asarray(net['hgt'])[m],
+                         hgt=np.asarray(net['hgt'])[m] * _unit,
                          coh=np.asarray(net['coh'])[m],
                          sea=np.asarray(net['sea'])[m])
-            if kw['debug']:
-                # COUNTED HERE, REPORTED ONCE. One line per block said the
-                # same thing every time: the PS extent is wider than a block
-                # by design, so nearly the whole network clears the filter and
-                # only the owned count varies. The level's reducer prints the
-                # spread over the blocks instead.
-                _inb = ((nodes['iy'] >= 0) & (nodes['iy'] < ny)
-                        & (nodes['ix'] >= 0) & (nodes['ix'] < nx))
-                _offered, _ownedn = int(m.sum()), int(_inb.sum())
     _own = {}
     l, v, h, sa, cg, lv = _3d_ps_attach(
         block, q, nodes, kw['date_values'], out_stats=_own,
@@ -4690,7 +4944,7 @@ def _fit3d_attach_for_dask(block, part, net, kw, origin, threads, token=None,
             iy=_np.asarray(_st['ds_iy'], _np.int64) + int(origin[0]),
             ix=_np.asarray(_st['ds_ix'], _np.int64) + int(origin[1]),
             vel=_np.asarray(_st['ds_velocity_rad_yr'], float),
-            hgt=_np.asarray(_st['ds_height_rad'], float),
+            hgt=_np.asarray(_st['ds_height_rad'], float) / _unit,
             sea=_np.asarray(_st['ds_seasonal_rad']),
             label=_np.asarray(_st['ds_label']),
             gamma=(_np.asarray(_st['ds_gamma'], float)
@@ -4702,15 +4956,13 @@ def _fit3d_attach_for_dask(block, part, net, kw, origin, threads, token=None,
                       sea=_np.zeros(0, _np.complex64),
                       label=_np.zeros(0, _np.int8), gamma=None)
     _nodes['_stats'] = {k: v for k, v in _st.items() if k.startswith('lvl_')}
-    if kw['debug'] and nodes is not None:
+    if kw['debug'] and net is not None:
         _nodes['_stats']['lvl_net_total'] = int(len(_np.asarray(net['iy'])))
-        _nodes['_stats']['lvl_net_offered'] = _offered
-        _nodes['_stats']['lvl_net_owned'] = _ownedn
     return out, _nodes
 
 
 def _fit3d_level_report(level_id, infos, debug=False, tag=''):
-    """ONE REPORT PER LEVEL, not one per chunk.
+    """ONE REPORT PER LEVEL, not one per band of rows (`_fit3d_attach_step`).
 
     A chunk's numbers describe a chunk. With dozens of blocks the per-chunk
     lines are unreadable and, worse, unusable: a level's yield is the sum over
@@ -4738,7 +4990,7 @@ def _fit3d_level_report(level_id, infos, debug=False, tag=''):
     tot = lambda k: sum(int(x.get(k, 0)) for x in st)
 
     # THE BLOCKS ALREADY REDUCED THESE. What arrives per key is a handful of
-    # scalars per block (see `_lvl_stat`): counts and threshold tallies add up
+    # scalars per band (see `_lvl_stat`): counts and threshold tallies add up
     # exactly, extremes are the extreme of the blocks' own, and a percentile
     # is reported as the RANGE across blocks -- a median of medians is not the
     # median, so it is not printed as one.
@@ -4771,26 +5023,10 @@ def _fit3d_level_report(level_id, infos, debug=False, tag=''):
                      else f"{a['p50lo']:.3g}..{a['p50hi']:.3g}")
 
     left, att = tot('lvl_left'), tot('lvl_attached')
-    print(f'DEBUG: LEVEL {level_id} over {len(st)} block(s){tag}: '
+    print(f'DEBUG: LEVEL {level_id} over {len(st)} band(s) of rows{tag}: '
           f'{tot("lvl_cands"):,} candidates x {tot("lvl_fixed"):,} fixed nodes '
           f'-> {tot("lvl_arcs"):,} arcs; {left:,} left, {att:,} attached '
           f'({100.0 * att / max(left, 1):.1f}%)', flush=True)
-    _tn = [int(x['lvl_net_total']) for x in st if 'lvl_net_total' in x]
-    if _tn:
-        # THE ONE FACT WORTH A LINE. The PS extent is wider than a block by
-        # design, so every block is normally offered the whole network and
-        # saying so 48 times says nothing. It matters only when the extent
-        # STOPS reaching -- then some block was offered fewer, and that is
-        # what gets printed.
-        _net_n = max(_tn)
-        _short = min((int(x.get('lvl_net_offered', 0)) for x in st
-                      if 'lvl_net_total' in x), default=_net_n)
-        print(f'DEBUG:   network {_net_n:,} nodes, '
-              + ('all of them within the PS extent of every block'
-                 if _short >= _net_n
-                 else f'as few as {_short:,} within the PS extent of some '
-                      f'block -- the extent no longer spans the scene'),
-              flush=True)
     _no, _few = tot('lvl_no_consensus'), tot('lvl_too_few')
     if _no or _few:
         print(f'DEBUG:   of the {_no:,} not attached: {_few:,} had too few '
@@ -4799,13 +5035,14 @@ def _fit3d_level_report(level_id, infos, debug=False, tag=''):
         _xv = tot('lvl_cross_votes')
         print(f'DEBUG:   {_xc:,} candidates saw more than one component; '
               f'{_sd:,} straddled one, {_xv:,} votes crossed', flush=True)
-    _ps = tot('lvl_ps')
+    # the network's own nodes, stated by every table
+    _ps = max((int(x.get('lvl_net_total', 0)) for x in st), default=0)
     if _ps:
         print(f'DEBUG:   {_ps:,} PS + {att:,} DS = {_ps + att:,} measured '
               f'pixels after this level', flush=True)
     _a = agg('lvl_gamma')
     if _a:
-        print(f'DEBUG:   attaching arc gamma p50 per block {rng(_a)}',
+        print(f'DEBUG:   attaching arc gamma p50 per band {rng(_a)}',
               flush=True)
     _vet, _sin = tot('lvl_vetted'), tot('lvl_solve_in')
     if _sin:
@@ -4813,7 +5050,7 @@ def _fit3d_level_report(level_id, infos, debug=False, tag=''):
               f'handed {_sin:,} equations', flush=True)
     _pc, _pv = agg('lvl_pcells'), agg('lvl_pvotes')
     if _pc:
-        print(f'DEBUG:   partner INDEPENDENCE: votes p50 per block '
+        print(f'DEBUG:   partner INDEPENDENCE: votes p50 per band '
               f'{rng(_pv) if _pv else "-"}, but distinct independence cells '
               f'p50 {rng(_pc)}; all partners in ONE cell: '
               f'{pct(_pc, "le1"):.1f}%, in <=2 cells: {pct(_pc, "le2"):.1f}%',
@@ -4821,30 +5058,30 @@ def _fit3d_level_report(level_id, infos, debug=False, tag=''):
     _pa2 = agg('lvl_parcm')
     if _pa2:
         print(f'DEBUG:   partner DISTANCE (mean over the voting arcs): p50 '
-              f'per block {rng(_pa2)} worst-block p90 {_pa2["p90hi"]:.0f} p99 '
+              f'per band {rng(_pa2)} worst-band p90 {_pa2["p90hi"]:.0f} p99 '
               f'{_pa2["p99hi"]:.0f} min {_pa2["min"]:.0f} max '
               f'{_pa2["max"]:.0f} m', flush=True)
     _oc = agg('lvl_offcentre')
     if _oc:
         _n_oc, _at_oc = over(_oc)
         print(f'DEBUG:   arcs entering the solve, vs the pixel\'s consensus '
-              f'centre: p50 per block {rng(_oc)} worst-block p90 '
+              f'centre: p50 per band {rng(_oc)} worst-band p90 '
               f'{_oc["p90hi"]:.3f} p99 {_oc["p99hi"]:.3f} mm/yr; over '
               f'{_at_oc:g} mm/yr (err_dv) {_n_oc:,} of {_oc["n"]:,} '
               f'({100.0 * _n_oc / max(_oc["n"], 1):.1f}%)', flush=True)
     par = agg('lvl_partners')
     if par:
         kk = max((int(x.get('lvl_kk', 0)) for x in st), default=0)
-        print(f'DEBUG:   shortlist k={kk}: partners found p50 per block '
+        print(f'DEBUG:   shortlist k={kk}: partners found p50 per band '
               f'{rng(par)} min {int(par["min"])} max {int(par["max"])}',
               flush=True)
     av, ah = agg('lvl_clo_arc_v'), agg('lvl_clo_arc_h')
     dv, dh = agg('lvl_clo_ds_v'), agg('lvl_clo_ds_h')
     if av:
         print(f'DEBUG:   closure over {av["n"]:,} VOTING partners:', flush=True)
-        _h = (f'   height p50 {rng(ah)} worst-block p90 {ah["p90hi"]:.2f} m'
+        _h = (f'   height p50 {rng(ah)} worst-band p90 {ah["p90hi"]:.2f} m'
               if ah else '')
-        print(f'DEBUG:     per arc   rate p50 {rng(av)} worst-block p90 '
+        print(f'DEBUG:     per arc   rate p50 {rng(av)} worst-band p90 '
               f'{av["p90hi"]:.3f} mm/yr{_h}', flush=True)
     if dv:
         _n_dv, _at_dv = over(dv)
@@ -4920,7 +5157,7 @@ def _fit3d_model(ds, da_xr, both):
 def _fit3d_setup(self, threshold, window, cell, baseline, level,
                  max_dh, max_dv, step_dh, step_dv, max_seasonal,
                  consensus, err_dh, err_dv, iterations, debug,
-                 chain=None, tag='', ep=None):
+                 tag='', ep=None):
     """WHAT EVERY fit1d_network() DRIVER SHARES: the polarisation, the windows,
     the cluster's shape, each burst's frame and the kwargs the stage
     functions take, and the scene lattice the bursts sit on.
@@ -4954,12 +5191,10 @@ def _fit3d_setup(self, threshold, window, cell, baseline, level,
     # declared cores first, the process's own count only without them
     from .utils_dask import cluster_cores
     _slots, _cores = cluster_cores()
-    _threads = max(1, _cores // max(1, _slots))
-    _width = _slots
-    if chain is None:
-        chain = _Fit3dChain(_width)
-    elif chain.width is None:
-        chain.width = int(_width)
+    # THE SCAN AND THE ATTACH ARE EACH ONE SWEEP of a burst, one step at a time
+    # in one process (`utils_sweep`, the tile reader): the kernel of a step
+    # takes ALL the cores, whatever the workers
+    _threads = max(1, _cores)
 
     # EARLIEST BURST FIRST, so the later one wins the seam it shares: the one
     # acquisition order of every burst merge, as to_dataset() lays the bursts
@@ -5030,13 +5265,26 @@ def _fit3d_setup(self, threshold, window, cell, baseline, level,
         iterations=int(iterations), debug=bool(debug), tag=str(tag))
     _kw_of = {k: dict(_common, **_frame(k, ds))
               for k, ds in zip(_keys, _dss)}
+    # THE UNIT OF THE HEIGHTS. The network spans the bursts and answers to the
+    # earliest one's ele2phase, so its heights are radians per unit of THAT;
+    # every other burst fits and reports in its own. `height_unit` takes a
+    # height of the network into the burst's: the least-squares scale of the
+    # two factors over the dates (a sub-swath's factor is a scale of its
+    # neighbour's: 0.81 and 0.68 of IW1's at IW2 and IW3). It is 1 for the
+    # earliest burst: one burst, and each burst of union=False, are unchanged.
+    _e = [None if _kw_of[k]['bperp'] is None
+          else _kw_of[k]['bperp'] / _kw_of[k]['geometry'][1] for k in _keys]
+    for k, e in zip(_keys, _e):
+        _kw_of[k]['height_unit'] = (
+            1.0 if e is None or _e[0] is None or e is _e[0] or not e @ _e[0] > 0
+            else float(e @ _e[0] / (e @ e)))
     # the network spans the bursts; it answers to the earliest one's
     _kw_net = _kw_of[_keys[0]]
     date_values = _kw_net['date_values']
     bp = _kw_net['bperp']
     return dict(pol=pol, keys=_keys, dss=_dss, kw_of=_kw_of, kw_net=_kw_net,
-                cores=_cores, threads=_threads, width=_width,
-                chain=chain, tag=str(tag), cell=tuple(cell),
+                cores=_cores, threads=_threads,
+                tag=str(tag), cell=tuple(cell),
                 window=(wy, wx, pey, pex), origin=(y_org, x_org),
                 step=(dy, dx), date_values=date_values, bperp=bp,
                 budget=budget_mb)
@@ -5045,137 +5293,128 @@ def _fit3d_setup(self, threshold, window, cell, baseline, level,
 def _fit3d_scan(self, threshold, window, cell, baseline, level,
                 max_dh, max_dv, step_dh, step_dv, max_seasonal,
                 consensus, err_dh, err_dv, iterations, debug,
-                chain=None, tag='', ep=None):
-    """PASS 1, SHARED: every chunk scanned on the scene lattice.
+                after=None, tag='', ep=None):
+    """PASS 1: every burst swept on the scene lattice, each input chunk read ONCE.
 
-    This is the first half of fit1d_network()'s union driver, and the whole of
-    what arcs() needs: the graph that reads each chunk with its halo,
-    scans it for the DS rank raster and the PS-candidate winner grid, and
-    names where each winner grid sits on ONE scene lattice. fit1d_network() goes
-    on to the PS test, the network and the levels; arcs() stops at the
-    PS test and returns the two rasters. ONE driver, so the debug tool
-    sees exactly the candidates the delivery sees -- a second copy of
-    this loop drifted in every detail it was not kept up with.
+    The first half of fit1d_network()'s driver: the graph that sweeps each
+    burst's chunks through the tile reader (`utils_sweep`: one step per chunk,
+    in sweep order, each taking the state of the one before), scans each
+    step's sub tiles for the DS rank raster and the PS-candidate winner grid
+    (`_fit3d_scan_step`), and names where each winner grid sits on ONE scene
+    lattice. `_fit3d_union` goes on to the PS test, the network and the attach.
 
-    Returns a dict: `keys` (earliest burst first), `dss`, `pol`, `grid`
-    (per key: rows, cols, the array, the dataset), `blocks` (one entry
-    per chunk, see the loop), `kw_of` (per key), `kw_net`, `cores`,
-    `threads`, `width`, `date_values`, `bperp`.
+    Returns the setup's dict (`_fit3d_setup`) and: `grid` (per key: rows,
+    cols, the array, the dataset), `blocks` (one entry per chunk of the
+    input's own grid, the model's blocks: (key, rows, columns, row index,
+    column index)), `sources` (per key: the scan's `_TileSource`), `rank`
+    ((key, chunk of the sweep) -> the key of the step's rank pieces), `wins`
+    (the keys of the steps' winner grids, the bursts in order), `last` (the
+    last step's state), `token`, `layer` and `name` (the call's graph layer,
+    which `_fit3d_union` completes) and `gates` (its dependencies).
     """
+    import operator
     import numpy as np
-    import dask as _dask
-    import dask.array as da
+    from dask._task_spec import Task, TaskRef
+    from dask.base import tokenize
     _su = _fit3d_setup(self, threshold, window, cell, baseline, level,
                             max_dh, max_dv, step_dh, step_dv, max_seasonal,
                             consensus, err_dh, err_dv, iterations, debug,
-                            chain=chain, tag=tag, ep=ep)
+                            tag=tag, ep=ep)
     pol, _keys, _dss = _su['pol'], _su['keys'], _su['dss']
-    _kw_of, _kw_net = _su['kw_of'], _su['kw_net']
-    _cores, _threads, _width = _su['cores'], _su['threads'], _su['width']
-    chain = _su['chain']
+    _kw_of = _su['kw_of']
+    _cores, _threads = _su['cores'], _su['threads']
     # the PIXEL cell, converted from metres in _fit3d_setup: the block
     # lattice below is scene-pixel arithmetic
     cell = _su['cell']
     wy, wx, _pey, _pex = _su['window']
     y_org, x_org = _su['origin']
     dy, dx = _su['step']
-    date_values, bp = _su['date_values'], _su['bperp']
 
-    # ---- PASS 1: the cascade scan, one chunk at a time ---------------
-    # Each chunk is read WITH A FULL DS WINDOW OF HALO, as arcs() reads
-    # it: the owned pixels' own windows have to be complete, and the cells
-    # the chunk owns must be able to see every pixel that could win them.
-    # What comes back is the owned rank raster and the chunk's winner
-    # grid -- one candidate per independence cell.
-    _blocks = []
-    _grid = {}
-    _hy2, _hx2 = wy // 2, wx // 2
+    # ---- PASS 1: the cascade scan, ONE SWEEP over each burst's own chunks ----
+    # One step per input chunk, in sweep order, each taking the state of the
+    # one before: one step runs at a time, in one process, on all the cores. A
+    # step asks the cluster for its chunk ONCE, whole, and scans the pixels
+    # whose windows became complete with it.
+    #
+    # THE REACH IS HALF A DS WINDOW: `_cascade_pass1` counts a pixel from the
+    # pixels within half a window of it, in both directions, and reads the
+    # rank and the winners of the tile only. The tiles are cut on the PS
+    # lattice (`_3d_ps_lattice(cell)`) of the SCENE, so no winner cell is cut
+    # and a tile's winner grid is placed by exact integer arithmetic: the
+    # scan names the first cell as ceil(scene_origin / lattice), and the merge
+    # in _fit3d_select_ps places the grid by THIS cell index.
+    _pl = _3d_ps_lattice(cell)
+    _reach = (wy // 2, wx // 2)
+    _bursts = []
     for key, ds in zip(_keys, _dss):
         da_xr = ds[pol]
         if da_xr.dims[0] != 'date':
             da_xr = da_xr.transpose('date', ...)
-        # NOT RECHUNKED HERE. Every window below is read through
-        # `_Fit3dSlice`, which assembles the blocks it is given inside the
-        # fit task; forcing the date axis into one chunk first only adds a
-        # merge layer to the graph and materialises the window twice. The
-        # caller's chunking is the caller's to state.
+        # NOT RECHUNKED HERE: the sweep reads the input's own chunks, each
+        # once, and the caller's chunking is the caller's to state
         dsk = da_xr.data
-        _ny, _nx = dsk.shape[1], dsk.shape[2]
         yv = np.asarray(ds['y'].values, dtype=float)
         xv = np.asarray(ds['x'].values, dtype=float)
         boy = int(round((float(yv[0]) - y_org) / dy)) if yv.size else 0
         box = int(round((float(xv[0]) - x_org) / dx)) if xv.size else 0
+        _bursts.append((key, ds, da_xr, dsk, boy, box))
+    # THE SCENES OF A union=False CALL RUN ONE AFTER ANOTHER, but a scene does
+    # not depend on the ones before it: its first step waits for their tasks
+    # (`after`) while the cluster has them to run, so a compute of one scene
+    # runs that scene only (`_TileSource.after`). Without a cluster nothing can
+    # be asked: there it depends on the last task of the scene before.
+    try:
+        from distributed import get_client
+        get_client()
+        _cluster = True
+    except (ImportError, ValueError):
+        _cluster = False
+    _after = tuple(d.key for d in after or ())
+    _gates = [] if _cluster else list(after or ())[-1:]
+    _tok = tokenize([(d.name, d.chunks, _by, _bx) for _k, _ds, _a, d, _by, _bx in _bursts], [_kw_of[k] for k in _keys],
+                    _threads, _cores, _su['budget'], _after, len(_gates))
+    _name = f'fit1d_network-{_tok}'
+    _limit = _tile_limit(_threads, _su['budget'])
+    _layer, _wins, _rank, _sources = {}, [], {}, {}
+    _state = None
+    for _b, (key, ds, da_xr, dsk, boy, box) in enumerate(_bursts):
+        _src = _TileSource([dsk], _reach, _pl, (boy, box), _threads, _kw_of[key], f'{_tok}-scan-{_b}', name='fit1d_network',
+                           limit=_limit, label='the scan', after=_after if _state is None and not _gates else ())
+        _sources[key] = _src
+        # a burst's first step waits for the last state of the burst before:
+        # the sweeps run one after another
+        _ks = f'{_name}-scan-{_b}-source'
+        _layer[_ks] = Task(_ks, _fit3d_keep, _src, *([TaskRef(g.key) for g in _gates] if _state is None else [_state]))
+        _state = None
+        for _t in range(_src.grid[0] * _src.grid[1]):
+            # four keys per step: the step (rank pieces, winner grids, state)
+            # and each of the three, so the PS test depends on the winners
+            # alone and a block's attach on the rank pieces it pastes
+            _kt = f'{_name}-scan-{_b}-{_t}'
+            _layer[_kt] = Task(_kt, _fit3d_scan_step, TaskRef(_ks), _t, _state, _fit3d_scan_for_dask)
+            for _n, _what in enumerate(('rank', 'wins', 'state')):
+                _layer[f'{_kt}-{_what}'] = Task(f'{_kt}-{_what}', operator.getitem, TaskRef(_kt), _n)
+            _state = TaskRef(f'{_kt}-state')
+            _rank[key, _src.chunk(_t)] = f'{_kt}-rank'
+            _wins.append(f'{_kt}-wins')
+
+    _blocks = []
+    _grid = {}
+    for key, ds, da_xr, dsk, boy, box in _bursts:
         _cy, _cx = dsk.chunks[1], dsk.chunks[2]
-        _y0 = np.r_[0, np.cumsum(_cy)][:-1]
-        _x0 = np.r_[0, np.cumsum(_cx)][:-1]
         _grid[key] = (len(_cy), len(_cx), da_xr, ds)
         for _i in range(len(_cy)):
-            gy0, gy1 = int(_y0[_i]), int(_y0[_i]) + int(_cy[_i])
-            ya, yb = max(0, gy0 - wy), min(_ny, gy1 + wy)
             for _j in range(len(_cx)):
-                gx0, gx1 = int(_x0[_j]), int(_x0[_j]) + int(_cx[_j])
-                xa, xb = max(0, gx0 - wx), min(_nx, gx1 + wx)
-                _gate = chain.gate()
-                # ONE LATTICE, THE SCENE'S. The scan cuts its cells on
-                # the lattice of the origin it is handed, and the origin
-                # is handed in scene pixels below -- so the part's first
-                # cell is exact integer arithmetic, never a rounded
-                # burst-lattice reconstruction: a burst whose origin is
-                # not a multiple of the half-window would land its whole
-                # grid up to half a cell off, duplicating nodes at seams.
-                # ON THE PS LATTICE: _cascade_pass1 lays its winner grid
-                # on `_3d_ps_lattice(cell)` and names the first cell as
-                # ceil(scene_origin / lattice); the merge in _fit3d_select_ps
-                # places the grid by THIS cell index, so any other unit
-                # here puts every block at the wrong offset and lets the
-                # next block overwrite part of the previous one -- a hole
-                # through the middle of the scene and thinned chunk edges
-                _pl = _3d_ps_lattice(cell)
-                _cell = (-(-(boy + gy0) // _pl[0]),
-                         -(-(box + gx0) // _pl[1]))
-                _owned = (gy0 - ya, gy1 - ya, gx0 - xa, gx1 - xa)
-                # nout: the rank raster and the winner grid leave the scan
-                # as SEPARATE keys, so the one level-1 task depends on the
-                # winners alone. Returned as one value they travel
-                # together, and every block's raster would be shipped to
-                # the worker that runs the PS test and never read there.
-                _part = _dask.delayed(_fit3d_scan_for_dask, nout=4)(
-                    _Fit3dSlice(dsk[:, ya:yb, xa:xb]), _owned,
-                    (boy + ya, box + xa),
-                    _cell, _kw_of[key], _threads, _gate)
-                chain.push(_part)
-                _sub = dsk[:, gy0:gy1, gx0:gx1]
-                # LEVEL 2 READS WIDER THAN IT WRITES. Its partners are
-                # level-1 nodes another chunk owns and solved; the values
-                # come from that chunk's table, but the ARC still needs
-                # their phasor series, and only a haloed read has them.
-                # Candidates stay owned-only, so nothing in the halo is
-                # ever attached here -- it is there to be attached TO.
-                #
-                # ITS OWN, NARROWER SLICE. The scan above needs a FULL
-                # window per side -- a winner cell reaches half a window
-                # past the owned edge and gating those pixels needs their
-                # windows whole -- but level 2 only reaches +-wy//2, the
-                # window box. Sharing the scan's slice made every level
-                # read twice the halo it uses, on every block of every
-                # level, which is pure memory.
-                _hy, _hx = max(wy // 2, 1), max(wx // 2, 1)
-                _ya2, _yb2 = max(0, gy0 - _hy), min(_ny, gy1 + _hy)
-                _xa2, _xb2 = max(0, gx0 - _hx), min(_nx, gx1 + _hx)
-                _own2 = (gy0 - _ya2, gy1 - _ya2, gx0 - _xa2, gx1 - _xa2)
-                _blocks.append((key, _sub, (gy0 + boy, gx0 + box),
-                                int(_cy[_i]), int(_cx[_j]), _part,
-                                _i, _j, _cell,
-                                dsk[:, _ya2:_yb2, _xa2:_xb2],
-                                (_ya2 + boy, _xa2 + box), _own2))
+                _blocks.append((key, int(_cy[_i]), int(_cx[_j]), _i, _j))
 
-    return dict(_su, grid=_grid, blocks=_blocks)
+    return dict(_su, grid=_grid, blocks=_blocks, sources=_sources, rank=_rank, wins=_wins, last=_state,
+                token=_tok, layer=_layer, name=_name, gates=_gates)
 
 
 def _fit3d_union(self, threshold, window, cell, baseline, level,
                  max_dh, max_dv, step_dh, step_dv, max_seasonal,
                  consensus, err_dh, err_dv, iterations, debug,
-                 chain=None, tag='', ep=None, union=False):
+                 after=None, tag='', ep=None, union=False):
     """One network over the union of the bursts, returned on the burst grid.
 
     A node's partners are whatever lies inside the window, and a burst edge
@@ -5189,17 +5428,27 @@ def _fit3d_union(self, threshold, window, cell, baseline, level,
     the stacks instead, into one array over the scene, makes every block as
     wide as the scene: the chunking the caller asked for stops applying,
     and the host pays tens of gigabytes to carry a network that weighs
-    megabytes. arcs() unions its winner grids the same way, for the same
-    reason.
+    megabytes.
 
     Only the SOLVE is unioned. The model comes back on each burst's own
     grid, carrying only that burst's pixels, so nothing downstream sees a
     different geometry than it handed in.
+
+    THE INPUT IS READ TWICE, each chunk once per pass (`utils_sweep`, the tile
+    reader): the scan (`_fit3d_scan`) and the attach are each one sweep of a
+    burst, a chain of step tasks that run one at a time on all the cores; the
+    bursts' sweeps run one after another. `after` is the list a
+    `union=False` call hands to each of its scenes: the tasks of the scenes
+    before it, which this scene waits for without depending on them, and to
+    which it adds its own.
     """
     import numpy as np
     import xarray as xr
     import dask as _dask
     import dask.array as da
+    from dask._task_spec import Task, TaskRef
+    from dask.delayed import Delayed
+    from dask.highlevelgraph import HighLevelGraph
     from .Batch import Batch
     if union:
         from .utils_dask import union_check
@@ -5211,11 +5460,10 @@ def _fit3d_union(self, threshold, window, cell, baseline, level,
     _s = _fit3d_scan(self, threshold, window, cell, baseline, level,
                           max_dh, max_dv, step_dh, step_dv, max_seasonal,
                           consensus, err_dh, err_dv, iterations, debug,
-                          chain=chain, tag=tag, ep=ep)
+                          after=after, tag=tag, ep=ep)
     _keys, _grid, _blocks = _s['keys'], _s['grid'], _s['blocks']
-    chain = _s['chain']
     _kw_of, _kw_net = _s['kw_of'], _s['kw_net']
-    _cores, _width = _s['cores'], _s['width']
+    _cores = _s['cores']
     # ---- LEVEL 1: the PS test over the WHOLE scene's candidates ------
     # The winner grids are merged onto one cell lattice and tested
     # together. A chunk here is a fraction of the PS extent wide, so a
@@ -5223,47 +5471,62 @@ def _fit3d_union(self, threshold, window, cell, baseline, level,
     # not exist in its chunk; on the merged grid it is asked about all of
     # them. The grid is the raster one pyramid level up, so the scene's
     # whole candidate set is megabytes and this is one in-memory task.
-    _net = _dask.delayed(_level1_of_scans)(
-        _fit3d_level1_for_dask, [(b[5], b[8]) for b in _blocks], _kw_net,
-        _cores)
+    _layer, _name = _s['layer'], _s['name']
+    _kn = f'{_name}-network'
+    _layer[_kn] = Task(_kn, _fit3d_level1_of_steps, _fit3d_level1_for_dask, _kw_net, _cores, _s['last'],
+                       *[TaskRef(k) for k in _s['wins']])
 
     # ---- PASS 2: the shared network written onto each burst's grid ----
-    # THE THREAD BUDGET IS PER CONCURRENT TASK, NOT PER SLOT. This pass
-    # submits one task per block and the gate runs at most `_width` of them
-    # at once, so when there are fewer blocks than slots the cores divided
-    # among the slots are divided among tasks that do not exist and the
-    # rest of the machine idles. Attachment is the fitting-heavy stage, so
-    # that idleness is the wall clock.
-    _conc2 = max(1, min(int(_width) if _width else len(_blocks),
-                        len(_blocks)))
-    _threads2 = max(1, _cores // _conc2)
-    _cells = {}
-    _dly = {}
-    _l2tab = []
-    for (key, _sub, _origin, _ny, _nx, _part, _i, _j, _c,
-         _hsub, _horg, _hown) in _blocks:
-        _kwb = _kw_of[key]
-        _gate = chain.gate()
-        # The table is a few megabytes; the planes stay put. It emits
-        # although nothing consumes the nodes, because the table is how the
-        # level's numbers reach its report.
+    # THE SECOND SWEEP of each burst, with no reach and no lattice: a step's
+    # region is its input chunk, read once and whole, and its rank raster is
+    # pasted from the scan steps whose regions touch the chunk. One step runs
+    # at a time, on all the cores: attachment is the fitting-heavy stage.
+    # Per step four keys: the step (planes, node table, state) and each of
+    # the three, taken with the burst's source as a second input
+    # (`_fit3d_part`): a step keeps its key whatever a compute keeps of its
+    # results.
+    _planes, _nodes, _steps = {}, {}, []
+    _state = None
+    for _b, key in enumerate(_keys):
+        _scan = _s['sources'][key]
         # THE CALLER'S LEVEL, CAPPED AT ONE. This stage IS level 1. Capping
         # instead of hardcoding keeps `level=0` meaning what it documents: the
         # PS network alone, every other pixel NaN.
-        _o = _dask.delayed(_attach_of_scan, nout=2)(
-            _fit3d_attach_for_dask, _Fit3dSlice(_sub), _part, _net,
-            dict(_kwb, level=min(int(level), 1)),
-            _origin, _threads2, _gate, emit_nodes=True)
-        chain.push(_o)
-        _l2tab.append(_o[1])
+        _src = _TileSource(_scan.arrays, (0, 0), (1, 1), _scan.offset, _s['threads'],
+                           dict(_kw_of[key], level=min(int(level), 1)), f"{_s['token']}-attach-{_b}", name='fit1d_network',
+                           label='the attach')
+        # a burst's first step waits for the network and for the last step of
+        # the burst before
+        _ks = f'{_name}-attach-{_b}-source'
+        _layer[_ks] = Task(_ks, _fit3d_keep, _src, TaskRef(_kn), *([] if _state is None else [_state]))
+        _state = None
+        for _t in range(_src.grid[0] * _src.grid[1]):
+            _c = _src.chunk(_t)
+            _kt = f'{_name}-attach-{_b}-{_t}'
+            _layer[_kt] = Task(_kt, _fit3d_attach_step, TaskRef(_ks), _t, _state, _fit3d_attach_for_dask, TaskRef(_kn),
+                               *[TaskRef(_s['rank'][key, _r]) for _r in _scan.covering(_src.box(_c))])
+            for _n, _what in enumerate(('planes', 'nodes', 'state')):
+                _layer[f'{_kt}-{_what}'] = Task(f'{_kt}-{_what}', _fit3d_part, TaskRef(_kt), _n, TaskRef(_ks))
+            _state = TaskRef(f'{_kt}-state')
+            _planes[key, _c[0], _c[1]] = f'{_kt}-planes'
+            _nodes[key, _c[0], _c[1]] = f'{_kt}-nodes'
+            _steps.append(_kt)
+    # the tables of every block as one key, the blocks in order: they are how
+    # the level's numbers reach its report
+    _kj = f'{_name}-tables'
+    _layer[_kj] = Task(_kj, _fit3d_tables, *[TaskRef(_nodes[key, _i, _j]) for (key, _ny, _nx, _i, _j) in _blocks])
+    _graph = HighLevelGraph.from_collections(_name, _layer, dependencies=_s['gates'])
+    _cells = {}
+    _dly = {}
+    for (key, _ny, _nx, _i, _j) in _blocks:
+        _dly[(key, _i, _j)] = Delayed(_planes[key, _i, _j], _graph, layer=_name)
         _cells[(key, _i, _j)] = da.from_delayed(
-            _o[0], shape=(6, _ny, _nx), dtype=np.complex64)
-        _dly[(key, _i, _j)] = _o[0]
+            _dly[(key, _i, _j)], shape=(6, _ny, _nx), dtype=np.complex64)
 
     # THE LEVEL-1 REPORT, once every block of it has finished. At
     # level=1 nothing consumes the tables, so the report is hung off a
     # plane -- the only way to tell the graph to run it at all.
-    _rep1 = _dask.delayed(_fit3d_level_report)(1, _tables_chain(_l2tab), bool(debug),
+    _rep1 = _dask.delayed(_fit3d_level_report)(1, Delayed(_kj, _graph, layer=_name), bool(debug),
                                                str(tag))
     _kk0 = next(iter(_cells))
     _ny0, _nx0 = _cells[_kk0].shape[1], _cells[_kk0].shape[2]
@@ -5274,6 +5537,12 @@ def _fit3d_union(self, threshold, window, cell, baseline, level,
     _cells[_kk0] = da.from_delayed(
         _dask.delayed(_fit3d_keep)(_dly[_kk0], _rep1),
         shape=(6, _ny0, _nx0), dtype=np.complex64)
+    # THE SCENES OF A union=False CALL RUN ONE AFTER ANOTHER: the next scene
+    # waits for the tasks of this one that a compute holds, the network (it
+    # waits for the whole scan) and every step of the attach; the last of
+    # them is the scene's last task (`_fit3d_scan`: `after`)
+    if after is not None:
+        after += [Delayed(_k, _graph, layer=_name) for _k in [_kn] + _steps + [_state.key]]
 
     model_result = {}
     for key in _keys:
@@ -5284,8 +5553,6 @@ def _fit3d_union(self, threshold, window, cell, baseline, level,
         model_result[key] = _fit3d_model(ds, da_xr, both)
     graph_check('_fit3d_union', model_result, self)
     return Batch(model_result)
-
-
 
 
 def _warmup_numba_cache():
@@ -5302,346 +5569,6 @@ def _warmup_numba_cache():
 
 
 _warmup_numba_cache()
-
-
-def _tables_chain(tables):
-    """The table list of a level's report as a CHAIN of appends, one Delayed per table.
-
-    A list of Delayed handed to one delayed() call makes dask copy the whole upstream closure of every element into
-    the graph, so the graph grows with the square of the blocks. The chain holds each table once; the report receives
-    the same tables in the same order."""
-    import dask as _dask
-    acc = []
-    for t in tables:
-        acc = _dask.delayed(_append_table)(acc, t)
-    return acc
-
-
-def _append_table(acc, table):
-    return list(acc) + [table]
-
-
-def _attach_of_scan(attach, block, scan, *args, **kwargs):
-    """A block's attach, handed the WHOLE scan result: element 0 (the raster) is taken inside the task. A getitem of the
-    scan per block would copy the scan's closure into the graph."""
-    return attach(block, scan[0], *args, **kwargs)
-
-
-def _level1_of_scans(level1, scans, kw, threads):
-    """The PS test's input from the WHOLE scan results: each block's winner grid and its three index arrays (elements
-    1 to 3) are taken inside the task."""
-    return level1([((p[1], p[2], p[3]), c) for p, c in scans], kw, threads)
-
-
-class _Fit3dChain:
-    """ONE HEAVY TASK PER WORKER, across every pass and every burst.
-
-    A gate is a task's dependency on the output `width` tasks before it,
-    which keeps that many in flight whatever cluster the caller brought.
-    Measured on the scene driver: eight tasks with two threads each beat
-    sixteen with one by 15% on the bandwidth-bound scans, at the same
-    memory, and the thread budget it fixes keeps the product bit-identical
-    between runs. The chain runs THROUGH the passes -- the first attach
-    gates on the last scans -- and through the bursts of a per-burst call,
-    so a multi-burst stack under union=False never holds more tasks at once
-    than a single scene does. Sized by the first setup that sees it.
-    A task without a dependency goes to an idle worker, and a task with one
-    gate dependency follows its predecessor's worker: so the first task of
-    each class takes no gate (one shared seed would pin them to one worker).
-    The `width` classes balance the cost: a task takes the class with the
-    least summed cost (ties: the lowest index, so equal costs give the round
-    robin); optimize2 passes its windows' culled graph sizes.
-    """
-    __slots__ = ('width', 'last', 'cost', 'cls')
-
-    def __init__(self, width=None):
-        self.width = None if width is None else int(width)
-        self.last = []      # per class: its last output (None until its first task)
-        self.cost = []      # per class: the summed cost of its tasks
-        self.cls = None     # the class of the last gate()
-
-    def gate(self, cost=None):
-        """The dependency the next task takes: the last output of the class
-        with the least summed cost, or None for a class's first task; no
-        width, no gate. The class takes `cost` (None counts 1)."""
-        if not self.width:
-            self.cls = None
-            return None
-        if len(self.last) < self.width:
-            self.last += [None] * (self.width - len(self.last))
-            self.cost += [0] * (self.width - len(self.cost))
-        self.cls = min(range(self.width), key=self.cost.__getitem__)
-        self.cost[self.cls] += 1 if cost is None else cost
-        return self.last[self.cls]
-
-    def push(self, out):
-        """The output of the task the last gate() made: its class's last."""
-        if self.cls is not None:
-            self.last[self.cls] = out
-
-
-class _Fit3dSlice:
-    """A window of the stack, read by the fit task a date slab at a time.
-
-    Handing `delayed` a dask array makes the window a task of its own: the scheduler computes it wherever a worker is free and
-    holds it until the fit runs, so idle workers fill with windows they will never fit. Carried like this it is an ordinary
-    argument, read on the worker that is about to fit it. Measured on arcs(), the same change took a wide cluster from 81 GB to
-    8.4 GB at the same wall time.
-
-    COMPUTED AS IT IS CHUNKED, WITHOUT A RECHUNK. Asking dask for the window as ONE chunk makes it build a merge layer per read,
-    so the window is computed with the chunking it already has, and dask fuses the reads and concatenates them itself.
-
-    THE READ ASKS THE CLUSTER PER SLAB. The window's upstream (the detrend's model, the atmosphere phase planes) runs as ordinary
-    per-date tasks, bounded to the windows in flight: one local compute inside the task held every date's phase planes at once.
-    See read_together.
-    """
-    __slots__ = ('arr', 'cost')
-
-    def __init__(self, arr):
-        # THE CALLER'S CHUNKING IS KEPT. Nothing about the window needs a
-        # different one, and re-chunking it here would put back the merge
-        # layer this class exists without.
-        #
-        # ITS OWN GRAPH ONLY. The window is a view of the stack's array, and
-        # that array's graph holds every read of every block of the stack; the
-        # slice held all of it until its chain ended, on every worker that got
-        # one (90% of a worker's memory on arcs() at 512 blocks). Culled to the
-        # window's own keys it keeps the same tasks under the same keys, so the
-        # values do not change.
-        #
-        # ITS OWN COST ONLY. `dict()` of the stack's graph read every entry of
-        # the whole input for every window (the driver spent 1051-1891 s on the
-        # user's pipeline before the first task). The layers are culled one by
-        # one from the outputs down, keeping names and dependencies: dask's
-        # HighLevelGraph.cull() renames the layers and drops every dependency
-        # (a fit task then fails with "Missing dependency"). Only the layers
-        # and entries the window reaches are read. Inline, not a helper: the
-        # independence checks delete every private name of this module.
-        from dask.array import Array
-        from dask.highlevelgraph import HighLevelGraph
-        keys, todo = [], [arr.__dask_keys__()]
-        while todo:
-            key = todo.pop()
-            if isinstance(key, list):
-                todo.extend(key)
-            else:
-                keys.append(key)
-        from dask._task_spec import GraphNode
-        from dask.blockwise import Blockwise
-        from dask.core import keys_in_tasks
-        from dask.highlevelgraph import Layer, MaterializedLayer
-        missing = object()
-
-        class KeysIn:
-            # Membership of the input's keys, answered by the layers: a legacy-task layer asks whether a
-            # reference is a key of the graph. The keys are never enumerated (get_all_external_keys() asks
-            # every layer for its output keys, the whole input again for every window). A Blockwise layer
-            # holds only keys of its own output name. A layer that keeps dask's base cull is a mapping of
-            # tasks, read through `take`: ONE read per (layer, key), remembered, so the membership test and
-            # the walk below never read an entry twice (a Mapping's `in` is a read); it is asked first for the
-            # layer of the key's name, then for the others. Any other layer is asked directly.
-            def __init__(self, layers):
-                self.blockwise, self.base, self.routes, self.others, self.taken = {}, [], {}, [], {}
-                for name, layer in layers.items():
-                    if isinstance(layer, Blockwise):
-                        self.blockwise.setdefault(layer.output, []).append(layer)
-                    elif type(layer).cull is Layer.cull and type(layer).get_dependencies is Layer.get_dependencies:
-                        self.base.append(layer)
-                        self.routes[name] = layer
-                    else:
-                        self.others.append(layer)
-
-            def take(self, layer, key):
-                if (id(layer), key) not in self.taken:
-                    try:
-                        self.taken[id(layer), key] = layer[key]
-                    except KeyError:
-                        self.taken[id(layer), key] = missing
-                return self.taken[id(layer), key]
-
-            def __contains__(self, key):
-                name = key[0] if type(key) is tuple and key else key
-                if any(key in layer for layer in self.blockwise.get(name, ())):
-                    return True
-                routed = self.routes.get(name)
-                if routed is not None and self.take(routed, key) is not missing:
-                    return True
-                return any(self.take(layer, key) is not missing for layer in self.base) or any(key in layer for layer in self.others)
-
-        # ITS COST: the tasks of the culled graph, counted in the walk below (no second walk); the chain balances by it.
-        cost = 0
-        hlg = arr.__dask_graph__()
-        keys_set = set(keys)
-        all_ext_keys = KeysIn(hlg.layers)
-        layers, deps = {}, {}
-        for name in reversed(hlg._toposort_layers()):
-            layer = hlg.layers[name]
-            if any(layer is base for base in all_ext_keys.base):
-                # Every layer class that keeps dask's base cull (MaterializedLayer, ArrayOverlapLayer of every map_overlap, ...):
-                # the base cull copies the whole layer (`dict(self)`) on every call, once per window. Here the
-                # walk reads only the entries the window reaches, with the base cull's dependencies: a GraphNode's
-                # dependencies, a legacy task's dependencies among the input's keys. The task is read ONCE: the
-                # base cull's get_dependencies(k) is keys_in_tasks(all_keys, [self[k]]), which reads it again.
-                culled, culled_deps, seen = {}, {}, set()
-                work = list(keys_set)
-                while work:
-                    k = work.pop()
-                    if k in seen:
-                        continue
-                    seen.add(k)
-                    task = all_ext_keys.take(layer, k)
-                    if task is missing:
-                        continue
-                    culled[k] = task
-                    culled_deps[k] = set(task.dependencies) if isinstance(task, GraphNode) else set(keys_in_tasks(all_ext_keys, [task]))
-                    work.extend(d for d in culled_deps[k] if d not in seen)
-                culled = MaterializedLayer(culled, annotations=layer.annotations) if culled else None
-            else:
-                culled, culled_deps = layer.cull(keys_set, all_ext_keys)
-            if not culled_deps:
-                continue
-            cost += len(culled_deps)
-            for k, d in culled_deps.items():
-                keys_set |= d
-                keys_set.discard(k)
-            layers[name] = culled
-            deps[name] = hlg.dependencies[name]
-        graph = HighLevelGraph(layers, {n: deps[n] & layers.keys() for n in layers})
-        self.arr = Array(graph, arr.name, arr.chunks, dtype=arr.dtype, meta=arr._meta)
-        self.cost = cost
-
-    def read(self, threads=1):
-        """The window as a numpy block: read_together([self], threads)[0]."""
-        return _Fit3dSlice.read_together([self], threads)[0]
-
-    @staticmethod
-    def read_together(slices, threads=1, out=None):
-        """The windows of ONE task as numpy blocks, read a date slab at a time.
-
-        Each slab is culled from the windows' own graphs (`threads` date blocks of every window, VV and VH together), so the read
-        never holds the graph of all dates. The keys more than one date block needs (geometry, model tables, a reference phase)
-        are computed once and held. In a worker they are asked from the worker's client, and so are the slabs: the per-date
-        upstream (the atmosphere phase planes) runs as ordinary cluster tasks, bounded to the windows in flight. One local compute
-        inside the task held every date's phase planes at once.
-        Outside a worker the slabs run one after another on dask's synchronous scheduler, `threads` date blocks per slab. `out`
-        (one array per window, of the window's shape) receives the blocks in place (np.copyto), so a strided view, such as the
-        interior of a padded buffer, is filled without a temporary of the window's size. The values are those of one compute of
-        the window (bitwise).
-        """
-        import contextlib
-        import numpy as np
-        from dask._task_spec import GraphNode
-        from dask.core import keys_in_tasks
-        from dask.local import get_sync
-        from distributed import Future, get_worker, worker_client
-        threads = max(1, int(threads))
-        arrs = [sl.arr for sl in slices]
-        hlgs = [a.__dask_graph__() for a in arrs]
-        keys = [a.__dask_keys__() for a in arrs]
-        nb = len(keys[0])
-        if any(len(k) != nb for k in keys):
-            raise ValueError('the windows of one read differ in their date blocks')
-        offs = [[np.r_[0, np.cumsum(c)] for c in a.chunks] for a in arrs]
-        nw = len(arrs)
-
-        def flat(nested):
-            todo, found = [nested], []
-            while todo:
-                x = todo.pop()
-                if isinstance(x, list):
-                    todo.extend(x)
-                else:
-                    found.append(x)
-            return found
-
-        def cut(roots_w):
-            # each window's tasks reachable from its roots, read from its own layers
-            sub = {}
-            for h, roots in zip(hlgs, roots_w):
-                if roots:
-                    sub.update(dict(h.cull(set(roots))))
-            return sub
-
-        def deps(sub, k):
-            task = sub[k]
-            if isinstance(task, GraphNode):
-                return set(task.dependencies)
-            if isinstance(task, Future):
-                return set()
-            return set(keys_in_tasks(sub, [task]))
-
-        def closure(sub, roots, stop=()):
-            seen, todo = set(), list(roots)
-            while todo:
-                k = todo.pop()
-                if k in seen or k in stop:
-                    continue
-                seen.add(k)
-                todo.extend(d for d in deps(sub, k) if d not in seen)
-            return seen
-
-        # the date-shared frontier: the keys more than one date block needs. One block's closure is held at a time; `once` holds
-        # the keys of the blocks seen so far (keys, not tasks), so the keys are what grows with the dates
-        out_keys = {k for w in range(nw) for b in range(nb) for k in flat(keys[w][b])}
-        once, shared = set(), set()
-        for b in range(nb):
-            roots_w = [flat(keys[w][b]) for w in range(nw)]
-            seen = closure(cut(roots_w), [k for r in roots_w for k in r])
-            shared |= seen & once
-            once |= seen
-        frontier = [k for k in shared if k not in out_keys]
-        once = shared = None
-        frontier_set = set(frontier)
-        fsub = {}
-        if frontier:
-            for h in hlgs:
-                fsub.update(dict(h.cull(frontier_set)))
-        if out is None:
-            bufs = [np.empty(a.shape, dtype=a.dtype) for a in arrs]
-        else:
-            bufs = list(out)
-            if len(bufs) != nw or any(b_.shape != a.shape for b_, a in zip(bufs, arrs)):
-                raise ValueError('out must hold one array of each window shape')
-        try:
-            get_worker()
-            in_worker = True
-        except ValueError:
-            in_worker = False
-        with (worker_client() if in_worker else contextlib.nullcontext()) as client:
-            fval = {}
-            if frontier:
-                if client is None:
-                    fval = dict(zip(frontier, get_sync(fsub, frontier)))
-                else:
-                    fval = dict(zip(frontier, client.get(fsub, frontier, sync=False)))
-            fsub = None
-            for s0 in range(0, nb, threads):
-                blocks = list(range(s0, min(nb, s0 + threads)))
-                roots_w = [[k for b in blocks for k in flat(keys[w][b])] for w in range(nw)]
-                sub = cut(roots_w)
-                want = [[keys[w][b] for b in blocks] for w in range(nw)]
-                if client is None:
-                    need = closure(sub, [k for r in roots_w for k in r], stop=frontier_set)
-                    run = {k: sub[k] for k in need}
-                    for k in need:
-                        for d in deps(sub, k):
-                            if d in fval:
-                                run[d] = fval[d]
-                    res = get_sync(run, want)
-                else:
-                    run = {k: sub[k] for k in closure(sub, [k for r in roots_w for k in r])}
-                    res = client.get(run, want, sync=True)
-                sub = run = None
-                for w in range(nw):
-                    for bi, b in enumerate(blocks):
-                        d0, d1 = int(offs[w][0][b]), int(offs[w][0][b + 1])
-                        for yi, row in enumerate(res[w][bi]):
-                            y0, y1 = int(offs[w][1][yi]), int(offs[w][1][yi + 1])
-                            for xi, blk in enumerate(row):
-                                x0, x1 = int(offs[w][2][xi]), int(offs[w][2][xi + 1])
-                                np.copyto(bufs[w][d0:d1, y0:y1, x0:x1], blk)
-                res = None
-        return bufs
 
 
 def _fit3d_keep(value, *deps):
@@ -5968,8 +5895,9 @@ def fit1d_network_coherence(y, use, D):
 def fit1d_pairs_planes(b, A, G, wb, has_h, fit_seasonal, max_dh, max_seasonal, meter2rad, threshold, dates):
     """One block of unwrapped pairs fitted per pixel: float32 planes stacked as complex64.
 
-    b: (pair, y, x) float32 unwrapped phase (converted on entry), the phase of the fit and of the coherence;
-    A: the pair design; G: the per-date design (fit1d_date_design()); wb: per-pair weight or None;
+    b: (pair, y, x) unwrapped phase (float32 inside), the phase of the fit and of the coherence: one array, or the list of
+    its pair blocks as dask hands them (blockwise(concatenate=False)), which are never joined;
+    A: the pair design; G: the per-date design (fit1d_date_design()); wb: per-pair weight in the same form, or None;
     dates: the pairs' date indices, fit1d_pair_dates(). Returns (5, y, x) complex64: velocity, height, seasonal, coherence,
     rmse; the estimator is fit1d_pairs().
 
@@ -5984,13 +5912,48 @@ def fit1d_pairs_planes(b, A, G, wb, has_h, fit_seasonal, max_dh, max_seasonal, m
     parameters is NaN in all five planes. A pixel the cycle check of fit1d_pairs() leaves with no more kept pairs than
     parameters keeps its coherence; its velocity, height, seasonal and rmse are NaN.
     """
-    b = np.asarray(b, dtype=np.float32)
+    from .utils_dask import get_dask_chunk_size_mb
+    blocks = _blocks_of(b)
+    wblocks = None if wb is None else _blocks_of(wb)
+    n_p = sum(x.shape[0] for x in blocks)
     _mh = float(max_dh)
     _ms = float(max_seasonal)
     _dh_prior = meter2rad * _mh / 3.0 if has_h else None
-    shp = b.shape[1:]
-    th, rms = fit1d_pairs(b, A, dates, G, weight=wb, dh_prior=_dh_prior,
-                          dh_col=(1 if has_h else None))
+    shp = blocks[0].shape[1:]
+    npix = int(np.prod(shp))
+    k = A.shape[1]
+    D = fit1d_pair_incidence(dates)
+    th = np.empty((k, npix))
+    rms = np.empty(npix)
+    gam = np.full(npix, np.nan)
+    # the pixels go in batches of a quarter of the chunk size (4 bytes per pair and pixel, float32), each with all its
+    # pairs, taken from the pair blocks where they lie (`_block_series`): the task holds its input and the arrays of a
+    # batch, no joined copy of the block. A pixel's values do not depend on its batch (the estimator and the coherence
+    # work per pixel)
+    step = max(1, int(get_dask_chunk_size_mb() * 2**20 // 4 // (max(n_p, 1) * 4)))
+    for j0 in range(0, npix, step):
+        sl = slice(j0, min(j0 + step, npix))
+        y2 = _block_series(blocks, sl, dtype=np.float32)
+        g = None if wblocks is None else _block_series(wblocks, sl)
+        th[:, sl], rms[sl] = fit1d_pairs(y2, A, dates, G, weight=g, dh_prior=_dh_prior,
+                                        dh_col=(1 if has_h else None))
+        # the network coherence on every pixel with a fit to attempt, as fit1d_pairs() counts them: every pair finite and
+        # more pairs of positive base weight w0 = min(g, 0.999)^2 than parameters. A pixel the cycle check left with no more
+        # kept pairs than parameters keeps it (its velocity, height, seasonal and rmse are NaN); a pixel without a fit to
+        # attempt is NaN in every plane. The pairs a pixel uses are those of positive w0, as in the fit
+        use = None
+        if g is None:
+            n_use = np.full(y2.shape[1], y2.shape[0])
+        else:
+            g2 = np.minimum(g.astype(np.float64), 0.999)
+            pos = np.isfinite(g2) & (g2 > 0.0)
+            pos[pos] = g2[pos] * g2[pos] > 0.0
+            n_use = pos.sum(axis=0)
+        solved = np.flatnonzero(np.isfinite(y2).all(axis=0) & (n_use > k))
+        if g is not None:
+            use = pos[:, solved]
+        if solved.size:
+            gam[j0 + solved] = fit1d_network_coherence(y2[:, solved], use, D)
     nanp = np.full(shp, np.nan, np.float32)
     vel = th[0].reshape(shp).astype(np.float32)
     hgt = th[1].reshape(shp).astype(np.float32) if has_h else nanp
@@ -6004,25 +5967,6 @@ def fit1d_pairs_planes(b, A, G, wb, has_h, fit_seasonal, max_dh, max_seasonal, m
         # uses at max_seasonal=0
         sea = np.zeros(shp, np.complex64)
     rms = rms.reshape(shp).astype(np.float32)
-    # the network coherence on every pixel with a fit to attempt, as fit1d_pairs() counts them: every pair finite and
-    # more pairs of positive base weight w0 = min(g, 0.999)^2 than parameters. A pixel the cycle check left with no more
-    # kept pairs than parameters keeps it (its velocity, height, seasonal and rmse are NaN); a pixel without a fit to
-    # attempt is NaN in every plane. The pairs a pixel uses are those of positive w0, as in the fit
-    y2 = b.reshape(b.shape[0], -1)
-    use = None
-    if wb is None:
-        n_use = np.full(y2.shape[1], y2.shape[0])
-    else:
-        g2 = np.minimum(np.asarray(wb).reshape(b.shape[0], -1).astype(np.float64), 0.999)
-        pos = np.isfinite(g2) & (g2 > 0.0)
-        pos[pos] = g2[pos] * g2[pos] > 0.0
-        n_use = pos.sum(axis=0)
-    solved = np.flatnonzero(np.isfinite(y2).all(axis=0) & (n_use > A.shape[1]))
-    if wb is not None:
-        use = pos[:, solved]
-    gam = np.full(y2.shape[1], np.nan)
-    if solved.size:
-        gam[solved] = fit1d_network_coherence(y2[:, solved], use, fit1d_pair_incidence(dates))
     gam = gam.reshape(shp).astype(np.float32)
     # THE BOUNDS ARE THE GUARANTEE, not a hint: outside them the
     # pixel is NaN, never clipped to the edge and reported as if it
@@ -6066,6 +6010,72 @@ def master_time_origin(dates_days, bp):
     return tyr, _master
 
 
+def _blocks_of(block):
+    """The date (or pair) blocks of one spatial block as a list of (dates, y, x) arrays: dask hands the list of a
+    blockwise(concatenate=False), a direct caller may hand one array.
+
+    >>> [b.shape for b in _blocks_of([np.zeros((2, 3, 4)), np.zeros((1, 3, 4))])], len(_blocks_of(np.zeros((3, 3, 4))))
+    ([(2, 3, 4), (1, 3, 4)], 1)
+    """
+    if isinstance(block, (list, tuple)):
+        return [np.asarray(b) for b in block]
+    return [np.asarray(block)]
+
+
+def _block_series(blocks, cols, order='C', dtype=None, rows=False):
+    """The series (dates, pixels) of the pixels `cols` of one spatial block held as its date blocks.
+
+    blocks: [(dates, y, x)], the date (or pair) blocks in their order (`_blocks_of`); cols: a slice or an index array
+    of the block's pixels in row-major order. Each block is read where it lies and only the picked pixels are copied,
+    so a task that works in pixel batches holds its input and one batch, never a joined copy of the block; a range of
+    one C-contiguous block of the asked type is a view, no copy at all. `order` is the memory order of a copy and
+    `dtype` its type (the blocks' own when None). rows=True lays a range that is not the whole block out as the same
+    range of a joined block lies: each date's row apart in memory (one spare element after it), so numpy runs its
+    loops row by row, as it does on that view.
+
+    >>> blocks = [np.arange(12.).reshape(2, 2, 3), np.arange(12., 18.).reshape(1, 2, 3)]
+    >>> _block_series(blocks, slice(1, 3)).tolist(), _block_series(blocks, np.array([5, 0]), order='F').tolist()
+    ([[1.0, 2.0], [7.0, 8.0], [13.0, 14.0]], [[5.0, 0.0], [11.0, 6.0], [17.0, 12.0]])
+    >>> _block_series(blocks, slice(1, 3), rows=True).strides, _block_series(blocks[:1], slice(1, 3)).base is not None
+    ((24, 8), True)
+    >>> view = [np.arange(40.).reshape(2, 4, 5)[:, 1:3, 1:4]]
+    >>> _block_series(view, slice(2, 5)).tolist(), _block_series(view, np.array([5, 0])).tolist()
+    ([[8.0, 11.0, 12.0], [28.0, 31.0, 32.0]], [[13.0, 6.0], [33.0, 26.0]])
+    """
+    nx = blocks[0].shape[2]
+    npix = blocks[0].shape[1] * nx
+    dtype = blocks[0].dtype if dtype is None else np.dtype(dtype)
+    if isinstance(cols, slice):
+        m = len(range(*cols.indices(npix)))
+        if len(blocks) == 1 and order == 'C' and blocks[0].flags.c_contiguous and blocks[0].dtype == dtype:
+            return blocks[0].reshape(blocks[0].shape[0], -1)[:, cols]
+    else:
+        m = len(cols)
+    n = sum(b.shape[0] for b in blocks)
+    if rows and m < npix:
+        out = np.empty((n, m + 1), dtype)[:, :m]
+    else:
+        out = np.empty((n, m), dtype, order=order)
+    # a strided block (a view of a larger array) is not reshaped, that would copy it whole: a range takes its rows of
+    # the block, a set of pixels is picked by row and column
+    span = cols.indices(npix) if isinstance(cols, slice) else None
+    iy = ix = None
+    r = 0
+    for b in blocks:
+        k = b.shape[0]
+        if b.flags.c_contiguous:
+            out[r:r + k] = b.reshape(k, -1)[:, cols]
+        elif span is not None and span[2] == 1:
+            y0 = span[0] // nx
+            out[r:r + k] = np.ascontiguousarray(b[:, y0:-(-span[1] // nx)]).reshape(k, -1)[:, span[0] - y0 * nx:span[1] - y0 * nx]
+        else:
+            if iy is None:
+                iy, ix = np.divmod(np.arange(npix)[cols], nx)
+            out[r:r + k] = b[:, iy, ix]
+        r += k
+    return out
+
+
 def normalised_phasors(Z, cols, rot=None):
     """The normalised phasors of the pixels cols of Z (date, pixel), rotated by rot per date.
 
@@ -6087,29 +6097,33 @@ def fit1d_dates_block(block, ele2phase, tyr, meter2rad, max_dh, max_dv,
                       step_dh, step_dv, threshold, adaptive):
     """One spatial block of a complex (date, y, x) stack: per-pixel {velocity, height, coherence, rmse}.
 
-    Returns (4, y, x) complex64. The optional block screen (`adaptive`) and
-    the fit are as in BatchComplex.fit1d(); a pixel is NaN where its FITTED
-    coherence (after its own rate and height) is below `threshold`, where it
-    is beyond the bounds, or where it has no more non-zero dates than the fit
-    has parameters (that fit is exact).
+    `block` is the (date, y, x) block as one array, or the list of its date
+    blocks as dask hands them (blockwise(concatenate=False)); the date blocks
+    are never joined. Returns (4, y, x) complex64. The optional block screen
+    (`adaptive`) and the fit are as in BatchComplex.fit1d(); a pixel is NaN
+    where its FITTED coherence (after its own rate and height) is below
+    `threshold`, where it is beyond the bounds, or where it has no more
+    non-zero dates than the fit has parameters (that fit is exact).
     """
     _h, _t, _m = ele2phase, tyr, meter2rad
     _mh, _mv, _sh, _sv = float(max_dh), float(max_dv), float(step_dh), float(step_dv)
     _thr, _adaptive = float(threshold), bool(adaptive)
     from .utils_dask import get_dask_chunk_size_mb
-    S = np.asarray(block)
-    nd = S.shape[0]
-    shape = S.shape[1:]
-    Z = np.ascontiguousarray(S.reshape(nd, -1))
-    npix = Z.shape[1]
+    blocks = _blocks_of(block)
+    nd = sum(b.shape[0] for b in blocks)
+    shape = blocks[0].shape[1:]
+    npix = int(np.prod(shape))
     if npix == 0:
         e = np.empty(0, np.complex64).reshape(shape)
         return np.stack([e, e, e, e], axis=0)
     _budget = get_dask_chunk_size_mb()
     # the pixels go in batches of a quarter of the chunk size (8 bytes
     # per date and pixel, complex64), each value as from the whole
-    # block (pixels are independent): the task holds its input and
-    # arrays of a batch, none of the block's size
+    # block (pixels are independent). A batch's series are taken from
+    # the date blocks where they lie (`_block_series`, laid out as numpy
+    # lays the same pick of a joined block: a range of pixels by rows,
+    # a set of pixels by columns): the task holds its input and arrays
+    # of a batch, none of the block's size
     _step = max(1, int(_budget * 2**20 // 4 // (nd * 8)))
     _batches = [slice(j, min(j + _step, npix))
                 for j in range(0, npix, _step)]
@@ -6123,7 +6137,7 @@ def fit1d_dates_block(block, ele2phase, tyr, meter2rad, max_dh, max_dv,
     _nz = np.empty(npix, dtype=np.int64)
     g0 = np.empty(npix)
     for _b in _batches:
-        _U, _A, _ok = normalised_phasors(Z, _b)
+        _U, _A, _ok = normalised_phasors(_block_series(blocks, _b, rows=True), slice(None))
         _finite[_b] = np.isfinite(_A).all(axis=0)
         _nz[_b] = _ok.sum(axis=0)
         _nok[_b] = np.maximum(_nz[_b], 1)
@@ -6139,7 +6153,7 @@ def fit1d_dates_block(block, ele2phase, tyr, meter2rad, max_dh, max_dv,
                       kind='stable')[:_k]
     _ref = _ref[_finite[_ref]]
     if len(_ref):
-        _Ur = normalised_phasors(Z, _ref)[0]
+        _Ur = normalised_phasors(_block_series(blocks, _ref, order='F'), slice(None))[0]
         _, _hr, _vr = _3d_arc_fit(
             _Ur, _h, _t, _m, max_dh=_mh, max_dv=_mv, step_dh=_sh,
             step_dv=_sv, budget=_budget, max_seasonal=0.0)[:3]
@@ -6166,7 +6180,7 @@ def fit1d_dates_block(block, ele2phase, tyr, meter2rad, max_dh, max_dv,
     gam = np.full(npix, np.nan, np.float32)
     for _a in range(0, len(sel), _step):
         _cols = sel[_a:_a + _step]
-        Us = normalised_phasors(Z, _cols, _rot)[0]
+        Us = normalised_phasors(_block_series(blocks, _cols, order='F'), slice(None), _rot)[0]
         # NaN beyond either bound; the zoom runs only where the lattice
         # coherence can still reach the threshold; the batching budget
         # is the dask chunk size
@@ -6192,11 +6206,9 @@ def fit1d_dates_block(block, ele2phase, tyr, meter2rad, max_dh, max_dv,
     # negated. The height keeps its sign; its per-date +h*e2p_d
     # differences to -h*e2p_p.
     vel = -vel
-    # rmse = sqrt(-2 ln gamma * n/(n-p)): n non-zero dates, p
-    # parameters spent
-    nok = np.concatenate([np.maximum((np.abs(Z[:, _b]) > 0).sum(axis=0), 1)
-                          for _b in _batches])
-    infl = nok / np.maximum(nok - npar, 1)
+    # rmse = sqrt(-2 ln gamma * n/(n-p)): n non-zero dates (counted above:
+    # a fitted pixel is finite on every date), p parameters spent
+    infl = _nok / np.maximum(_nok - npar, 1)
     Rres = np.clip(gam.astype(np.float64), 1e-9, 1.0)
     rms = np.sqrt(np.maximum(-2.0 * np.log(Rres), 0.0) * infl)
     rms = np.where(np.isfinite(gam), rms, np.nan)

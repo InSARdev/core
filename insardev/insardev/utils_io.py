@@ -32,11 +32,13 @@ _DATA_VARS_ATTR = '__data_vars__'
 # dtype ('datetime64[ns]' or 'timedelta64[ns]'); open() restores them from their int64 nanoseconds and removes it
 _TIME_ATTRS = '__time_attrs__'
 
-# the root attributes of a stored BatchFrame with a table: the number of the table's parts, the divisions of its index, and
-# the footprints of the parts
+# the root attributes of a stored Table: the number of its parts, the divisions of its index, the footprints of the parts
+# and the radar geometry of its bursts, and the units of its values
 _TABLE_ATTR = '__table__'
 _DIVISIONS_ATTR = '__divisions__'
 _FOOTPRINTS_ATTR = '__footprints__'
+_GEOMETRY_ATTR = '__geometry__'
+_UNITS_ATTR = '__units__'
 
 
 def _json_attrs(attrs):
@@ -217,7 +219,7 @@ def write_wanted(store, storage_options: dict[str, str] | None = None, overwrite
     True when snapshot() writes the store, False when it keeps the complete store it finds.
 
     overwrite=True always writes. overwrite=False keeps a complete store: one whose consolidated metadata exists and opens,
-    with every part of its table when it holds a BatchFrame with a table. An incomplete store (no readable consolidated
+    with every part of its table when it holds a Table. An incomplete store (no readable consolidated
     metadata, a missing part, not zarr) is written, and a NOTE line is printed for an existing path, since the store is
     replaced.
     """
@@ -280,15 +282,27 @@ def _table_attrs(n_parts, divisions, footprints=None):
                                    'crs': None if footprints.crs is None else footprints.crs.to_wkt()}
     return attrs
 
+def _save_table_root(store, attrs):
+    """Write the root of a store that holds a Table alone: its attributes and the consolidated metadata, no group. An existing
+    store is replaced, as _save() replaces it."""
+    import os, shutil
+    import zarr
+    if os.path.exists(store):
+        shutil.rmtree(store, ignore_errors=True)
+    root = zarr.group(store=store, zarr_format=3, overwrite=True)
+    root.attrs['__class__'] = ['Table']
+    root.attrs.update(attrs)
+    zarr.consolidate_metadata(store, zarr_format=3)
+
 def _write_table_part(part, meta, folder, i, storage_options=None):
     """Write one part of the table, a GeoDataFrame, with the dtypes and the CRS of meta. The file gets its name when it is
     complete."""
     import fsspec
-    from .BatchFrame import BatchFrame
+    from .Table import Table
     fs, folder = fsspec.core.url_to_fs(folder, **(storage_options or {}))
     path = f'{folder}/{_table_part_name(i)}'
     with fs.open(path + '.tmp', 'wb') as f:
-        BatchFrame._concat([part], meta).to_parquet(f)
+        Table._concat([part], meta).to_parquet(f)
     fs.mv(path + '.tmp', path)
 
 def _save_table(parts, meta, store, storage_options=None):
@@ -328,15 +342,13 @@ def _read_table_part(folder, i, storage_options=None, empty=False):
     return part.astype(dtypes)
 
 def _open_table(store, attrs, storage_options=None):
-    """The lazy (parts, meta, footprints, divisions) of a stored BatchFrame from the store's root attributes, each None without
-    a table. Only the schema of the first part is read here."""
+    """The lazy (parts, meta, footprints, divisions) of a stored Table from the store's root attributes. Only the schema of
+    the first part is read here."""
     import dask
-    n_parts = attrs.get(_TABLE_ATTR)
-    if n_parts is None:
-        return None, None, None, None
+    n_parts = attrs[_TABLE_ATTR]
     folder = _table_folder(store)
     if folder is None:
-        raise ValueError('open: a BatchFrame with a table opens from a folder store only')
+        raise ValueError('open: a Table opens from a folder store only')
     found = _table_found(store, n_parts, storage_options)
     if found != n_parts:
         raise ValueError(f'open: the store is incomplete, {found} of {n_parts} parts of its table; save it again')
@@ -750,7 +762,7 @@ def open(store: str, storage_options: dict[str, str] | None = None,
 
     Returns
     -------
-    Batch, Batches or BatchFrame
+    Batch, Batches or Table
     """
     import os
     import dask
@@ -794,8 +806,11 @@ def open(store: str, storage_options: dict[str, str] | None = None,
             )
         return cls
 
-    # an incomplete table is refused here, before the groups are read
-    parts, meta, footprints, divisions = _open_table(store, dt.attrs, storage_options)
+    if dt.attrs.get('__class__') == ['Table']:
+        # a Table alone: its parts stay lazy, an incomplete table is refused
+        from .Table import Table
+        return Table(Table._lazy(*_open_table(store, dt.attrs, storage_options)), dt.attrs[_GEOMETRY_ATTR],
+                     dt.attrs[_UNITS_ATTR])
     classes = [_resolve(c) for c in dt.attrs.get('__class__')]
     interleave = len(classes) > 1
 
@@ -923,9 +938,6 @@ def open(store: str, storage_options: dict[str, str] | None = None,
     wrapper_name = dt.attrs.get('__wrapper__')
     if wrapper_name is not None:
         from .Batches import Batches
-        from .BatchFrame import BatchFrame
-        if wrapper_name == BatchFrame.__name__:
-            return BatchFrame(result, parts, meta, footprints, divisions)
         _wrapper_map = {'Batches': Batches}
         wrapper_cls = _wrapper_map.get(wrapper_name.rsplit('.', 1)[-1])
         if wrapper_cls is not None:

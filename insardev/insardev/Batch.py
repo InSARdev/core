@@ -1036,9 +1036,10 @@ class Batch(BatchCore):
                      _mh=max_dh, _ms=max_seasonal, _thr=threshold, _pd=pair_dates):
                 return utils_fit1d.fit1d_pairs_planes(b, _A, _G, wb, _hh, _se, _mh, _ms, _m2r, _thr, _pd)
 
-            # ONE TASK PER (y, x) BLOCK OF THE DATA, its pairs contracted inside (as BatchComplex.fit1d): the model keeps the data's (y, x) chunks
+            # ONE TASK PER (y, x) BLOCK OF THE DATA, its pairs contracted inside (as BatchComplex.fit1d): the model keeps the data's (y, x) chunks.
+            # The pair blocks of a chunk reach the task as lists (concatenate=False) and are never joined: a joined copy would hold the pairs of the chunk twice
             args = (d_dask, 'pyx') if w_dask is None else (d_dask, 'pyx', w_dask, 'pyx')
-            res = da.blockwise(_blk, 'nyx', *args, new_axes={'n': 5}, concatenate=True, dtype=np.complex64,
+            res = da.blockwise(_blk, 'nyx', *args, new_axes={'n': 5}, concatenate=False, dtype=np.complex64,
                                meta=np.empty((0, 0, 0), np.complex64))
 
             coords = {kk: vv for kk, vv in da_.coords.items()
@@ -1077,6 +1078,14 @@ class Batch(BatchCore):
 
             phi_p = velocity*dt_p - height*ele2phase_p
                     + Re(seasonal)*dcos_p + Im(seasonal)*dsin_p
+                    + acceleration/2*dq_p
+
+        The acceleration term is there when the model has the variable (a
+        fit3d_network() model): dq_p is the difference of the fit's curve
+        between the pair's dates (per date: its value), rebuilt on any date
+        from the two attributes the fit wrote on the variable, `centre` and
+        `slope` (utils_fit1d.acceleration_curve). A model without the variable
+        predicts as before.
 
         A per-DATE batch gets per-date phase, which runs OPPOSITE in velocity
         and seasonal -- an SLC phase is -(4pi/lambda)r while a pair
@@ -1237,11 +1246,19 @@ class Batch(BatchCore):
             # OPTIONAL: fit1d_network() fits an annual term and fit1d() does not, and
             # a model without the variable HAS none rather than an unknown one.
             sea = mds['seasonal'].data if 'seasonal' in mds else None
+            # OPTIONAL as the annual: only fit3d_network() fits an acceleration, on a curve its two attributes rebuild
+            acc = curve = None
+            if 'acceleration' in mds:
+                acc = mds['acceleration'].data
+                _at = mds['acceleration'].attrs
+                curve = lambda cal: utils_fit1d.acceleration_curve(cal, _at['centre'], _at['slope'])
             if per_pair:
                 # t_ref, t_rep are calendar years: the annual runs on them as they are
-                pred = utils_fit1d.predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p)
+                pred = (utils_fit1d.predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p) if acc is None else
+                        utils_fit1d.predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p, acc=acc, q_ref=curve(t_ref), q_rep=curve(t_rep)))
             else:
-                pred = utils_fit1d.predict_dates(vel, hgt, sea, t_d, e2p, t_cal)
+                pred = (utils_fit1d.predict_dates(vel, hgt, sea, t_d, e2p, t_cal) if acc is None else
+                        utils_fit1d.predict_dates(vel, hgt, sea, t_d, e2p, t_cal, acc=acc, q=curve(t_cal)))
             if ref is not None:
                 if per_pair:
                     raise TypeError(
@@ -1702,6 +1719,10 @@ class Batch(BatchCore):
     def displacement_los(self, transform: 'Batch | Stack', units: str = 'm') -> 'Batch':
         """Compute line-of-sight displacement from unwrapped phase.
 
+        Every grid is multiplied by one scale: right for a phase and for one plane of a model such as
+        `model[['velocity']]`, not for a model with its `height`, which gives a DeprecationWarning:
+        `stack.to_table(model).displacement_los()` converts all its fields.
+
         Parameters
         ----------
         transform : Batch or Stack
@@ -1722,9 +1743,15 @@ class Batch(BatchCore):
         >>> disp_los = unwrapped.displacement_los(stack.transform())
         >>> disp_mm = unwrapped.displacement_los(stack, units='mm')
         """
+        import os
+        import warnings
         import xarray as xr
         from . import utils_geometry as ug
 
+        if any('height' in BatchCore._vars_of(ds) for ds in self.values()):
+            # one scale converts a phase or a rate; a height needs the geometry of its pixel
+            warnings.warn('displacement_los() of a model is deprecated: use stack.to_table(model).displacement_los()', DeprecationWarning,
+                          skip_file_prefixes=(os.path.dirname(__file__),))
         wavelength = Batch._radar_wavelength(transform)
 
         out: dict[str, xr.Dataset] = {}
