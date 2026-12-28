@@ -66,12 +66,53 @@ MIN_MULTI_BLOCK = 1024 * 1024  # 1 MB
 MAX_MULTI_BLOCK = 128 * 1024 * 1024  # 128 MB max for multi-offset (15×7 aligned blocks)
 
 
-def cache_reader(proxy, gid, size, min_rate, min_rate_window, retries, timeout_second, plain, store, compress):
+def session_pool():
+    """The kept sessions of one reader (cache_reader, direct_reader), shared by its threads: a request takes a free
+    session (the last one given back) or makes one when none is free, and gives it back when it returns or raises, so the
+    reader's connections are the most requests open at once, reused by all its reads and threads.
+
+    Returns
+    -------
+    tuple of callables
+        (session, close): session() is a context manager of one free plain requests.Session; close() closes the free
+        sessions.
+
+    Examples
+    --------
+    >>> session, close = session_pool()
+    >>> with session() as sess:
+    ...     pass
+    >>> close()
+    """
+    import threading
+    from contextlib import contextmanager
+
+    from .HTTP import _NetrcFreeSession
+
+    free = []
+    lock = threading.Lock()
+
+    @contextmanager
+    def session():
+        with lock:
+            sess = free.pop() if free else _NetrcFreeSession()
+        try:
+            yield sess
+        finally:
+            with lock:
+                free.append(sess)
+
+    def close():
+        for sess in free:
+            sess.close()
+
+    return session, close
+
+
+def cache_reader(proxy, gid, size, min_rate, min_rate_window, retries, timeout_second, plain, store, compress, n_jobs):
     """The readers of granule gid on the cache route (ASF._download_nisar_via_cache): the cache proxy, an origin of plain
-    files of its requests, or an upload store. No request is made here. The reader keeps a pool of requests.Session for
-    its granule: a request takes a free session (the last one given back) or makes one when none is free, and gives it
-    back when it returns or raises, so the granule's connections are the most requests open at once, reused by all its
-    reads and threads.
+    files of its requests, or an upload store. No request is made here. The sessions of the granule's requests are kept
+    in one pool (session_pool) for all its reads and threads.
 
     Parameters
     ----------
@@ -96,6 +137,9 @@ def cache_reader(proxy, gid, size, min_rate, min_rate_window, retries, timeout_s
         The folder of ASF.upload: every answer stored under its request path; None: no store.
     compress : bool
         The gzip files of the answers (ASF._cache_groups, ASF._cache_range and ASF._cache_pieces compress).
+    n_jobs : int or None
+        The threads that send the multi-offset requests of one read_ranges call (in_order); None sends them one after
+        another.
 
     Returns
     -------
@@ -108,31 +152,15 @@ def cache_reader(proxy, gid, size, min_rate, min_rate_window, retries, timeout_s
     Examples
     --------
     >>> read_ranges, read_block, read_single = cache_reader('https://nisar-cache-asf.insar.dev', 'GRANULE', lambda: 0,
-    ...                                                     '100KB', 10, 3, 1, False, None, False)
+    ...                                                     '100KB', 10, 3, 1, False, None, False, 8)
     """
-    import threading
-    from contextlib import contextmanager
-
-    import requests
+    import functools
 
     from .ASF import ASF, _CACHE_KEY_BYTES, _CACHE_NAME_BYTES, _NISAR_HEAD_BYTES
     from .HTTP import MAGIC_HDF5
 
-    # the reader's free sessions (the block reads run in the threads of in_order's pools, one pool per call)
-    free = []
-    lock = threading.Lock()
-
-    @contextmanager
-    def session():
-        """A free requests.Session of the reader, the last one given back first (a new one when none is free), given
-        back when the block returns or raises: its connection reused by the next request of any thread."""
-        with lock:
-            sess = free.pop() if free else requests.Session()
-        try:
-            yield sess
-        finally:
-            with lock:
-                free.append(sess)
+    # the reads run in the threads of in_order's pools, one pool per call
+    session, _ = session_pool()
 
     def multi_range(pieces, what):
         """The bytes of the pieces of granule gid by the multi-offset request, resumed (ASF._cache_pieces, the
@@ -180,7 +208,8 @@ def cache_reader(proxy, gid, size, min_rate, min_rate_window, retries, timeout_s
         of both kept for the padding); a request below MIN_MULTI_BLOCK is
         padded with the bytes after its last piece, up to the end of the file (size(), the size from the
         superblock), then before its first one, and the padding discarded (the padding of the first attempt: a
-        retry asks for the pieces not read yet, multi_range)."""
+        retry asks for the pieces not read yet, multi_range). The requests do not depend on each other: n_jobs of them
+        are sent side by side (in_order)."""
         if len(ranges) == 1:
             offset, length = ranges[0]
             parts = [single(o, min(MAX_METADATA_REQUEST, offset + length - o))
@@ -197,7 +226,7 @@ def cache_reader(proxy, gid, size, min_rate, min_rate_window, retries, timeout_s
                   for start, end in spans for o in range(start, end, MAX_METADATA_REQUEST)]
         groups = ASF._cache_groups(gid, pieces, _CACHE_KEY_BYTES, _CACHE_NAME_BYTES, max_total=MAX_METADATA_REQUEST,
                                    reserve=METADATA_PAD_CHARS, compress=compress)
-        got = {}
+        padded = []
         for group in groups:
             sent = list(group)
             need = MIN_MULTI_BLOCK - sum(n for _, n in group)
@@ -208,7 +237,10 @@ def cache_reader(proxy, gid, size, min_rate, min_rate_window, retries, timeout_s
                 o, n = sent[0]
                 before = max(0, min(need - after, o))
                 sent[0] = (o - before, n + before)
-            content = multi(sent)
+            padded.append(sent)
+        got = {}
+        contents = in_order([functools.partial(multi, sent) for sent in padded], n_jobs)
+        for content, group, sent in zip(contents, groups, padded):
             # the pieces in the answer: each sent piece in order, the requested bytes inside it
             pos = 0
             for (o, n), (sent_o, sent_n) in zip(group, sent):
@@ -454,16 +486,16 @@ def block_chunks(chunks, answers):
 
 
 def direct_reader(url, auth_tuple, http_session, min_rate, min_rate_window, retries, timeout_second, granule_id, bar,
-                  gap=16 * 1024 * 1024):
+                  n_jobs, gap=16 * 1024 * 1024):
     """The readers of one granule on the direct route (ASF._download_nisar, with an account): HTTP Range requests,
     every read resumed (ASF._byte_range, its own attempts). The signed URL of a read is the one the
     next read uses (the metadata reads and the data blocks); None before the first read. No request is made here.
 
-    The first read follows the login redirect on http_session; every read to the signed URL goes over one plain
-    requests.Session of these readers (ASF._byte_range signed_session: one kept connection for all the reads of the
-    granule, never the login session, which may carry the Earthdata auth), closed when a read raises and when both
-    readers are dropped. One reader per granule: the reads of a granule are made one after another, and the session
-    is never shared with another granule or process.
+    The first read follows the login redirect on http_session; every read to the signed URL goes over a plain
+    requests.Session of these readers (ASF._byte_range signed_session, never the login session, which may carry the
+    Earthdata auth), from one pool for all the reads of the granule (session_pool: one kept connection per request open
+    at once), closed when a read raises and when both readers are dropped. One reader per granule: its sessions are never
+    shared with another granule or process.
 
     Parameters
     ----------
@@ -485,6 +517,9 @@ def direct_reader(url, auth_tuple, http_session, min_rate, min_rate_window, retr
         The granule ID, in the texts of the metadata reads.
     bar : callable
         bar() is the current metadata progress bar, or None: it counts the bytes of the metadata regions.
+    n_jobs : int or None
+        The threads that read the regions of one read_ranges call after its first one (in_order); None reads them one
+        after another.
     gap : int
         The longest gap in bytes between two ranges of one read_ranges call that are read as one region (the gap's
         bytes read through). Default 16 MiB (the RSLC metadata); download_raw passes _RAW_DIRECT_GAP for the RRSD.
@@ -499,31 +534,37 @@ def direct_reader(url, auth_tuple, http_session, min_rate, min_rate_window, retr
     Examples
     --------
     >>> read_ranges, read_block = direct_reader('https://example.invalid/GRANULE.h5', ('user', 'password'), None,
-    ...                                         '100KB', 10, 3, 1, 'GRANULE', lambda: None)
+    ...                                         '100KB', 10, 3, 1, 'GRANULE', lambda: None, 8)
     """
+    import functools
     import weakref
-    import requests
     from .ASF import ASF, _NISAR_BLOCK_BYTES
 
     # the signed URL of a read is the one the next read uses (the metadata reads and the data blocks)
     signed_url = None
-    # the readers' one plain session of their signed-URL reads (one kept connection for all of them; never the login
-    # session), closed when a read raises and when both readers are dropped (below)
-    signed_session = requests.Session()
+    # the readers' plain sessions of their signed-URL reads (never the login session), closed when a read raises and
+    # when both readers are dropped (below)
+    session, close = session_pool()
 
     def signed_range(start, end, pbar, what, check=None):
-        """The bytes start..end of the granule (ASF._byte_range, its own attempts), the signed URL of the read kept for
-        the next one; a read that raises closes signed_session (a later read opens a new connection)."""
+        """The bytes start..end of the granule (ASF._byte_range, its own attempts), a new signed URL of the read kept
+        for the next ones; a read that raises closes its session (a later read opens a new connection). When the kept URL
+        expires, each read that was given it renews it for itself on the login session, so one expiry costs at most one
+        login per thread; a read that ends later with the URL it was given does not put that one back."""
         nonlocal signed_url
-        try:
-            data, signed_url = ASF._byte_range(
-                url, start, end, auth_tuple, min_rate, min_rate_window,
-                pbar=pbar, http_session=http_session, signed_url=signed_url, retries=retries,
-                timeout_second=timeout_second, what=what, check=check, signed_session=signed_session
-            )
-        except BaseException:
-            signed_session.close()
-            raise
+        given = signed_url
+        with session() as signed_session:
+            try:
+                data, signed = ASF._byte_range(
+                    url, start, end, auth_tuple, min_rate, min_rate_window,
+                    pbar=pbar, http_session=http_session, signed_url=given, retries=retries,
+                    timeout_second=timeout_second, what=what, check=check, signed_session=signed_session
+                )
+            except BaseException:
+                signed_session.close()
+                raise
+        if signed != given:
+            signed_url = signed
         return data
 
     def hdf5_head(data):
@@ -534,10 +575,11 @@ def direct_reader(url, auth_tuple, http_session, min_rate, min_rate_window, retr
     def read_ranges(ranges):
         """The bytes of each (offset, length) of ranges (_NisarRemoteFile): the ranges merged into regions of
         at most _NISAR_BLOCK_BYTES (gaps up to gap bytes read through), each region one Range request on its own
-        (read, with its attempts: ASF._byte_range resumes it, a head that is not HDF5 read again), one after
-        another, then each range sliced out of its region."""
+        (read, with its attempts: ASF._byte_range resumes it, a head that is not HDF5 read again), then each range
+        sliced out of its region. The first region is read alone: its read gives the signed URL (a new one when the
+        kept one has expired) that the others, n_jobs side by side (in_order), use."""
         import bisect
-        regions = []
+        starts, tasks = [], []
         for start, length, _ in ASF._nisar_merge_chunks_to_regions(
                 [(int(o), int(n)) for o, n in ranges], gap, max_size=_NISAR_BLOCK_BYTES):
             end = start + length
@@ -545,15 +587,16 @@ def direct_reader(url, auth_tuple, http_session, min_rate, min_rate_window, retr
                 bar().total += length
                 bar().refresh()
 
-            # the region resumed (ASF._byte_range, its own attempts); the signed URL of a read is the one the
-            # next read uses
-            data = signed_range(start, end, bar(), f'downloading {granule_id} metadata bytes {start}..{end}',
-                                check=hdf5_head if start == 0 else None)
-            regions.append((start, data))
-        starts = [r[0] for r in regions]
+            # the region resumed (ASF._byte_range, its own attempts)
+            starts.append(start)
+            tasks.append(functools.partial(
+                signed_range, start, end, bar(), f'downloading {granule_id} metadata bytes {start}..{end}',
+                check=hdf5_head if start == 0 else None))
+        regions = [*in_order(tasks[:1], None), *in_order(tasks[1:], n_jobs)]
         out = []
         for offset, length in ranges:
-            start, data = regions[bisect.bisect_right(starts, offset) - 1]
+            i = bisect.bisect_right(starts, offset) - 1
+            start, data = starts[i], regions[i]
             # a range that is its whole region is the region's buffer itself (a slice would copy it)
             whole = offset == start and length == len(data)
             out.append(data if whole else data[offset - start:offset - start + length])
@@ -561,14 +604,12 @@ def direct_reader(url, auth_tuple, http_session, min_rate, min_rate_window, retr
 
     def read_block(start, end, pbar, what):
         """The bytes start..end of the granule, resumed (ASF._byte_range, its own attempts), counted by pbar; what is
-        the text of its failures."""
-        # the block resumed (ASF._byte_range, its own attempts); the signed URL of a read
-        # is the one the next read uses
+        the text of its failures. The caller may read blocks in several threads."""
         return signed_range(start, end, pbar, what)
 
-    # the readers are done when both are dropped, and with them signed_range, which only they hold: signed_session
+    # the readers are done when both are dropped, and with them signed_range, which only they hold: its sessions
     # closed then
-    weakref.finalize(signed_range, signed_session.close)
+    weakref.finalize(signed_range, close)
     return read_ranges, read_block
 
 
@@ -3139,7 +3180,7 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     another, each as follows.
 
     Route, as the RSLC download: with an account and no origin and no store, the direct route (direct_reader over the
-    catalog urls on the ASF login session, the data blocks read one after another, as ASF._download_nisar); otherwise the
+    catalog urls on the ASF login session, the data blocks read one after another); otherwise the
     cache route (cache_reader of each granule on the cache proxy _NISAR_CACHE_PROXY, or on the origin of
     ASF.download(origin=...) as plain files, or into the store of ASF.upload; the data blocks through in_order in
     threads, as ASF._download_nisar_via_cache). Each granule is read through a _NisarRemoteFile (its size from the
@@ -3149,8 +3190,9 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     orbit, wavelengths, range bandwidths, receive polarizations, range spacing, first slant range) in one prefetch. On the
     direct route the
     RRSD granule's reader joins the ranges of a read only across gaps of at most _RAW_DIRECT_GAP bytes (each region one
-    Range request over the reader's one kept connection to the signed URL, direct_reader), the RSLC granule's across
-    16 MiB as the RSLC download.
+    Range request over a kept connection to the signed URL, direct_reader), the RSLC granule's across
+    16 MiB as the RSLC download. On both routes the requests of one metadata read are sent side by side in the threads of
+    n_jobs; the reads themselves follow each other, as each step of metadata_walk needs the bytes of the one before.
 
     The frame: raw_frame of the RSLC for each requested frequency it has; a requested frequency it lacks takes the frame of
     A with the Doppler centroid LUT scaled by lambda_A / lambda_F (the wavelengths of the RRSD's centerFrequency). The
@@ -3218,8 +3260,9 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     bbox : tuple or None
         (west, south, east, north) in WGS84 degrees (ASF._nisar_check_bbox): the crop of the frame; None: the whole frame.
     n_jobs : int or None
-        Threads of the cache route's block reads (HTTP.download_jobs). None uses 8 for every mission, capped at two
-        per CPU; 1 or debug reads them one after another. The direct route reads them one after another.
+        Threads of the metadata requests of both routes and of the cache route's block reads (HTTP.download_jobs). None
+        uses 8 for every mission, capped at two per CPU; 1 or debug reads them one after another. The direct route reads
+        its blocks one after another.
     skip_exist : bool
         True skips the polarizations whose files exist, the listed pieces included (raw_stored; an empty file raises), and of an
         incomplete one the pieces stored with the same list; False downloads them again.
@@ -3309,12 +3352,12 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
             return kept[gid]
         if direct:
             read_ranges, read_block = direct_reader(url, (asf.username, asf.password), asf._get_asf_session(), min_rate,
-                                                    min_rate_window, retries, timeout_second, gid, lambda: None, gap)
+                                                    min_rate_window, retries, timeout_second, gid, lambda: None, jobs, gap)
             kept[gid] = _NisarRemoteFile(read_ranges, head=head), read_ranges, read_block, None
             return kept[gid]
         held = []
         read_ranges, read_block, read_single = cache_reader(proxy, gid, lambda: held[0].size, min_rate, min_rate_window,
-                                                            retries, timeout_second, plain, store, compress)
+                                                            retries, timeout_second, plain, store, compress, jobs)
         held.append(_NisarRemoteFile(read_ranges, head=head))
         kept[gid] = held[0], read_ranges, read_block, read_single
         return kept[gid]
@@ -3821,7 +3864,61 @@ def download_raw(asf, basedir, ids, pols, frequency, bbox, n_jobs, skip_exist, r
     return None
 
 
-def raw_complete(basedir, rslc_id, pols):
+# the polarizations of one frequency by the two-character code of a NISAR RSLC file name (four characters: frequency A, then B;
+# ISCE3, nisar/products/granule_id.py)
+_POLARIZATION_CODES = {'SH': ('HH',), 'SV': ('VV',), 'DH': ('HH', 'HV'), 'DV': ('VV', 'VH'), 'QP': ('HH', 'HV', 'VH', 'VV'),
+                       'QD': ('HH', 'VV'), 'CL': ('LH', 'LV'), 'CR': ('RH', 'RV'), 'NA': ()}
+
+
+def check_bands(path, rslc_id, pol, frequency, swaths):
+    """
+    Raise when an existing file of a NISAR frame lacks a requested frequency that the product has.
+
+    One file holds the frequencies of the call that wrote it, and its name does not tell them. The frequencies of the file are
+    its groups swaths/frequency{A,B}; those the product has in this polarization are told by the RSLC file name, so a frequency
+    that the product lacks is not missed.
+
+    Parameters
+    ----------
+    path : str
+        The existing file of the polarization.
+    rslc_id : str
+        The RSLC fileID of the frame.
+    pol : str
+        The polarization of the file, such as 'HH'.
+    frequency : str or list
+        The requested frequencies: 'A', 'B' or ['A', 'B'].
+    swaths : str
+        The group of the frequencies: 'science/LSAR/RSLC/swaths' or 'science/LSAR/RRSD/swaths'.
+
+    Returns
+    -------
+    list of str
+        The frequencies of the file.
+
+    Raises
+    ------
+    ValueError
+        When the file lacks a requested frequency of the product: the file, its frequencies and the call that stores both.
+
+    Examples
+    --------
+    >>> check_bands('data/113_079/NSR_113_079_20251212T011331_HH.h5',
+    ...             'NISAR_L1_PR_RSLC_007_113_D_079_4005_DHDH_A_20251212T011331_20251212T011406_P05036_N_F_J_001',
+    ...             'HH', 'A', 'science/LSAR/RSLC/swaths')
+    """
+    from .utils_files import h5open
+    codes = rslc_id.split('_')[9]
+    product = {'A': _POLARIZATION_CODES[codes[:2]], 'B': _POLARIZATION_CODES[codes[2:]]}
+    with h5open(path) as h5:
+        stored = [f for f in product if f'{swaths}/frequency{f}' in h5]
+    if any(f in frequency and f not in stored and pol in product[f] for f in product):
+        raise ValueError(f"{path} holds only frequency {' and '.join(stored)}: download it with frequency=['A', 'B'] and "
+                         f"skip_exist=False")
+    return stored
+
+
+def raw_complete(basedir, rslc_id, pols, frequency):
     """Whether every file of a NISAR raw (RRSD) frame already exists, for skip_exist=True (as ASF._nisar_complete).
 
     The files are raw_path's (-RRSD before .h5), so the SLC files of the frame in the same base folder are not counted:
@@ -3837,6 +3934,10 @@ def raw_complete(basedir, rslc_id, pols):
         The requested polarizations. None: the polarizations the granule has, read from the first existing file of the
         frame (HH, HV, VH, VV in turn): T + R for each transmit group tx{T} of science/LSAR/RRSD/swaths/frequency{A,B} and
         each R of the attribute granulePolarizations of its listOfRxPolarizations.
+    frequency : str or list
+        The requested frequencies: 'A', 'B' or ['A', 'B']. An existing file without one that the granule has raises
+        (check_bands), and so does a file without a piece of its list that holds a frequency not requested: the download
+        writes it again with the requested ones only.
 
     Returns
     -------
@@ -3846,7 +3947,8 @@ def raw_complete(basedir, rslc_id, pols):
 
     Examples
     --------
-    >>> raw_complete('raw', 'NISAR_L1_PR_RSLC_009_019_A_011_4005_DHDH_A_20251229T120541_20251229T120616_P05023_N_F_J_002', ['HH'])
+    >>> raw_complete('raw', 'NISAR_L1_PR_RSLC_009_019_A_011_4005_DHDH_A_20251229T120541_20251229T120616_P05023_N_F_J_002', ['HH'],
+    ...              'A')
     False
     """
     from .utils_files import h5open, exists
@@ -3854,13 +3956,22 @@ def raw_complete(basedir, rslc_id, pols):
     linear = ['HH', 'HV', 'VH', 'VV']
 
     def present(names):
-        """Whether the crop of each polarization of names is stored (raw_stored): every one is checked, so that an empty file raises.
+        """Whether the crop of each polarization of names is stored (raw_stored): every one is checked, so that an empty file, or
+        one without a requested frequency (check_bands), raises, and so does a crop to be completed that holds another one.
 
         Examples
         --------
         >>> present(['HH', 'HV'])
         """
-        return [raw_stored(basedir, rslc_id, p) for p in names]
+        found = [raw_stored(basedir, rslc_id, p) for p in names]
+        for p, held in zip(names, found):
+            path = raw_path(basedir, rslc_id, p)
+            if exists(path):
+                stored = check_bands(path, rslc_id, p, frequency, 'science/LSAR/RRSD/swaths')
+                if not held and any(f not in frequency for f in stored):
+                    raise ValueError(f"{path} holds frequency {' and '.join(stored)} and lacks a piece: download it with "
+                                     f"frequency={stored}")
+        return found
 
     if pols is None:
         first = next((p for p in linear if exists(raw_path(basedir, rslc_id, p))), None)

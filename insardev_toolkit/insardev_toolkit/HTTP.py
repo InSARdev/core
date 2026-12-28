@@ -9,12 +9,302 @@
 # ----------------------------------------------------------------------------
 import io
 import os
+import re
 import requests
 import zipfile
 import shutil
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from tqdm.auto import tqdm
+
+
+class _NoAuth(requests.auth.AuthBase):
+    """
+    The authentication of a _NetrcFreeSession: only the login the caller writes into the URL (https://user:password@host/),
+    never one of ~/.netrc. A session with an auth never looks up ~/.netrc for a request (requests reads it only for a
+    session and a request without one), and the environment's proxies still apply. requests takes the login of the URL
+    for the same requests only, so it is applied here.
+    """
+
+    def __call__(self, request):
+        """
+        The request, with the login of its own URL as basic auth when the URL holds one and the request carries no
+        Authorization header (a token of the session is kept). A redirect to another host drops the header (rebuild_auth).
+
+        Parameters
+        ----------
+        request : requests.PreparedRequest
+            The request.
+
+        Returns
+        -------
+        requests.PreparedRequest
+
+        Examples
+        --------
+        >>> _NoAuth()(requests.Request('GET', 'https://ersorbits.insar.dev/').prepare()).url
+        'https://ersorbits.insar.dev/'
+        """
+        username, password = requests.utils.get_auth_from_url(request.url)
+        if (username or password) and 'Authorization' not in request.headers:
+            return requests.auth.HTTPBasicAuth(username, password)(request)
+        return request
+
+
+class _NetrcFreeSession(requests.Session):
+    """
+    The HTTP session of the toolkit: it never reads ~/.netrc. The toolkit has two routes, the cache proxies
+    without credentials and the direct downloads with the credentials the caller gives; requests on its own would add the login
+    of a netrc entry (also of a 'default' one) to any request without an auth. Its auth (_NoAuth) skips the netrc lookup of
+    every request, and rebuild_auth that of every redirect (requests reads the netrc entry of the redirect's host there
+    whatever the session's auth). The environment's proxies and CA bundle apply as usual.
+    """
+
+    def __init__(self):
+        """
+        A new session with no credentials.
+
+        Examples
+        --------
+        >>> _NetrcFreeSession().auth is not None
+        True
+        """
+        super().__init__()
+        self.auth = _NoAuth()
+
+    def rebuild_auth(self, prepared_request, response):
+        """
+        On a redirect, drop the Authorization header when the host changes, as requests does, and never add one from
+        ~/.netrc.
+
+        Parameters
+        ----------
+        prepared_request : requests.PreparedRequest
+            The redirected request.
+        response : requests.Response
+            The redirect answer.
+
+        Returns
+        -------
+        None
+
+        Examples
+        --------
+        >>> _NetrcFreeSession().rebuild_auth(prepared_request, response)
+        """
+        headers = prepared_request.headers
+        if 'Authorization' in headers and self.should_strip_auth(response.request.url, prepared_request.url):
+            del headers['Authorization']
+
+
+# the login of a URL in a text (https://user:password@host/)
+_URL_LOGIN = re.compile(r'(://)[^\s/]*@')
+
+
+def _shown(text):
+    """
+    A text without the logins of its URLs, for the messages that name a URL.
+
+    Parameters
+    ----------
+    text : str
+        The text, such as a URL.
+
+    Returns
+    -------
+    str
+
+    Examples
+    --------
+    >>> _shown('download of https://user:password@example.invalid/file.zip')
+    'download of https://example.invalid/file.zip'
+    """
+    return _URL_LOGIN.sub(r'\1', text)
+
+
+def _one_request(method, url, **kwargs):
+    """
+    One request over a new _NetrcFreeSession, as requests.request makes it over a new plain session.
+
+    Parameters
+    ----------
+    method : str
+        The HTTP method.
+    url : str
+        The URL.
+    **kwargs
+        The arguments of requests.Session.request.
+
+    Returns
+    -------
+    requests.Response
+        The answer.
+
+    Examples
+    --------
+    >>> _one_request('GET', 'https://ersorbits.insar.dev/ERS2/no_orbit.csv', timeout=(10, 30))
+    """
+    with _NetrcFreeSession() as session:
+        return session.request(method, url, **kwargs)
+
+
+def http_get(url, **kwargs):
+    """
+    requests.get without the netrc lookup (_NetrcFreeSession).
+
+    Parameters
+    ----------
+    url : str
+        The URL.
+    **kwargs
+        The arguments of requests.get.
+
+    Returns
+    -------
+    requests.Response
+        The answer.
+
+    Examples
+    --------
+    >>> http_get('https://ersorbits.insar.dev/ERS2/no_orbit.csv', timeout=(10, 30))
+    """
+    return _one_request('GET', url, **kwargs)
+
+
+def http_head(url, **kwargs):
+    """
+    requests.head without the netrc lookup (_NetrcFreeSession); redirects are followed only on request, as there.
+
+    Parameters
+    ----------
+    url : str
+        The URL.
+    **kwargs
+        The arguments of requests.head.
+
+    Returns
+    -------
+    requests.Response
+        The answer.
+
+    Examples
+    --------
+    >>> http_head('https://ersorbits.insar.dev/ERS2/no_orbit.csv', timeout=(10, 30))
+    """
+    kwargs.setdefault('allow_redirects', False)
+    return _one_request('HEAD', url, **kwargs)
+
+
+def http_post(url, **kwargs):
+    """
+    requests.post without the netrc lookup (_NetrcFreeSession).
+
+    Parameters
+    ----------
+    url : str
+        The URL.
+    **kwargs
+        The arguments of requests.post.
+
+    Returns
+    -------
+    requests.Response
+        The answer.
+
+    Examples
+    --------
+    >>> http_post('https://example.invalid/search', data={'output': 'geojson'}, timeout=(10, 30))
+    """
+    return _one_request('POST', url, **kwargs)
+
+
+def _session_view(session, **attributes):
+    """
+    A session of the same class that shares the headers, the cookies and the connections of another one.
+
+    Parameters
+    ----------
+    session : requests.Session
+        The session, not changed.
+    **attributes
+        The attributes that differ in the new session.
+
+    Returns
+    -------
+    requests.Session
+
+    Examples
+    --------
+    >>> _session_view(_NetrcFreeSession(), trust_env=False).trust_env
+    False
+    """
+    view = object.__new__(type(session))
+    vars(view).update(vars(session))
+    vars(view).update(attributes)
+    return view
+
+
+def session_get(session):
+    """
+    The get of a session the caller gives, which sends the session's own login and never one of ~/.netrc.
+
+    requests looks up ~/.netrc in two places: for a request without an auth, and in rebuild_auth for the host of every
+    redirect, whatever the session's auth. The first gets the auth of the session or none (_NoAuth); the redirects keep the
+    rule of the session's class for its own Authorization header, run without the lookup (trust_env off for this step
+    only, so the environment's proxies and CA bundle still apply). The caller's session is not changed.
+
+    Parameters
+    ----------
+    session : requests.Session
+        The session.
+
+    Returns
+    -------
+    callable
+        The get method.
+
+    Examples
+    --------
+    >>> session_get(_NetrcFreeSession())
+    """
+    if isinstance(session, _NetrcFreeSession) or not isinstance(session, requests.Session):
+        return session.get
+    return _session_view(session, auth=session.auth or _NoAuth(),
+                         rebuild_auth=_session_view(session, trust_env=False).rebuild_auth).get
+
+
+def refuse_password(session):
+    """
+    Raise for a session that sends a user name and password (basic or digest auth): they never go to a cache proxy. A
+    session with a token (Authorization: Bearer) or with no login passes.
+
+    Parameters
+    ----------
+    session : requests.Session
+        The session the caller gives.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        The session sends a user name and password.
+
+    Examples
+    --------
+    >>> refuse_password(_NetrcFreeSession())
+    """
+    auth = getattr(session, 'auth', None)
+    header = (getattr(session, 'headers', None) or {}).get('Authorization', '')
+    if isinstance(header, bytes):
+        header = header.decode('latin-1')
+    if (isinstance(auth, (tuple, list, requests.auth.HTTPBasicAuth, requests.auth.HTTPDigestAuth))
+            or header.lower().startswith(('basic', 'digest'))):
+        raise ValueError('the session sends a user name and password, which are never sent to a cache proxy: give the '
+                         'account to the constructor for the direct download.')
+
 
 class HTTPRangeReader(io.RawIOBase):
     """
@@ -25,21 +315,35 @@ class HTTPRangeReader(io.RawIOBase):
     Every range is read by resumed() into the caller's buffer, one network read at a time, and cut when the
     transfer stays slower than min_rate; a range that fails so, or in any other way a retry can change (final()),
     keeps the bytes it brought and asks for the bytes it does not have yet on a new connection; retries counts only
-    the attempts that brought no byte (attempts without a byte).
+    the attempts that brought no byte (attempts without a byte). The first request (HEAD, the size and the name of the
+    file) is repeated in the same way: up to retries attempts, timeout_second seconds apart, and a failure that a retry
+    cannot change raises at once.
     """
     def __init__(self, url: str, max_retries=3, backoff=0.5, retries: int = 30, timeout_second: float = 3,
                  timeout=(10, 300), min_rate='100KB', min_rate_window: float = 60):
+        import time
         # no bar of its own: the caller sets one (unzip), and close() closes it
         self.bar = None
         self.url = url
         self.retries, self.timeout_second, self.timeout = retries, timeout_second, timeout
         self.min_rate, self.min_rate_window = min_rate, min_rate_window
         # a negative retries raises before any request
-        attempts(retries)
+        n, empty = attempts(retries), 0
         # fetch total size once
-        head = send(requests.head, url, allow_redirects=True, timeout=timeout)
+        while True:
+            try:
+                head = send(http_head, url, allow_redirects=True, timeout=timeout)
+                break
+            except Exception as e:
+                empty += 1
+                stop = final(e)
+                if stop or empty >= n:
+                    print(f'ERROR: size request attempt {empty}/{n} failed{" (not retried)" if stop else ""} '
+                          f'for {_shown(url)}: {returned(e) or e}')
+                    raise
+                time.sleep(timeout_second)
         self.total_size = int(head.headers.get("Content-Length", 0))
-        # the read limit: no range reaches at or past it (unzip sets it to the end of a member's part of the archive)
+        # the read limit: no range reaches at or past it (unzip sets it to the end of a run of members)
         self.limit = self.total_size
         # the file name the server gives (Content-Disposition), else the last part of the URL
         self.name = os.path.basename(url)
@@ -50,7 +354,7 @@ class HTTPRangeReader(io.RawIOBase):
         self.pos = 0
 
         # set up session + retries
-        self.session = requests.Session()
+        self.session = _NetrcFreeSession()
         retry = Retry(
             total=max_retries,
             backoff_factor=backoff,
@@ -125,8 +429,10 @@ def unzip(url: str, target_dir: str|None = None, pattern: str|None = None, buffe
     (utils_files.write_atomic): an interrupted unzip keeps the members it completed and leaves no partial member.
     Works well with large files on Zenodo not hummering the server.
 
-    The members are read in blocks of at most buffer_size bytes (64 MiB), each within the member's own part of the
-    archive (from its header to the next header or the central directory), and written one block at a time.
+    The members are read in blocks of at most buffer_size bytes (64 MiB) and written one block at a time. A member's part
+    of the archive is from its header to the next header or the central directory; the selected members to extract whose
+    parts follow each other (the directory entries between them included) are one run, read block after block, so that
+    many small members come with one request, and no block reaches past the end of the run.
     The bar counts the selected members (already-extracted ones at once) and is named by the archive's file name.
 
     A range slower than min_rate (bytes per second over min_rate_window seconds, a size string such as '100KB' or
@@ -166,7 +472,7 @@ def unzip(url: str, target_dir: str|None = None, pattern: str|None = None, buffe
             # the members that do not match are skipped before any byte of them is read
             members = [info for info in members if fnmatchcase(info.filename, pattern)]
             if not members:
-                raise ValueError(f"unzip: no member of {url} matches {pattern!r}")
+                raise ValueError(f"unzip: no member of {_shown(url)} matches {pattern!r}")
 
         # the part of the archive of a member: from its header to the next header of any entry (directories and
         # __MACOSX/ included), else to the central directory
@@ -177,36 +483,48 @@ def unzip(url: str, target_dir: str|None = None, pattern: str|None = None, buffe
             i = bisect_right(offsets, info.header_offset)
             return offsets[i] if i < len(offsets) else zf.start_dir
 
-        files = [info for info in members if not (info.is_dir() or info.filename.endswith("/"))]
         # the bar of the selected members; the reads of the zip directory above are not counted
-        raw.bar = tqdm(total=sum(part_end(info) - info.header_offset for info in files),
+        raw.bar = tqdm(total=sum(part_end(info) - info.header_offset for info in members),
                        unit="B", unit_scale=True, unit_divisor=1024, desc=raw.name)
 
-        for info in members:
+        # in the order of the archive, the end of the run of every member to read, by the start of its part: a run is
+        # followed from its last member back, and a directory entry belongs to the run that follows it
+        members.sort(key=lambda info: info.header_offset)
+        run_ends = {}
+        for info in reversed(members):
+            start, end = info.header_offset, part_end(info)
             out_path = os.path.join(target_dir, info.filename)
+            if info.is_dir():
+                if end in run_ends:
+                    run_ends[start] = run_ends[end]
+            elif not (os.path.exists(out_path) and os.path.getsize(out_path) == info.file_size):
+                run_ends[start] = run_ends.get(end, end)
 
+        # the end of the run being read
+        reading = 0
+        for info in members:
+            start = info.header_offset
+            out_path = os.path.join(target_dir, info.filename)
             # create empty directories listed in zip
-            if info.is_dir() or info.filename.endswith("/"):
+            if info.is_dir():
                 os.makedirs(out_path, exist_ok=True)
-                continue
-
-            end = part_end(info)
-            # skip if already extracted and complete, counting its part at once
-            if os.path.exists(out_path) and os.path.getsize(out_path) == info.file_size:
-                raw.bar.update(end - info.header_offset)
+            # a directory, or a member already extracted and complete: its part is counted at once, or, for a directory
+            # inside the run, as the run is read
+            if info.is_dir() or start not in run_ends:
+                if start >= reading:
+                    raw.bar.update(part_end(info) - start)
                 continue
 
             # extract creating non-empty unlisted directories for all files
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
-            # no range reaches into another member: the member's blocks are min(buffer_size, rest of its part)
-            raw.limit = end
+            # no range reaches past the run: its blocks are min(buffer_size, rest of the run)
+            raw.limit = reading = run_ends[start]
             with zf.open(info) as src:
                 def write(tmp):
                     # one block at a time
                     with open(tmp, "wb") as dst:
                         shutil.copyfileobj(src, dst, length=buffer_size)
                 write_atomic(out_path, write)
-            raw.limit = raw.total_size
 
 class NotFound(Exception):
     """A resource that does not exist, as the server states or as the delivered product shows (an archive without
@@ -383,7 +701,7 @@ def http_error(response, what):
     """
     text = reply(response)
     response.close()
-    error = requests.HTTPError(f'{what}: {text}', response=response)
+    error = requests.HTTPError(f'{_shown(what)}: {text}', response=response)
     error.reply = text
     return error
 
@@ -396,7 +714,7 @@ def raise_for_status(response, what):
 
 def send(method, url, *args, what=None, check=True, **kwargs):
     """
-    method(url, *args, **kwargs), such as requests.get or session.head, with a failed answer raised as the
+    method(url, *args, **kwargs), such as http_get or session.head, with a failed answer raised as the
     message '<what>: <reply>' (what: the URL by default), where reply is the message the server or proxy returned
     (reply()), such as 'https://s1-cache-cdse.insar.dev/<uuid>: CDSE error: 404 Not Found ...': an HTTP error
     status (400 to 599) raises requests.HTTPError with the response, closed (check=False returns the response
@@ -410,7 +728,7 @@ def send(method, url, *args, what=None, check=True, **kwargs):
         line = answer(e)
         if line is None:
             raise
-        raise ProxyStatusError(f'{what or url}: {line}', status_line=line) from None
+        raise ProxyStatusError(f'{_shown(what or url)}: {line}', status_line=line) from None
     if check:
         raise_for_status(response, what or url)
     return response
@@ -465,7 +783,7 @@ def _session():
     import threading
     key = (os.getpid(), threading.get_ident())
     if key not in _sessions:
-        _sessions[key] = requests.Session()
+        _sessions[key] = _NetrcFreeSession()
     return _sessions[key]
 
 
@@ -679,7 +997,7 @@ def range_served(response, first, last, what):
     >>> range_served(response, 1024, 2047, url)
     1024
     """
-    import re
+    what = _shown(what)
     length = last - first + 1
     if response.status_code == 206:
         value = response.headers.get('Content-Range')
@@ -1112,6 +1430,7 @@ def resumed(what, total, request, retries: int = 30, timeout_second: float = 3, 
     import zlib
 
     n = attempts(retries)
+    what = _shown(what)
     if isinstance(min_rate, str):
         from dask.utils import parse_bytes
         min_rate = parse_bytes(min_rate)
@@ -1333,7 +1652,7 @@ def fetch(url: str, session=None, headers=None, magic=None, retries: int = 30, t
     def payload(data):
         if magic is not None and not bytes(data[:8]).startswith(tuple(magic)):
             if 'text/html' in content_type[0].lower():
-                raise NotFound(f'HTML page instead of the expected payload: {url}')
+                raise NotFound(f'HTML page instead of the expected payload: {_shown(url)}')
             raise IOError(f'unexpected payload {bytes(data[:8])!r}')
 
     def opened(ask):
@@ -1342,7 +1661,7 @@ def fetch(url: str, session=None, headers=None, magic=None, retries: int = 30, t
         if response.status_code in (404, 410):
             text = reply(response)
             response.close()
-            raise NotFound(f'{url}: {text}')
+            raise NotFound(f'{_shown(url)}: {text}')
         raise_for_status(response, url)
         return response
 
@@ -1372,7 +1691,7 @@ def fetch(url: str, session=None, headers=None, magic=None, retries: int = 30, t
                             return r, length, 0
                         if done and r.status_code == 206:
                             return r, range_served(r, done, length - 1, url)
-                        raise IOError(f'{url}: HTTP {r.status_code} with Content-Length '
+                        raise IOError(f'{_shown(url)}: HTTP {r.status_code} with Content-Length '
                                       f'{r.headers.get("Content-Length")} for the {length} bytes from byte {done}')
                     except BaseException:
                         r.close()
@@ -1399,7 +1718,7 @@ def fetch(url: str, session=None, headers=None, magic=None, retries: int = 30, t
             stop = final(e)
             if debug or stop or spent == n:
                 print(f'ERROR: download attempt {spent}/{n} failed{" (not retried)" if stop else ""} '
-                      f'for {url}: {returned(e) or e}')
+                      f'for {_shown(url)}: {returned(e) or e}')
             if stop or spent == n:
                 raise
             time.sleep(timeout_second)
@@ -1460,7 +1779,6 @@ def _listing(url, body):
     [('x.shp', 'http://host/data/x.shp')]
     """
     import html
-    import re
     from urllib.parse import urljoin, urlsplit, unquote
 
     base = urlsplit(url)
@@ -1488,7 +1806,7 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
 
     Nothing is requested when the call's data is stored: the file dst for a URL, any file of dst that matches the
     pattern for a template. The files of a call are written as their bodies arrive (iter_body), so that the memory used
-    is one network read whatever the size of a file, under their temporary names <file>.tmp, and renamed together once
+    is one network read whatever the size of a file, under their temporary names, and renamed together once
     every one is complete: one stored file means the whole set (when stored files and temporary files of the set are
     found together, the renames were interrupted and are completed with no request), and a call over downloaded data
     runs offline.
@@ -1496,10 +1814,11 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
     A failed attempt keeps the bytes it wrote, and the next attempt continues the temporary file: a request for the
     rest of the file from the size of its temporary file ('Range: bytes=<size>-'), so that a file already complete
     costs one request and no body, and a partial one its missing bytes only; a server that does not answer the range
-    restarts that file from its first byte. The temporary files of a pattern are also kept when the call fails, and
-    the next call continues them. The temporary file of a URL is removed when the call fails, and one found at the
-    start of a call (left by a call that was stopped) is removed before the first request: a URL continues only the
-    bytes of the earlier attempts of the same call.
+    restarts that file from its first byte. The temporary files of a pattern, <file>.tmp, are also kept when the call
+    fails, and the next call continues them. A URL continues only the bytes of the earlier attempts of the same call: its
+    temporary file has a name of its own per call (utils_files.temporary_name), so that two calls for one file, also in two
+    processes, never mix their bytes; it is removed when the call fails, and one left by a process that was killed is
+    removed by a later process.
 
     Every failure that a retry can change, also a transfer slower than min_rate, repeats the request (the folder
     listing, or the rest of one file) on a new connection; an attempt that grew the temporary file is not counted, so
@@ -1542,6 +1861,7 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
     import requests
     from fnmatch import fnmatchcase
     from tqdm.auto import tqdm
+    from .utils_files import temporary_name, writer
 
     folder_url, pattern = url.split('?', 1)[0].rsplit('/', 1)
     template = any(c in pattern for c in '*[')
@@ -1552,8 +1872,9 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
         missing = [(url, dst)]
     else:
         # a stored file of the set means the whole set: the files appear together, renamed once all are complete; its
-        # temporary files found beside it are complete files whose renames were interrupted
-        names = os.listdir(dst) if os.path.isdir(dst) else []
+        # temporary files found beside it are complete files whose renames were interrupted (not the temporary files of
+        # one writer: a URL's download into the same folder)
+        names = [f for f in os.listdir(dst) if writer(f) is None] if os.path.isdir(dst) else []
         if any(fnmatchcase(f, pattern) for f in names if not f.endswith('.tmp')):
             for f in names:
                 if f.endswith('.tmp') and fnmatchcase(f[:-len('.tmp')], pattern):
@@ -1568,6 +1889,9 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
             raise ValueError(f'download: no file of {folder_url}/ matches {pattern!r}')
     for folder in {os.path.dirname(f) for _, f in missing} - {''}:
         os.makedirs(folder, exist_ok=True)
+    # a pattern's temporary files are continued by the next call, a URL's is this call's own
+    missing = [(u, f, f + '.tmp' if template else temporary_name(f)) for u, f in missing]
+
     def content_range(resp):
         # (first byte, total size) of a Content-Range 'bytes a-b/total' or 'bytes */total'; None for a missing part
         value = resp.headers.get('content-range', '').replace('bytes', '').strip()
@@ -1576,12 +1900,7 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
         return (int(first) if first.isdigit() else None, int(total) if total.isdigit() else None)
 
     n = attempts(retries)
-    for u, f in missing:
-        tmp = f + '.tmp'
-        if not template and os.path.exists(tmp):
-            # a URL continues only the bytes of the earlier attempts of this call: a temporary file found at its start
-            # (left by a call that was stopped) is removed, as the first attempt would overwrite it
-            os.remove(tmp)
+    for u, f, tmp in missing:
         # the attempts without a byte (the temporary file did not grow), and the size of the file when known
         empty, expected = 0, None
         try:
@@ -1590,13 +1909,13 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
                 have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
                 try:
                     headers = {'Range': f'bytes={have}-'} if have else None
-                    with send(requests.get, u, headers=headers, stream=True, timeout=timeout, check=False) as resp:
+                    with send(http_get, u, headers=headers, stream=True, timeout=timeout, check=False) as resp:
                         length = int(resp.headers.get('content-length', -1))
                         first, total = content_range(resp)
                         if have and resp.status_code == 416 and total is None:
                             # a 416 without the size of the file (as Apache answers it): the size from the answer
                             # for the last byte of the temporary file
-                            with send(requests.get, u, headers={'Range': f'bytes={have - 1}-'}, stream=True,
+                            with send(http_get, u, headers={'Range': f'bytes={have - 1}-'}, stream=True,
                                       timeout=timeout, check=False) as last:
                                 total = content_range(last)[1] if last.status_code == 206 else None
                         # the temporary file is the whole file: nothing after its last byte, or a range ignored by
@@ -1608,7 +1927,7 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
                         # answered from another byte): removed, the next attempt downloads the file from its first byte
                         if have and (resp.status_code == 416 or (resp.status_code == 206 and first != have)):
                             os.remove(tmp)
-                            raise IOError(f'{u}: the answer to the range from byte {have} is {resp.status_code} '
+                            raise IOError(f'{_shown(u)}: the answer to the range from byte {have} is {resp.status_code} '
                                           f'{resp.headers.get("content-range")}')
                         raise_for_status(resp, u)
                         done = have if resp.status_code == 206 else 0
@@ -1627,7 +1946,7 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
                     if kept <= have:
                         empty += 1
                     of = f' of {expected}' if expected is not None else ''
-                    print(f'ERROR: download of {u} attempt failed ({kept}{of} bytes kept, {empty}/{n} attempts without '
+                    print(f'ERROR: download of {_shown(u)} attempt failed ({kept}{of} bytes kept, {empty}/{n} attempts without '
                           f'a byte){" (not retried)" if stop else ""}: {returned(e) or e}')
                     if stop or empty >= n:
                         raise
@@ -1638,5 +1957,5 @@ def download(url: str, dst: str, retries: int = 30, timeout_second: float = 3, t
                 os.remove(tmp)
             raise
     # every file of the call is complete: the set appears at once
-    for _, f in missing:
-        os.replace(f + '.tmp', f)
+    for _, f, tmp in missing:
+        os.replace(tmp, f)

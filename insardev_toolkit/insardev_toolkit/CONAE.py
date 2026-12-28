@@ -26,6 +26,8 @@ _LINE_MARGIN = 512
 _FTP_HOST = 'ftp01.uss.saocom.conae.gov.ar'
 _TIMEOUT = 60
 _BLOCK = 1 << 18
+# the scenes downloaded or stored at the same time
+_JOBS = 3
 
 
 class _RemoteFile:
@@ -134,6 +136,9 @@ class CONAE:
     """
     SAOCOM-1 scenes of CONAE, the Argentine space agency.
 
+    The username and password are the temporary FTP access of CONAE's delivery emails; the login of CONAE's catalogue is
+    not used and does not work there.
+
     Examples
     --------
     >>> from insardev_toolkit import CONAE
@@ -214,7 +219,7 @@ class CONAE:
         found = gpd.GeoDataFrame(rows, columns=columns, geometry='geometry', crs='EPSG:4326')
         return found.sort_values(['startTime', 'productionTime'], ignore_index=True)
 
-    def download(self, basedir, scenes, polarization=None, bbox=None, n_jobs=3, skip_exist=True, retries=30, timeout_second=3):
+    def download(self, basedir, scenes, polarization=None, bbox=None, n_jobs=_JOBS, skip_exist=True, retries=30, timeout_second=3):
         """
         Download delivered SAOCOM-1 products from CONAE's FTP server, whole or only the part of a bbox.
 
@@ -469,13 +474,32 @@ class CONAE:
                     stop.set()
                     pool.shutdown(cancel_futures=True)
                     raise
-            for folder in {self._targets(product, datadir, ())[0] for product in chosen}:
-                if os.path.isdir(folder) and not os.listdir(folder):
-                    os.rmdir(folder)
+            self._remove_empty(chosen, datadir)
         if failed:
             raise RuntimeError(f'{len(failed)} of {len(scenes)} products are not stored, call again for them: '
                                + '; '.join(f'{scene}: {error}' for scene, error in failed.items()))
         return pd.DataFrame.from_records(records, columns=self._COLUMNS)
+
+    @classmethod
+    def _remove_empty(cls, products, datadir):
+        """
+        Remove the folders of the products in datadir that hold nothing. Scenes of several dates share one folder, so it is
+        called when no scene is being stored.
+
+        Parameters
+        ----------
+        products : list of dict
+            The products (utils_saocom.parse_xemt).
+        datadir : str
+            The folder of the stored scenes.
+
+        Examples
+        --------
+        >>> CONAE._remove_empty(products, 'data')
+        """
+        for folder in {cls._targets(product, datadir, ())[0] for product in products}:
+            if os.path.isdir(folder) and not os.listdir(folder):
+                os.rmdir(folder)
 
     @staticmethod
     def _is_scene(name):
@@ -703,7 +727,7 @@ class CONAE:
             if stop.is_set():
                 raise InterruptedError('stopped')
 
-    def safeload(self, saocomdir, datadir, scenes=None, bbox=None, skip_errors=False, skip_exist=True):
+    def safeload(self, saocomdir, datadir, scenes=None, bbox=None, skip_errors=False, skip_exist=True, n_jobs=None):
         """
         Store the downloaded SAOCOM-1 L1A stripmap products of a folder in the InSARdev layout, cropped to a bbox.
 
@@ -738,11 +762,16 @@ class CONAE:
             height from -500 to 9000 m are stored, with a margin, and all range samples. A product that holds less than
             512 lines or range samples of the bbox is not stored. None (default): the whole image.
         skip_errors : bool, optional
-            If False (default), raise on a product that cannot be stored (a missing or damaged file, an unsupported mode).
-            If True, print a warning and continue with the next one. An empty file always raises.
+            If False (default), raise on a product that cannot be stored (a missing or damaged file, an unsupported mode);
+            the scenes being stored at that moment are completed first. If True, print a warning and continue with the next
+            one. An empty file always raises.
         skip_exist : bool, optional
             Skip the scenes whose files all exist in ``datadir``, whatever their crop. Default True. False writes them
             again, as is needed for another bbox or for a product with a more precise orbit.
+        n_jobs : int, optional
+            The scenes of a folder stored at the same time, in threads: each holds one block of lines in memory. Negative
+            values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises ValueError. None (default): as many as
+            download takes, 3. The products of an address are always stored one after another.
 
         Returns
         -------
@@ -763,13 +792,15 @@ class CONAE:
         """
         import zipfile
         import zlib
+        from concurrent.futures import ThreadPoolExecutor
+        from functools import partial
         import pandas as pd
         from . import utils_saocom
         from .ASF import ASF
-        from .HTTP import NotFound
+        from .HTTP import NotFound, joblib_jobs
         from .utils_files import EmptyFileError, exists
 
-        records, products = [], []
+        records, products, n_jobs = [], [], joblib_jobs(_JOBS if n_jobs is None else n_jobs)
 
         def failed(scene, error, **fields):
             if not skip_errors or isinstance(error, EmptyFileError):
@@ -798,15 +829,25 @@ class CONAE:
             product.update(zip=files['.zip'], xemt=xemt)
             products.append(product)
 
-        for best in self._chosen(products, records):
+        chosen = self._chosen(products, records)
+        with ThreadPoolExecutor(max(1, min(n_jobs, len(chosen)))) as pool:
             try:
-                records.append((self._fetched if web else self._store)(best, datadir, bbox, skip_exist))
-            except utils_saocom.SmallCropError as e:
-                print(f"WARNING: {best['id']} is not stored: {e}.")
-                records.append(self._record(best, 'outside bbox'))
-            except (ValueError, OSError, zipfile.BadZipFile, zlib.error, NotFound) as e:
-                row = self._record(best, '')
-                failed(row.pop('scene'), e, **{k: v for k, v in row.items() if k != 'status'})
+                # the scenes of a folder are stored in the pool, those of an address here; the rows and the messages follow
+                # the order of the products
+                stores = [partial(self._fetched, best, datadir, bbox, skip_exist) if web else
+                          pool.submit(self._store, best, datadir, bbox, skip_exist).result for best in chosen]
+                for best, store in zip(chosen, stores):
+                    try:
+                        records.append(store())
+                    except utils_saocom.SmallCropError as e:
+                        print(f"WARNING: {best['id']} is not stored: {e}.")
+                        records.append(self._record(best, 'outside bbox'))
+                    except (ValueError, OSError, zipfile.BadZipFile, zlib.error, NotFound) as e:
+                        row = self._record(best, '')
+                        failed(row.pop('scene'), e, **{k: v for k, v in row.items() if k != 'status'})
+            finally:
+                pool.shutdown(cancel_futures=True)
+                self._remove_empty(chosen, datadir)
         return pd.DataFrame.from_records(records, columns=self._COLUMNS)
 
     @classmethod
@@ -1042,6 +1083,8 @@ class CONAE:
         same lines. When a polarization fails, the files written before it stay: each is complete, and the next call writes
         the scene again.
 
+        The folder of the scene stays, even with nothing in it: the callers remove it (_remove_empty).
+
         polarization: the list of those to store, None for all. remote: the _RemoteFile of a product ZIP on the server;
         only the parts of the images that the crop needs are read from it.
 
@@ -1084,21 +1127,15 @@ class CONAE:
                 layers = bbox_layers(raster, bbox)
                 check_extent(layers, (0, raster['lines'], 0, raster['pixels']), _MIN_CROP_PIXELS)
                 rows = crop_window(layers, raster['lines'], _LINE_BLOCK, _LINE_MARGIN)
-            created = not os.path.isdir(folder)
             os.makedirs(folder, exist_ok=True)
-            try:
-                for p, member in members.items():
-                    source = None
-                    if remote is not None:
-                        source = CropImage(remote.member(reader, member), member, rasters[p],
-                                           rows or (0, raster['lines']), folder, lambda n: remote.progress(0, n),
-                                           None if layers is None else lambda first, end: check_extent(
-                                               layers, (first, end, 0, raster['pixels']), _MIN_CROP_PIXELS))
-                    write_slc(archive, member, rasters[p], targets[p],
-                              {'xemt': product['xemt'], 'annotation': annotations[p], 'config': archive.read(config)},
-                              {'product': product['id'], 'orbit': product['orbit']}, rows, layers, _MIN_CROP_PIXELS, source)
-            finally:
-                # the folder of a remote scene can be in use by another thread
-                if created and remote is None and not os.listdir(folder):
-                    os.rmdir(folder)
+            for p, member in members.items():
+                source = None
+                if remote is not None:
+                    source = CropImage(remote.member(reader, member), member, rasters[p],
+                                       rows or (0, raster['lines']), folder, lambda n: remote.progress(0, n),
+                                       None if layers is None else lambda first, end: check_extent(
+                                           layers, (first, end, 0, raster['pixels']), _MIN_CROP_PIXELS))
+                write_slc(archive, member, rasters[p], targets[p],
+                          {'xemt': product['xemt'], 'annotation': annotations[p], 'config': archive.read(config)},
+                          {'product': product['id'], 'orbit': product['orbit']}, rows, layers, _MIN_CROP_PIXELS, source)
         return cls._record(product, 'created', list(members), folder)

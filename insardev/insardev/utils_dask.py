@@ -28,6 +28,17 @@ from dask._task_spec import Task as _Task
 import weakref as _weakref
 
 
+def keep_after(value, *deps):
+    """
+    Return `value`, having waited for `deps`: a task that makes the graph run `deps` first, although `value` does not
+    need them. It orders two stages, and it runs a task whose result nobody reads (a printed report).
+
+    >>> keep_after('value', 'a report')
+    'value'
+    """
+    return value
+
+
 def get_dask_chunk_size_mb() -> float:
     """
     Get the Dask chunk size in MiB from the 'array.chunk-size' configuration.
@@ -617,6 +628,111 @@ def wait_known(persisted):
     return futures
 
 
+def results_in_order(tasks):
+    """
+    Compute delayed tasks as parts of one graph and yield their results in the order of the tasks.
+
+    AT MOST TWO TASKS PER WORKER THREAD are submitted and not yet yielded: the threads stay busy while the caller writes a
+    result, and the results that wait for the caller stay bounded however slow it is.
+
+    A STEP THAT SEVERAL TASKS SHARE IS COMPUTED ONCE. The scheduler forgets a step when no submitted task needs it, and a task
+    submitted later would compute it again. So the first task that needs such a step keeps it, and it is released after the
+    last one that reads it. Of a chain of shared steps only the ones are kept that feed a step fewer tasks need: the others
+    are never read again. A data block that a fit of the whole burst reads feeds its own task too: it is kept until then.
+
+    Parameters
+    ----------
+    tasks : list of dask.delayed.Delayed
+        The tasks. Their shared steps have the same keys.
+
+    Yields
+    ------
+    object
+        The result of each task.
+
+    Examples
+    --------
+    >>> for table in results_in_order([dask.delayed(reduce)(block) for block in blocks]):
+    ...     write(table)
+    """
+    from collections import Counter, deque
+    from dask._task_spec import DataNode, convert_legacy_graph
+    from dask.delayed import Delayed
+    from dask.highlevelgraph import HighLevelGraph
+    from distributed import Future, get_client
+
+    try:
+        limit = 2 * max(sum(get_client().nthreads().values()), 1)
+    except ValueError:
+        limit = 2
+
+    # ready: the persisted blocks of the inputs ({key: Future}) and, below, the kept shared steps
+    whole = HighLevelGraph.merge(*[task.__dask_graph__() for task in tasks]).to_dict()
+    ready = {k: v for k, v in whole.items() if isinstance(v, Future)}
+    graph = convert_legacy_graph(whole)
+    del whole
+
+    def part(key):
+        # the graph of one task down to the steps that are ready; a persisted block can be named by its key only, without
+        # its Future in the graph (see hold_persisted): the scheduler has it
+        out, stack = {}, [key]
+        while stack:
+            k = stack.pop()
+            if k in out:
+                continue
+            if k in ready:
+                out[k] = ready[k]
+            elif k in graph:
+                out[k] = graph[k]
+                stack.extend(graph[k].dependencies)
+        return out
+
+    users = Counter(k for task in tasks for k in part(task.key))
+    # the steps to keep: over the whole graph, as the step fewer tasks need can be in a later task only
+    again = {d for k in users if k not in ready for d in graph[k].dependencies if d not in ready and users[d] > users[k]}
+
+    def reads(key):
+        # the kept steps that the task of `key` reads itself, not through another kept step
+        out, seen, stack = set(), set(), [key]
+        while stack:
+            k = stack.pop()
+            if k in seen or k not in users or k in ready:
+                continue
+            seen.add(k)
+            if k in again:
+                out.add(k)
+            else:
+                stack.extend(graph[k].dependencies)
+        return out
+
+    last = {k: n for n, task in enumerate(tasks) for k in reads(task.key)}
+    kept, waiting = [], deque()
+
+    def result():
+        n, done = waiting.popleft()
+        value = done.compute()
+        for k in [k for k in kept if last.get(k, 0) <= n]:
+            kept.remove(k)
+            del ready[k]
+        return value
+
+    for n, task in enumerate(tasks):
+        if len(waiting) == limit:
+            yield result()
+        dsk = part(task.key)
+        shared = [k for k in dsk if k in again and k not in ready]
+        done, *steps = dask.persist(Delayed(task.key, dsk), *[Delayed(k, dsk) for k in shared], optimize_graph=False)
+        # the next graphs name these steps by key only: the scheduler must have them
+        wait_known(steps)
+        for k, step in zip(shared, steps):
+            value = step.dask[k]
+            ready[k] = value if isinstance(value, Future) else DataNode(k, value)
+            kept.append(k)
+        waiting.append((n, done))
+    while waiting:
+        yield result()
+
+
 _RESTART_SETTING = 'distributed.deploy.lost-worker-timeout'
 # Client -> (monotonic end of its last restart, workers registered before it). Weak: a closed Client drops out.
 _restart_last = _weakref.WeakKeyDictionary()
@@ -866,6 +982,86 @@ def overlap_check(result, source, name, window, halo):
     raise ValueError(
         f'{name}(): window {tuple(int(v) for v in window)} px needs a halo of {tuple(int(v) for v in halo)} px, '
         f'larger than the smallest input chunk of {smallest} px: give the input blocks of at least {max(int(v) for v in halo)} px')
+
+
+def window_blocks(arr, spans, rows, cols):
+    """
+    The stored blocks of a dask array that a window crosses, as the inputs of ONE task that joins them with join_blocks().
+
+    The task depends on the blocks by their keys in the array's own graph, so tasks that read the same block share it: the
+    array is not optimised, renamed or rechunked, and its upstream runs once in a compute.
+
+    Parameters
+    ----------
+    arr : dask.array.Array
+        A (stack, y, x) or (y, x) array.
+    spans : list
+        The (start, stop) of the window along the stack axis, one per task; [None] for a (y, x) array.
+    rows, cols : tuple
+        The (start, stop) of the window along y and x.
+
+    Returns
+    -------
+    list of (refs, plan)
+        Per span the references of the blocks, and the plan join_blocks() takes: the window's shape and dtype, and per block
+        its slices in the block and in the window. An empty window has no blocks.
+
+    Examples
+    --------
+    >>> refs, plan = window_blocks(arr, [(0, 1)], (0, 100), (0, 200))[0]
+    >>> window, = join_blocks([plan], blocks)
+    """
+    import itertools
+    import numpy as np
+    from dask._task_spec import TaskRef
+    from .utils_xarray import _overlap
+
+    def crossed(edges, span):
+        lo, hi = span
+        if hi <= lo:
+            return []
+        return [(i, slice(a, z), slice(edges[i] + a - lo, edges[i] + z - lo)) for i, a, z in _overlap(edges, lo, hi)]
+
+    edges = [np.cumsum((0,) + tuple(c)).tolist() for c in arr.chunks]
+    yx = [crossed(edges[-2], rows), crossed(edges[-1], cols)]
+    out = []
+    for span in spans:
+        window = [rows, cols] if span is None else [span, rows, cols]
+        blocks = list(itertools.product(*(yx if span is None else [crossed(edges[0], span)] + yx)))
+        refs = [TaskRef((arr.name,) + tuple(i for i, _, _ in block)) for block in blocks]
+        pieces = tuple((tuple(src for _, src, _ in block), tuple(dst for _, _, dst in block)) for block in blocks)
+        out.append((refs, (tuple(max(hi - lo, 0) for lo, hi in window), arr.dtype, pieces)))
+    return out
+
+
+def join_blocks(plans, blocks):
+    """
+    The windows of window_blocks() as contiguous numpy arrays, inside a task. A whole block is itself, not a copy: read only.
+    The arrays have one memory layout for any chunking, and with it the rounding of the arithmetic on them.
+
+    Parameters
+    ----------
+    plans : list
+        The plans of the windows.
+    blocks : sequence of numpy.ndarray
+        The blocks of all windows, in the order of the plans.
+
+    Examples
+    --------
+    >>> first, second = join_blocks([plan1, plan2], blocks)
+    """
+    import numpy as np
+    blocks = iter(blocks)
+    out = []
+    for shape, dtype, pieces in plans:
+        if len(pieces) == 1:
+            out.append(np.ascontiguousarray(np.asarray(next(blocks))[pieces[0][0]]))
+            continue
+        window = np.empty(shape, dtype=dtype)
+        for src, dst in pieces:
+            window[dst] = np.asarray(next(blocks))[src]
+        out.append(window)
+    return out
 
 
 def union_check(chunks, who):

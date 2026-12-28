@@ -724,14 +724,16 @@ def reference_burst(xml_path: str, tiff_path: str, orbit_path: str) -> tuple:
     return prm_dict, orbit_df
 
 
-def satellite_slc(tiff_path: str) -> "xr.DataArray":
+def satellite_slc(tiff_path: str, lines: slice = slice(None), samples: slice = slice(None)) -> "xr.DataArray":
     """
-    Read Sentinel-1 burst SLC data as xarray DataArray.
+    Read a window of Sentinel-1 burst SLC data as xarray DataArray.
 
     Parameters
     ----------
     tiff_path : str
         Path to the burst measurement file: `<burst>.nc`, or the legacy `<burst>.tiff`.
+    lines, samples : slice, optional
+        The lines and samples of the file to read. Default is the whole burst.
 
     Returns
     -------
@@ -749,19 +751,33 @@ def satellite_slc(tiff_path: str) -> "xr.DataArray":
     >>> slc = satellite_slc('burst.nc')
     >>> print(slc.shape)  # (lines, samples)
     >>> print(slc.dtype)  # complex64
+    >>> print(satellite_slc('burst.nc', slice(256, 512), slice(0, 1000)).shape)  # (256, 1000)
     """
+    import numpy as np
     import xarray as xr
-    from insardev_toolkit.utils_S1 import read_slc
+    from insardev_toolkit.utils_S1 import SLC_ENCODING, is_nc, slc_shape, tiff_pairs, zigzag_decode
 
-    data = read_slc(tiff_path)
-    n_lines, n_samples = data.shape
+    if is_nc(tiff_path):
+        from insardev_toolkit.utils_files import h5open
+        import hdf5plugin  # noqa: F401  registers the Blosc2 filter
+        with h5open(tiff_path) as f:
+            ds = f['slc']
+            if ds.attrs.get('encoding') != SLC_ENCODING:
+                raise ValueError(f'ERROR: {tiff_path} is not a burst SLC file (encoding {ds.attrs.get("encoding")!r})')
+            pairs = zigzag_decode(ds[lines, samples])
+    else:
+        # a memory map of the file: only the window is read
+        pairs = tiff_pairs(tiff_path)[0][lines, samples]
+    data = np.ascontiguousarray(pairs, dtype=np.float32).view(np.complex64)[..., 0]
+    del pairs
+    n_lines, n_samples = slc_shape(tiff_path)
 
     return xr.DataArray(
         data,
         dims=['azimuth', 'range'],
         coords={
-            'azimuth': range(n_lines),
-            'range': range(n_samples)
+            'azimuth': range(n_lines)[lines],
+            'range': range(n_samples)[samples]
         },
         name='slc',
         attrs={'dtype': 'complex64', 'source': tiff_path}
@@ -801,9 +817,15 @@ def dc_polynomial(dc_estimate, xml_path: str) -> tuple:
     return [float(x) for x in text(name).split()[:3]], float(text('t0'))
 
 
-def deramped_burst(xml_path: str, tiff_path: str, orbit_path: str) -> tuple:
+def deramped_burst(xml_path: str, tiff_path: str, orbit_path: str, box: tuple | None = None,
+                   offsets: "PRM | None" = None) -> tuple:
     """
     Extract deramped burst SLC data without alignment shift or reramp.
+
+    With a box only the window of the burst that its pixels read is deramped and returned (utils_satellite.radar_window()).
+    The ramp is evaluated at the line and bin of the burst, so the window holds the values of the whole burst. The invalid
+    lines and columns (nonzero in at most 0.8 of their samples of the whole valid region) are NaN: their samples outside the
+    window are read for this count alone.
 
     Returns the deramped SLC (azimuth phase ramp removed) and the parameters
     needed to compute the reramp phase analytically at any coordinates.
@@ -817,6 +839,11 @@ def deramped_burst(xml_path: str, tiff_path: str, orbit_path: str) -> tuple:
         Path to burst GeoTIFF file
     orbit_path : str
         Path to the burst annotation holding its stored orbit (utils_eof.stored_orbit)
+    box : tuple, optional
+        The reference radar coordinates the output reads (utils_satellite.transform_radar_box()). Default is the whole
+        valid region.
+    offsets : PRM, optional
+        The alignment offsets of a repeat burst (PRM.fitoffset()), which move the box. Default is None (no offsets).
 
     Returns
     -------
@@ -825,30 +852,33 @@ def deramped_burst(xml_path: str, tiff_path: str, orbit_path: str) -> tuple:
     orbit_df : pd.DataFrame
         Orbit state vectors of the stored orbit
     slc_data : np.ndarray
-        Deramped SLC as complex64 array with shape (n_valid, num_rng_bins).
-        Values are raw DN (digital numbers) without any scaling.
+        Deramped SLC as complex64 array: the window, or (n_valid, num_rng_bins) without a box.
+        Values are raw DN (digital numbers) without any scaling, NaN in the invalid lines and columns.
     reramp_params : dict
         Parameters for analytical reramp phase computation:
-        fka, fnc, ks, dta, dts, ts0, tau0, lpb, k_start, n_valid; fka is the FM rate polynomial about its t0
+        fka, fnc, ks, dta, dts, ts0, tau0, lpb, k_start, n_valid, and line0, sample0, the valid line and the sample of
+        the first value of slc_data; fka is the FM rate polynomial about its t0
         (tau0), fnc the Doppler centroid polynomial the IPF used (dc_polynomial()) re-expanded about tau0.
+
+    Examples
+    --------
+    >>> prm_dict, orbit_df, slc, reramp_params = deramped_burst('burst.xml', 'burst.nc', 'burst.xml')
+    >>> print(deramped_burst('burst.xml', 'burst.nc', 'burst.xml', box=((100.5, 200.5), (0.0, 50.5)))[2].shape)  # (108, 55)
     """
     import numpy as np
     from scipy import constants
     import xml.etree.ElementTree as ET
     from datetime import datetime
+    from insardev_toolkit.utils_S1 import SLC_CHUNKS, slc_shape
+    from .utils_satellite import radar_window
 
     SOL = constants.speed_of_light
 
     # Get PRM parameters and orbit
     prm_dict, orbit_df = reference_burst(xml_path, tiff_path, orbit_path)
 
-    # Read SLC data
-    slc_da = satellite_slc(tiff_path)
-    data_complex = slc_da.values
-
     # Get valid line range
-    n_lines, n_cols = data_complex.shape
-    lpb = n_lines
+    lpb = slc_shape(tiff_path)[0]
     width = prm_dict['num_rng_bins']
 
     # Parse firstValidSample from XML for valid region
@@ -941,9 +971,15 @@ def deramped_burst(xml_path: str, tiff_path: str, orbit_path: str) -> tuple:
     vtot = np.sqrt(vx**2 + vy**2 + vz**2)
     ks = 2.0 * vtot * radar_freq * kpsi / SOL
 
+    # The window of the valid region to deramp
+    if box is None:
+        lines, samples = slice(0, n_valid), slice(0, width)
+    else:
+        lines, samples = radar_window(box, (n_valid, width), offsets)
+
     # Compute deramp phase and apply (chunked, memory-efficient)
     eta = (np.arange(lpb) - lpb / 2.0 + 0.5) * dta
-    jj = np.arange(width)
+    jj = np.arange(width)[samples]
     taus = ts0 + jj * dts - tau0
 
     ka = fka[0] + fka[1] * taus + fka[2] * taus**2
@@ -951,37 +987,38 @@ def deramped_burst(xml_path: str, tiff_path: str, orbit_path: str) -> tuple:
     fnct_arr = fnc[0] + fnc[1] * taus + fnc[2] * taus**2
     etaref = -fnct_arr / ka + fnc[0] / fka[0]
 
-    n_chunks = 32
-    chunk_size = (lpb + n_chunks - 1) // n_chunks
-    # Only the valid region is returned - as complex64 (raw DN values, no scaling). Each chunk is deramped as a
-    # whole, as before, and its valid lines go straight into the output: no full-burst deramped array and no copy
-    # of its valid region
-    slc_valid = np.empty((n_valid, width), dtype=np.complex64)
+    # The valid region in strips of lines, split at the chunk rows of the file and at the window. The whole lines of the window
+    # and, on the other lines, its columns alone are read: the nonzero counts of a line and of a column need all of its samples.
+    # The window's samples are deramped in blocks of lines straight into the output - as complex64 (raw DN values, no scaling)
+    slc_valid = np.empty((lines.stop - lines.start, len(jj)), dtype=np.complex64)
+    row_count = np.empty(len(slc_valid), dtype=np.int64)
+    col_count = np.zeros(len(jj), dtype=np.int64)
+    edges = sorted({0, lines.start, lines.stop, n_valid,
+                    *range(SLC_CHUNKS[0] - k_start % SLC_CHUNKS[0], n_valid, SLC_CHUNKS[0])})
+    for v0, v1 in zip(edges[:-1], edges[1:]):
+        inside = lines.start <= v0 < lines.stop
+        strip = satellite_slc(tiff_path, slice(k_start + v0, k_start + v1), slice(0, width) if inside else samples).values
+        nonzero = strip != 0
+        if inside:
+            row_count[v0 - lines.start:v1 - lines.start] = nonzero.sum(axis=1)
+            strip, nonzero = strip[:, samples], nonzero[:, samples]
+        col_count += nonzero.sum(axis=0)
+        del nonzero
+        for i0 in range(v0, v1 if inside else v0, 64):
+            i1 = min(i0 + 64, v1)
+            eta_chunk = eta[k_start + i0:k_start + i1, np.newaxis]
+            pramp = -np.pi * kt * (eta_chunk - etaref)**2
+            pmod = -2.0 * np.pi * fnct_arr * eta_chunk
+            phase_chunk = pramp + pmod
+            del pramp, pmod
+            deramp = np.exp(1j * phase_chunk)
+            del phase_chunk
+            slc_valid[i0 - lines.start:i1 - lines.start] = strip[i0 - v0:i1 - v0] * deramp
+            del deramp
+        del strip
+    slc_valid[~((row_count > 0.8 * width)[:, np.newaxis] & (col_count > 0.8 * n_valid))] = np.nan + 0j
 
-    for chunk_idx in range(n_chunks):
-        azi_start = chunk_idx * chunk_size
-        azi_end = min((chunk_idx + 1) * chunk_size, lpb)
-        if azi_start >= lpb:
-            break
-        # the chunk's lines inside the valid region
-        v0 = max(azi_start, k_start)
-        v1 = min(azi_end, k_start + n_valid)
-        if v0 >= v1:
-            continue
-        eta_chunk = eta[azi_start:azi_end, np.newaxis]
-        pramp = -np.pi * kt * (eta_chunk - etaref)**2
-        pmod = -2.0 * np.pi * fnct_arr * eta_chunk
-        phase_chunk = pramp + pmod
-        del pramp, pmod
-        deramp = np.exp(1j * phase_chunk)
-        del phase_chunk
-        deramped = (data_complex[azi_start:azi_end, :width] * deramp).astype(np.complex64)
-        del deramp
-        slc_valid[v0 - k_start:v1 - k_start] = deramped[v0 - azi_start:v1 - azi_start]
-        del deramped
-
-    # slc_da too: it held the raw SLC alive until return
-    del data_complex, slc_da, eta, jj, taus, ka, kt, fnct_arr, etaref
+    del eta, jj, taus, ka, kt, fnct_arr, etaref
 
     reramp_params = {
         'fka': fka,
@@ -994,6 +1031,8 @@ def deramped_burst(xml_path: str, tiff_path: str, orbit_path: str) -> tuple:
         'lpb': lpb,
         'k_start': k_start,
         'n_valid': n_valid,
+        'line0': lines.start,
+        'sample0': samples.start,
     }
 
     return prm_dict, orbit_df, slc_valid, reramp_params

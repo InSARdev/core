@@ -14,6 +14,7 @@
 # unequal pixels is not proven. A bit-reproducibility difference between crops, not an accuracy defect,
 # but it can affect tests that compare crops.
 from .Nisar_align import Nisar_align
+from .Satellite import FOOTPRINT_MARGIN
 from .utils_satellite import nisar_granule_half_window as _granule_half_window
 from .Stripmap_transform import _date_groups, _align_dates_stripmap, _BASELINE_KEYS
 # the split of an output chunk into blocks by the radar box of their pixels (shared with insardev_ecef)
@@ -342,7 +343,8 @@ def _nisar_date_prepare(outdir, conversion_dir, prm_rep, prm_ref, scene_name,
         print(f'Chunk parallelization: n_jobs={n_jobs}')
 
     # Get transform dimensions directly from zarr (no xarray overhead)
-    trans_path = os.path.join(outdir, 'transform')
+    from .utils_satellite import call_transform_dir
+    trans_path = call_transform_dir(outdir)
     trans_store = zarr.storage.LocalStore(trans_path)
     trans_root = zarr.open_group(trans_store, mode='r')
     out_y = trans_root['y'][:]
@@ -412,8 +414,10 @@ def _nisar_date_prepare(outdir, conversion_dir, prm_rep, prm_ref, scene_name,
         tide_nodes = tidal_phase_nodes(prm_ref, tidal_dt, (np.arange(radar_shape[0], dtype=np.float64),
                                                            np.arange(radar_shape[1], dtype=np.float64)))
 
-    # Set scale - NISAR L-band has small amplitudes, use 1e-04 like GMTSAR
-    # to avoid quantization to zero (with scale=0.5, ~60% of pixels become zero)
+    # The scale of the stored int16 parts. NISAR amplitudes are small, so the step is small too: most pixels would be rounded
+    # to zero with a coarse one. By design the range that is left, +-3.2766 per part, limits the amplitude of the brightest
+    # samples and never their phase (pack_complex_int16): a wider range needs a larger type, and the size of the stack matters
+    # more here than the amplitude of bright reflectors, which this preprocessor does not measure.
     scale = 1e-04
     fill_value = np.iinfo(np.int16).max
 
@@ -612,7 +616,8 @@ def _nisar_date_finalize(outdir, prm_rep, prm_ref, scene_name, record_dict, epsg
     root.attrs.update(attrs)
 
     # Add coordinates as zarr arrays (read directly from zarr, not xarray)
-    trans_path = os.path.join(outdir, 'transform')
+    from .utils_satellite import call_transform_dir
+    trans_path = call_transform_dir(outdir)
     trans_store = zarr.storage.LocalStore(trans_path)
     trans_root = zarr.open_group(trans_store, mode='r')
     out_y = trans_root['y'][:]
@@ -689,6 +694,9 @@ class Nisar_transform(Nisar_align):
     import xarray as xr
     import numpy as np
 
+    # the records of a scene grouped by date, the co-pol that defines the date's alignment first
+    _date_groups = staticmethod(_date_groups)
+
     def transform(self,
                   target: str,
                   ref: str,
@@ -715,6 +723,10 @@ class Nisar_transform(Nisar_align):
         The polarizations of a date share ONE alignment: the co-pol (HH or VV) defines the date's alignment (geometry, xcorr,
         tide) and the cross-pol (HV or VH) is resampled on it. A cross-pol without its co-pol on that date forms its own
         group and aligns itself.
+
+        The samples are stored as int16 real and imaginary parts in steps of 1e-04. By design this limits the amplitude of the
+        brightest samples (a part above 3.2766) and keeps their phase, so that the stack stays small. For the amplitudes of
+        bright reflectors use insardev_ecef, which stores int32.
 
         Parameters
         ----------
@@ -765,7 +777,8 @@ class Nisar_transform(Nisar_align):
             window, band B touching windows, 2x denser on an axis the file covers at most 1/2 of its full frame
             and 4x at most 1/4 (never closer than half the window); each accepted patch is re-centred 3 times,
             and a patch whose re-centring stops early is skipped. The correction is bilinear on a full frame
-            (over 1/2 of the frame on both axes) and a constant shift on a crop. When that area is too small for
+            (over 1/2 of the frame on both axes) and a constant shift on a crop; on a crop every 4th patch on each
+            axis is measured first, and the others only when these do not settle the shift. When that area is too small for
             the window (fewer than 8 patches inside both SLCs, or fewer than 8 accepted), the call stops with a
             RuntimeError naming the scene, the date and the counts: use input files covering a larger area, a
             smaller xcorr window (xcorr=192 or xcorr=128), or leave this date out. None disables the refinement: the
@@ -776,17 +789,21 @@ class Nisar_transform(Nisar_align):
             Across 180 degrees any spelling gives the same result: continuous longitudes (179.6..180.4 or -180.4..-179.6)
             or the wrapped form (west > east, 179.6..-179.6); it is read once in its canonical frame
             (insardev_toolkit.utils_grid.normalize_bbox).
-            Only the scenes whose footprint overlaps it are processed (the others are skipped, with a note), as
-            Sentinel-1 bursts. A scene with no valid output cell (its output grid does not meet the bbox, or its radar
-            data is NaN there) is skipped with a NOTE. Raises ValueError if it overlaps no scene, or if no scene is left
-            with a valid output cell.
+            Only the scenes whose footprint (of the lines and range samples the file holds, with a margin for high terrain)
+            overlaps it are processed (the others are skipped, with a note), as Sentinel-1 bursts. A scene with no valid
+            output cell (its output grid does not meet the bbox, or its radar data is NaN there) is skipped with a NOTE.
+            Raises ValueError if it overlaps no scene, or if no scene is left with a valid output cell.
         overwrite : bool, optional
             Overwrite existing results. Default True (it was False before): a completed target is removed and
             processed again, with a NOTE; overwrite=False keeps the completed target.
         append : bool, optional
             Append new scenes to existing results. Requires overwrite=True: the existing target is kept and extended
-            (the consolidated zarr.json is written again). With overwrite=False an existing target is never modified and
-            the call skips it, with or without append.
+            (the consolidated zarr.json is written again). Every scene, date and polarization of the call that
+            the target lacks is processed and added, the ones it holds are not processed again.
+            Only what has no folder in the target is added, and nothing stored is replaced or compared: ref, bbox, resolution,
+            epsg, DEM and the processing settings can differ between calls. What is added to a stored scene is on the grid of
+            this call, and the scene keeps its transform; without a valid output cell in this call it stays as it is, with a NOTE.
+            With overwrite=False an existing target is never modified and the call skips it, with or without append.
         n_jobs : int, optional
             Number of parallel workers of every internal step: the geocoding tiles, the alignment
             (SAT_llt2rat and xcorr) and the SLC chunks. None or -1 (default): all cores.
@@ -899,25 +916,14 @@ class Nisar_transform(Nisar_align):
                     epsg = epsgs[0]
                     print(f'NOTE: EPSG code computed automatically: {epsg}.')
 
-                # the scenes the bbox meets (refrep_dict, read first above)
-                if bbox is not None and refrep_dict:
-                    # only the scenes whose footprint meets the bbox, as S1 bursts, checked before the target is touched: the
-                    # footprints of the reference records read in one window (footprint_window), each moved by whole turns
-                    # next to the bbox's centre
-                    from shapely import affinity
-                    from shapely.geometry import box
-                    from insardev_toolkit.utils_grid import footprint_window, unwrap_lon
-                    centre = 0.5 * (bbox[0] + bbox[2])
-                    footprints = footprint_window([self.get_record(v[0][0][-1]).geometry.iloc[0] for v in refrep_dict.values()])
-                    middles = [0.5 * (f.bounds[0] + f.bounds[2]) for f in footprints]
-                    skipped = [key for key, f, m in zip(refrep_dict, footprints, middles) if not affinity.translate(
-                        f, xoff=360.0 * round((unwrap_lon(m, centre) - m) / 360.0)).intersects(box(*bbox))]
-                    if len(skipped) == len(refrep_dict):
-                        raise ValueError(f'ERROR: bbox {bbox_given} does not overlap any of the {len(refrep_dict)} scenes.')
-                    if skipped:
-                        if debug:
-                            print(f'NOTE: bbox does not overlap {len(skipped)} of {len(refrep_dict)} scenes, skipped: {", ".join(skipped)}.')
-                        refrep_dict = {key: value for key, value in refrep_dict.items() if key not in skipped}
+                if bbox is not None:
+                    # only the scenes whose footprint meets the bbox, as S1 bursts: the footprint of the lines and range
+                    # samples the reference file holds (the catalogue record of a crop carries the whole frame). It is at one
+                    # low height, and the image of higher terrain lies beyond it (FOOTPRINT_MARGIN)
+                    from .utils_nisar import nisar_footprint
+                    footprints = [nisar_footprint(self.get_record(refs[0][-1])['path'].iloc[0], use_frequency)
+                                  for refs, _ in refrep_dict.values()]
+                    refrep_dict = self._bbox_groups(refrep_dict, footprints, bbox, bbox_given, margin=FOOTPRINT_MARGIN, debug=debug)
                 refreps = [v for v in refrep_dict.values()]
 
                 assert not os.path.exists(target) or os.path.isdir(target)
@@ -925,6 +931,9 @@ class Nisar_transform(Nisar_align):
                 if os.path.exists(target) and not overwrite:
                     print(f'NOTE: target exists and overwrite=False: skipping, nothing is modified.')
                     return
+                # a repeat date whose polarization has no reference record raises before anything is removed or written
+                for scene_refs, scene_reps in refreps:
+                    self._alignment_refs(scene_refs, scene_reps)
                 # an orbit that cannot be used raises before anything is removed or written
                 self._check_orbits(refreps, target, overwrite, append)
                 if overwrite and not append and os.path.exists(target):
@@ -936,11 +945,11 @@ class Nisar_transform(Nisar_align):
                     # append (overwrite=True) extends the existing target; an empty metadata file raises
                     if not exists(metafile, again='run the processing'):
                         print(f'NOTE: target processing is not completed. Continuing...')
-                # an empty metadata file of a scene raises before any scene is processed and before anything is removed
-                for scene_refs, _ in refreps:
-                    exists(os.path.join(target, self.sceneId(scene_refs[0][-1]), 'zarr.json'), again='run the processing')
-                if os.path.exists(metafile):
-                    os.remove(metafile)
+                # the records of every scene that the target lacks: all of them in a new target. An empty metadata file of a scene
+                # raises before any scene is processed. The metadata of the target lists its finished records until it is
+                # written again at the end
+                refreps = self._missing_records(refreps, target)
+                self._clean_other_groups(refreps, target)
 
                 tmpdir_base = tmpdir if tmpdir is not None else tempfile.gettempdir()
 
@@ -953,20 +962,12 @@ class Nisar_transform(Nisar_align):
                     S1.transform() for a burst."""
                     import time
                     from insardev_toolkit.utils_pool import loky_pool
-                    scene_refs = scenes[0]
-                    scene_reps = scenes[1]
+                    scene_refs, scene_reps, missing = scenes
                     sceneId = self.sceneId(scene_refs[0][-1])
-                    outdir = os.path.join(target, sceneId)
-                    metafile_scene = os.path.join(outdir, 'zarr.json')
-
-                    # Check if already completed
-                    if os.path.exists(outdir):
-                        assert os.path.isdir(outdir)
-                        if exists(metafile_scene, again='run the processing'):
-                            return True
-                        else:
-                            print(f'NOTE: {sceneId} incomplete. Removing...')
-                            shutil.rmtree(outdir)
+                    # a finished scene takes the records it lacks
+                    outdir = self._group_outdir(sceneId, missing, target)
+                    if outdir is None:
+                        return True  # Already done
 
                     # Phase 1: Compute transform - cache PRMs
                     prm_cache = {}
@@ -980,7 +981,7 @@ class Nisar_transform(Nisar_align):
                     # Compute transform and topo tile-by-tile, writing directly to zarr
                     # Never builds full arrays in memory - suitable for 12GB Colab
                     # Workers read DEM chunks from file - no full DEM in memory
-                    from .utils_satellite import compute_conversion_chunked, get_utm_epsg, precise_transform_dir, NoOutputGridError
+                    from .utils_satellite import compute_conversion_chunked, get_utm_epsg, NoOutputGridError
                     record = self.get_record(ref_scene_name)
                     conversion_dir = os.path.join(outdir, 'conversion')
                     # epsg=None: the scene's own UTM zone, from the centroid of its reference record
@@ -1014,14 +1015,19 @@ class Nisar_transform(Nisar_align):
                         # co-pol's, and every item of the group is resampled on them. Two passes, each a loky pool of its
                         # own, as the stripmap transform: A aligns the repeat dates (_align_dates_stripmap); B runs the
                         # chunks of every item of every date
-                        all_groups = _date_groups(scene_reps, self.df) + _date_groups(scene_refs, self.df)
+                        all_groups = self._date_groups(scene_reps, self.df) + self._date_groups(scene_refs, self.df)
+                        alignment_refs = self._alignment_refs(scene_refs, scene_reps)
                         # the group, whether it is the reference date, its defining item and that item's reference scene
                         infos = []
                         for group in all_groups:
+                            # a date is aligned on its co-pol, also when only its cross-pol is missing
+                            if not any(item in missing for item in group):
+                                continue
                             scene_item = group[0]
                             # the reference item of the group's defining polarization (the xcorr reads it on both dates)
-                            scene_ref = [s for s in scene_refs if s[:2] == scene_item[:2]][0]
-                            infos.append(dict(group=group, is_reference=scene_item in scene_refs,
+                            is_reference = scene_item in scene_refs
+                            scene_ref = scene_item if is_reference else alignment_refs[scene_item]
+                            infos.append(dict(group=group, is_reference=is_reference,
                                               scene_name=scene_item[-1], scene_ref_name=scene_ref[-1]))
 
                         # Pass A: the alignment and the baselines of every repeat group on a loky pool of its own
@@ -1050,10 +1056,12 @@ class Nisar_transform(Nisar_align):
                         chunk_args = []
                         for info in infos:
                             for item in info['group']:
+                                if item not in missing:
+                                    continue
                                 scene_name = item[-1]
                                 if info['is_reference']:
                                     # the reference date: each item on its own reference PRM (prm_rep is prm_ref marks it)
-                                    item_ref_name = [s for s in scene_refs if s[:2] == item[:2]][0][-1]
+                                    item_ref_name = scene_name
                                     prm_ref_item = prm_cache[item_ref_name]
                                     prm_item = prm_ref_item
                                     baseline = None
@@ -1118,34 +1126,29 @@ class Nisar_transform(Nisar_align):
                                 reference_height=reference_height, debug=debug))
                         del chunk_valid, items, infos
                     except NoOutputGridError:
-                        # the bbox meets the footprint but not the output grid (compute_conversion_chunked): nothing is kept
-                        print(f'NOTE: {sceneId} skipped: the bbox meets its footprint but not its output grid (no valid output cell).')
-                        if os.path.isdir(outdir):
-                            shutil.rmtree(outdir)
-                        return False
+                        # the bbox misses the output grid (compute_conversion_chunked): nothing is kept, and a finished scene
+                        # stays as it is
+                        print(f'NOTE: {sceneId} skipped: the bbox misses its output grid (no valid output cell).')
+                        return self._skip_group(outdir, missing)
                     finally:
-                        # The radar-coordinate topo and the precise transform are temporary: only the dates above read them
-                        # (a completed scene is skipped on a rerun or append, an incomplete one is removed and rebuilt with a
-                        # new topo and transform), so they are removed when they are done, and after a failure too, with
-                        # their conversion directory
-                        for temp_dir in (os.path.join(conversion_dir, 'topo'), precise_transform_dir(outdir)):
-                            if os.path.exists(temp_dir):
-                                shutil.rmtree(temp_dir)
-                        if os.path.isdir(conversion_dir) and not os.listdir(conversion_dir):
-                            os.rmdir(conversion_dir)
+                        # The radar-coordinate topo and the precise transform are temporary: only the dates above read them,
+                        # and every call computes its own. The conversion directory is removed when they are done, and after a
+                        # failure too
+                        if os.path.isdir(conversion_dir):
+                            shutil.rmtree(conversion_dir)
 
-                    # no valid output cell in any date (the radar data is NaN in the bbox): the scene is skipped, nothing is kept
+                    # no valid output cell in any date (the radar data is NaN in the bbox): the scene is skipped, nothing is kept,
+                    # and a finished one stays as it is
                     if not any(valid_dates):
                         print(f'NOTE: {sceneId} skipped: no valid output cell in the bbox (its radar data is NaN there).')
-                        shutil.rmtree(outdir)
-                        return False
+                        return self._skip_group(outdir, missing)
                     # Cleanup and consolidate
                     del prm_cache
-                    self.consolidate_metadata(target, record_id=all_groups[-1][-1][-1])
+                    self.consolidate_metadata(outdir)
                     return True
 
                 n_scenes = len(refreps)
-                n_dates = len(refreps[0][0]) + len(refreps[0][1]) if refreps else 1
+                n_dates = len(refreps[0][2]) if refreps else 1
 
                 # n_jobs of every internal step (tiles, alignment and xcorr, chunks); None or -1: all cores
                 if n_jobs is None or n_jobs == -1:

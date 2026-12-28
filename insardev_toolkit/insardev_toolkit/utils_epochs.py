@@ -352,10 +352,45 @@ def _name_start(name):
     return pd.to_datetime(m.group(1), format=EPOCH_FORMAT)
 
 
+def scene_times(scenes):
+    """
+    The start and the stop time of each scene: the stopTime of its row, or its start plus 60 seconds when the row has none
+    (scene names have none), a margin longer than a burst or a frame. The downloads take the model epochs or days of both, so
+    the fields hold every time inside the scene, also when a model step falls between its start and its stop.
+
+    Parameters: scenes (DataFrame with a startTime column and optionally stopTime, an object with a .df DataFrame, or a
+    list of scene names). Returns: list of (start, stop), naive UTC pandas.Timestamp, in the order of the scenes. Raises:
+    ValueError, one ERROR: line, for scenes of another type or without a start time.
+
+    Examples
+    --------
+    >>> scene_times(['S1A_IW_SLC__1SDV_20160511T083252_20160511T083320_011063_0147A3_0001'])
+    [(Timestamp('2016-05-11 08:32:52'), Timestamp('2016-05-11 08:33:52'))]
+    """
+    if isinstance(scenes, pd.DataFrame) or isinstance(getattr(scenes, 'df', None), pd.DataFrame):
+        df = scenes if isinstance(scenes, pd.DataFrame) else scenes.df
+        if 'startTime' not in df.columns:
+            raise ValueError('ERROR: the scenes have no startTime column')
+        try:
+            starts = [_stamp(t) for t in df['startTime']]
+            stops = [_stamp(t) for t in df['stopTime']] if 'stopTime' in df.columns else [pd.NaT] * len(df)
+        except (TypeError, ValueError):
+            raise ValueError('ERROR: the startTime or stopTime column of the scenes cannot be read as times') from None
+        if any(pd.isna(t) for t in starts):
+            raise ValueError(f'ERROR: {sum(pd.isna(t) for t in starts)} scene(s) have no startTime')
+    elif isinstance(scenes, (list, tuple)) and all(isinstance(s, str) for s in scenes):
+        starts = [_name_start(s) for s in scenes]
+        stops = [pd.NaT] * len(scenes)
+    else:
+        raise ValueError('ERROR: scenes must be a DataFrame with startTime, an object with .df, or a list of '
+                         'Sentinel-1 scene names')
+    return [(start, start + pd.Timedelta(seconds=60) if pd.isna(stop) else stop) for start, stop in zip(starts, stops)]
+
+
 def scene_items(scenes, source, geometry=None):
     """
-    The (epoch, tile) items of the scenes: per scene its bracketing epochs times the 1-degree tiles of its extent,
-    without duplicates; corners are on the source grid.
+    The (epoch, tile) items of the scenes: per scene the epochs that bracket its start and its stop time (scene_times) times
+    the 1-degree tiles of its extent, without duplicates; corners are on the source grid.
 
     A scene footprint (the geometry of a DataFrame or .df row) is read in the window, -180..180 or 0..360, in which it
     does not wrap (utils_grid.footprint_window): a catalogue footprint across 180, its vertices on both sides of 180, is
@@ -383,26 +418,25 @@ def scene_items(scenes, source, geometry=None):
         df = scenes if isinstance(scenes, pd.DataFrame) else scenes.df
         if not {'startTime', 'geometry'} <= set(df.columns):
             raise ValueError('ERROR: the scenes need startTime and geometry columns')
-        starts, geoms = list(df['startTime']), list(df['geometry'])
+        geoms = list(df['geometry'])
     elif isinstance(scenes, (list, tuple)) and scenes and all(isinstance(s, str) for s in scenes):
         if geometry is None:
             raise ValueError('ERROR: scene names need geometry= for the area of the scenes')
-        starts = [_name_start(s) for s in scenes]
         geoms = [geometry] * len(scenes)
     else:
         raise ValueError('ERROR: scenes must be a DataFrame with startTime and geometry, an object with .df, '
                          'or a list of scene names')
-    if not starts:
+    if not geoms:
         raise ValueError('ERROR: no scenes')
     rows = set()
-    for start, geom in zip(starts, geoms):
+    for (start, stop), geom in zip(scene_times(scenes), geoms):
         if getattr(geom, 'bounds', None) is None:
             raise ValueError('ERROR: a scene has no geometry')
         # a footprint in its no-wrap window, then the extent in the canonical frame: a scene across 180 spans
         # 179.6 .. 180.4, not -179.6 .. 179.6
         west, south, east, north = normalize_geometry(footprint_window(geom) if footprints else geom).bounds
         tiles = tile_cells(west, south, east, north, origin=cfg['offset'])
-        for epoch in bracket(start, cfg['hours']):
+        for epoch in {*bracket(start, cfg['hours']), *bracket(stop, cfg['hours'])}:
             rows.update((epoch, lon0, lat0) for lon0, lat0 in tiles)
     return pd.DataFrame(sorted(rows), columns=['epoch', 'lon', 'lat'])
 
@@ -1276,6 +1310,30 @@ class Index:
         if ei is None:
             raise ValueError(f'ERROR: no epoch {stamp.isoformat()} in {self.path}: store() that epoch first')
         return ei
+
+    def cut(self, epochs, row0, col0):
+        """
+        A copy of the index that lists only the sources of one tile at the given epochs: all that tile_window reads of
+        them. A dask task carries its arguments serialized, so a task given the copy stays small in a folder of any size.
+        The node axes and the levels are kept whole: the lattice offsets of the tile stay valid.
+
+        Parameters: epochs (list of str or pandas.Timestamp, each once); row0, col0 (int, lattice row and column of the
+        tile's first node). Returns: Index. Raises: ValueError, one ERROR: line, as epoch_of.
+
+        Examples
+        --------
+        >>> Index('dem_tiles/ERA5.vrt').cut(['2016-05-11 08:00:00'], 0, 0)
+        """
+        import copy
+        kept = [self.epoch_of(epoch) for epoch in epochs]
+        part = copy.copy(self)
+        part.epochs = [self.epochs[ei] for ei in kept]
+        part.epoch_index = {s: i for i, s in enumerate(part.epochs)}
+        part.arrays = {name: {'surface': arr['surface'],
+                              'sources': {i: [src for src in arr['sources'].get(ei, []) if src[2:] == (row0, col0)]
+                                          for i, ei in enumerate(kept)}}
+                       for name, arr in self.arrays.items()}
+        return part
 
 
 def _attribute_of(arr, name):

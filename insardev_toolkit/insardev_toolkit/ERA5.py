@@ -549,13 +549,13 @@ class ERA5(datagrid, progressbar_joblib, AtmosphereModel):
         ERA5 Catalog'; then the new hours are read in parallel, and the bar 'Downloading ERA5' counts them as they complete.
         The folder is made at the start, and the tiles of each hour are written as the hour completes (atomically): an
         interrupted or failed call keeps them, and the next call reads only the missing hours. The VRT is written after every
-        hour succeeded. Each scene takes its two bracketing hours; a tile file that exists is kept. A VRT that lists every item
-        means all done: None at once.
+        hour succeeded. Each scene takes the hours that bracket its start and its stop time (stopTime of its row, else the start
+        plus 60 seconds); a tile file that exists is kept. A VRT that lists every item means all done: None at once.
 
         Parameters
         ----------
         basedir : str - The download folder.
-        scenes : pandas.DataFrame or object or list of str - A DataFrame with startTime and geometry columns, an object with such a DataFrame as .df, or Sentinel-1 scene names (the start time is taken from the name; geometry is then required).
+        scenes : pandas.DataFrame or object or list of str - A DataFrame with startTime and geometry columns and optionally stopTime (a row without it stops 60 seconds after its start), an object with such a DataFrame as .df, or Sentinel-1 scene names (the start time is taken from the name; geometry is then required).
         geometry : shapely geometry, optional - The area of the scenes when scenes is a list of names.
         retries : int, optional - The attempts of each request. Default is 30.
         timeout_second : float, optional - Seconds between the attempts. Default is 3.

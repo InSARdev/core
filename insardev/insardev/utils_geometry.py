@@ -640,13 +640,17 @@ def phase_to_los(phase, wavelength, units='m'):
     return (phase * scale).astype(_single(phase))
 
 
-def los_component(los, incidence, func):
-    """LOS displacement divided by a function of the incidence (func = cos for vertical, sin for east-west), float32
-    (complex64 for a complex plane, as phase_to_los).
-    incidence: a scalar (the burst-centre value, one per burst) or an array on the data's own grid."""
+def los_component(los, incidence, func, look=None):
+    """LOS displacement (positive toward the satellite) divided by the part of a unit motion that the LOS sees, float32
+    (complex64 for a complex plane, as phase_to_los): func(incidence) = cos for a motion up; with look, the look azimuth in
+    degrees (clockwise from north, satellite to target), -sin(incidence) sin(look) for a motion to the east (func = sin).
+    incidence, look: scalars (the burst-centre values, one per burst) or arrays on the data's own grid."""
+    factor = func(incidence)
+    if look is not None:
+        factor = -factor * func(look * (np.pi / 180.0))
     if np.ndim(incidence) == 0:
-        return (los / float(func(incidence))).astype(_single(los))
-    return (los / func(incidence)).astype(_single(los))
+        factor = float(factor)
+    return (los / factor).astype(_single(los))
 
 
 def elevation_approx(phase, factor, baseline):

@@ -19,7 +19,7 @@ import xarray as xr
 from . import utils_complex, utils_export, utils_stats
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
-from .utils_dask import graph_check
+from .utils_dask import graph_check, join_blocks, window_blocks
 if TYPE_CHECKING:
     from .Batch import Batch
     from .BatchWrap import BatchWrap
@@ -212,6 +212,15 @@ def _dissolve_raw_for_dask(current_arr, current_y, current_x,
                               coords={'y': y, 'x': x})
                  for arr, y, x in zip(others_arrs, others_ys, others_xs)]
         return _dissolve_pol_for_dask(da_c, das_o, wrap, extend, weight)
+
+
+def _dissolve_blocks_for_dask(plans, ys, xs, wrap, extend, weight, *blocks):
+    """
+    One task of dissolve(): the pair chunk of the current burst (the first of plans, ys and xs) and the parts of the
+    overlapping bursts inside its box, joined from their stored blocks (utils_dask.window_blocks), then dissolved.
+    """
+    current, *others = join_blocks(plans, blocks)
+    return _dissolve_raw_for_dask(current, ys[0], xs[0], others, ys[1:], xs[1:], wrap, extend, weight)
 
 
 def _geometry_mask_block(block, y=None, x=None, geoms=None, block_info=None, res=None):
@@ -826,15 +835,17 @@ class BatchCore(dict):
         return type(self)(mapping)
 
     @staticmethod
-    def _square_of(ds, name, key=''):
+    def _square_of(ds, name, key='', actual_range=None):
         """`<var>²` built on demand from `<var>`: a VIRTUAL VARIABLE, no
         store holds it.
 
         It is `(v - centre)²` about the midpoint of the variable's own
         actual_range, not the raw square. `span{1, v, (v-c)²}` is
-        `span{1, v, v²}` for any c, so the fit is the same either way
-        while the numbers are not: the raw square of a map coordinate is a
-        straight line to float32. The centre travels in the variable's own
+        `span{1, v, v²}` for any c, so the fit of ONE burst is the same either
+        way while the numbers are not: the raw square of a map coordinate is a
+        straight line to float32. One fit over several bursts needs one
+        centre: `actual_range`, the base's range over all of them, replaces
+        the variable's own. The centre travels in the variable's own
         attrs, so whatever evaluates the model later rebuilds exactly this
         and not a square about some other point.
         """
@@ -846,7 +857,7 @@ class BatchCore(dict):
                 f"carry. Nothing stores a squared variable; it is built from "
                 f"its base, so the base has to be there.")
         v = ds[base]
-        ar = v.attrs.get('actual_range')
+        ar = actual_range if actual_range is not None else v.attrs.get('actual_range')
         if ar is None:
             raise ValueError(
                 f"'{base}' carries no actual_range, so the centre of "
@@ -1218,6 +1229,67 @@ class BatchCore(dict):
             )
 
     @staticmethod
+    def _mask_on(mask, data):
+        """The mask on the coordinates of the data, False where it says nothing: _mask_on(corr['VV'] > 0.3, phase['VV']).
+
+        mask, data : xr.DataArray, the mask's dims all among the data's. In y and x a position takes the nearest mask
+        pixel within 1.5 of the mask's pixels: a coarse mask ends up to one cell before the grid it was made from (the
+        incomplete edge cells are trimmed), and farther away there is no mask. A mask of one row or column has no pixel
+        size of its own and takes the data's. Every other dimension (date, pair) matches by its exact labels.
+        """
+        # the result's coordinates are the data's: the mask's own (ref and rep of a pair) would be filled with False too
+        mask = BatchCore._mask_extent(mask.drop_vars([c for c in mask.coords if c not in mask.dims]), data)
+        return BatchCore._mask_chunks(mask.reindex_like(data, fill_value=False), data)
+
+    @staticmethod
+    def _mask_extent(mask, data):
+        """The mask on the y and x of the data, by the rule of _mask_on(): _mask_extent(corr['VV'] > 0.3, phase['VV'])."""
+        for d in ('y', 'x'):
+            if d in mask.indexes and d in data.indexes and not mask.indexes[d].equals(data.indexes[d]):
+                c = next((c for c in (mask[d].values, data[d].values) if c.size > 1), None)
+                pixel = 0.0 if c is None else abs(float(c[-1]) - float(c[0])) / (c.size - 1)
+                mask = mask.reindex({d: data[d]}, method='nearest', tolerance=1.5 * pixel, fill_value=False)
+        return mask
+
+    @staticmethod
+    def _mask_chunks(mask, data):
+        """The mask in the (y, x) chunks of the data it masks: _mask_chunks(land, phase['VV']).
+
+        mask, data : xr.DataArray on the same y and x. dask cuts both operands of where() at the chunk borders of
+        either, so the mask is rechunked and the data never is. Data without dask leaves the mask as it is.
+        """
+        if data.chunks is None:
+            return mask
+        sizes = dict(zip(data.dims, data.chunks))
+        # the values only: DataArray.chunk() would turn the coordinates into dask arrays too
+        return mask.copy(data=mask.variable.chunk({d: sizes[d] for d in ('y', 'x') if d in mask.dims and d in sizes}).data)
+
+    def _mask_bursts(self, mask):
+        """A batch mask has the data's bursts, or RAISES naming the first that differs: ph._mask_bursts(corr > 0.3)."""
+        lack = [k for k in self.keys() if not dict.__contains__(mask, k)]
+        extra = [k for k in mask.keys() if not dict.__contains__(self, k)]
+        if lack or extra:
+            raise ValueError(f"ERROR: the mask has no burst {lack[0]}." if lack else
+                             f"ERROR: the mask has burst {extra[0]}, which the data lacks.")
+
+    def _same_bursts(self, other):
+        """The other batch of an operator has every burst of this one, on the same y and x, or RAISES naming the first
+        that differs: phase._same_bursts(trend).
+
+        other : BatchCore, or a plain dict of per-burst values (align()'s coefficients), which may leave bursts out and
+        is not checked. xarray keeps only the common pixels of two grids, so one cropped batch would cut some bursts of
+        the result and leave the others whole.
+        """
+        if not isinstance(other, BatchCore):
+            return
+        for k, ds in self.items():
+            if not dict.__contains__(other, k):
+                raise ValueError(f"ERROR: the other batch has no burst {k}.")
+            a, b = ds.indexes, dict.__getitem__(other, k).indexes
+            if any(d in a and d in b and not a[d].equals(b[d]) for d in ('y', 'x')):
+                raise ValueError(f"ERROR: the other batch has another extent of burst {k}.")
+
+    @staticmethod
     def _weight(weight, data=None, name='weight', required=False, by_name=True):
         """A WEIGHT IS A BATCHUNIT, checked where a function starts.
 
@@ -1352,6 +1424,7 @@ class BatchCore(dict):
             import operator as _operator
             return self._result({k: BatchCore._binary_vars(v, other, _operator.add)
                                for k, v in self.items()})
+        self._same_bursts(other)
         keys = self.keys()
         import operator as _operator
         return self._result({k: (BatchCore._binary_vars(self[k], other[k], _operator.add)
@@ -1360,6 +1433,15 @@ class BatchCore(dict):
     def __radd__(self, other):
         # scalar + batch → same as batch + scalar
         return self.__add__(other)
+
+    @staticmethod
+    def _on_pair_chunks(correction, grid):
+        """The lazy per-pair `correction` on the pair chunks of `grid`: it is built pair by pair, and an operator would cut the grid
+        into one chunk per pair to match it."""
+        if not correction.chunks or 'pair' not in correction.dims or correction.sizes['pair'] != grid.sizes.get('pair'):
+            return correction
+        chunks = grid.data.chunks[grid.get_axis_num('pair')] if grid.chunks else -1
+        return correction.chunk({'pair': chunks})
 
     def _sub_coeffs(self, k, ds, val):
         """`ds - val` for one burst, where `val` may be per-pair polynomial
@@ -1379,7 +1461,7 @@ class BatchCore(dict):
             # multi-pair degree=0: [off0, off1, ...], concrete scalars or dask 0-d arrays
             if any(hasattr(v, 'dask') for v in val):
                 import dask.array as _da
-                offsets = xr.DataArray(_da.stack(val), dims=['pair'])
+                offsets = BatchCore._on_pair_chunks(xr.DataArray(_da.stack(val), dims=['pair']), sample_da)
             else:
                 offsets = xr.DataArray(val, dims=['pair'])
             return BatchCore._binary_vars(ds, offsets, _operator.sub)
@@ -1402,6 +1484,7 @@ class BatchCore(dict):
         # align() on an unwrapped phase shifted radar_wavelength by the burst's
         # offset, for fit1d() and predict() to read, and raised TypeError on the
         # burst strings. _binary_vars is the one place that rule lives.
+        self._same_bursts(other)
         return self._result({k: (self._sub_coeffs(k, self[k], other[k]) if k in other else self[k])
                            for k in self.keys()})
 
@@ -1420,6 +1503,7 @@ class BatchCore(dict):
             import operator as _operator
             return self._result({k: BatchCore._binary_vars(v, other, _operator.mul)
                                for k, v in self.items()})
+        self._same_bursts(other)
         keys = self.keys()
         import operator as _operator
         return self._result({k: (BatchCore._binary_vars(self[k], other[k], _operator.mul)
@@ -1440,6 +1524,7 @@ class BatchCore(dict):
             import operator as _operator
             return self._result({k: BatchCore._binary_vars(v, other, _operator.truediv)
                                for k, v in self.items()})
+        self._same_bursts(other)
         keys = self.keys()
         import operator as _operator
         return self._result({k: (BatchCore._binary_vars(self[k], other[k], _operator.truediv)
@@ -1482,8 +1567,8 @@ class BatchCore(dict):
         if isinstance(other, _RULE_OPERANDS):
             return self._result({k: BatchCore._binary_vars(ds, other, op) for k, ds in self.items()}, view=True)
         elif isinstance(other, BatchCore):
-            return self._result({k: BatchCore._binary_vars(self[k], other[k], op) for k in self if k in other},
-                                view=True)
+            self._same_bursts(other)
+            return self._result({k: BatchCore._binary_vars(self[k], other[k], op) for k in self}, view=True)
         else:
             return NotImplemented
 
@@ -1524,6 +1609,10 @@ class BatchCore(dict):
             BatchCore._bitwise_grids('|', self, other)
         return self._binop(other, operator.or_)
 
+    def __ior__(self, other):
+        # the inherited dict.__ior__ is an update: it would replace the mask, in place and for every name bound to it
+        return self | other
+
     # the mask a comparison made carries its metadata unchanged, and numpy has no ~ for a string or a float
     def __invert__(self):
         BatchCore._bitwise_grids('~', self)
@@ -1551,6 +1640,9 @@ class BatchCore(dict):
         batch = next((x for x in inputs if isinstance(x, BatchCore)), None)
         if batch is None:
             return NotImplemented
+
+        for inp in inputs:
+            batch._same_bursts(inp)
 
         # THE OPERATOR RULE (_binary_vars): a Dataset argument gives the ufunc its
         # grids, and the first Dataset's other variables pass through; a
@@ -1742,9 +1834,11 @@ class BatchCore(dict):
         grids, and an integer or bool grid promoted to the float dtype xarray
         picks for it.
 
-        `cond` is a Batch with the same bursts (a mask per burst, reindexed to
-        each grid's coordinates), or a scalar or a DataArray applied to every
-        grid by map_da().
+        `cond` is a Batch with the same bursts (a mask per burst, a coarser one
+        too: each pixel takes the nearest mask pixel), or a scalar or a
+        DataArray applied to every grid by map_da(). A Batch mask acts within
+        its own extent plus 1.5 of its pixels in y and x and on its own dates
+        and pairs; outside them the data are masked.
 
         keep_attrs=True argument can be used to preserve attributes of the original data.
 
@@ -1766,6 +1860,8 @@ class BatchCore(dict):
         design, so no name is compared: ele.where(adi < 0.4) takes adi's VV;
         a mask with several variables raises, to be picked (mask['VV']).
         """
+        if isinstance(cond, BatchCore):
+            self._mask_bursts(cond)
         # detect same key Batch-like mask
         if hasattr(cond, 'keys') and set(cond.keys()) == set(self.keys()):
             out = {}
@@ -1783,7 +1879,7 @@ class BatchCore(dict):
                     for var in names:
                         mask_da = mask_obj[var]
                         BatchCore._mask_extra_dims(mask_da, ds[var], 'where')
-                        mask_da = mask_da.reindex_like(ds[var], method='nearest')
+                        mask_da = BatchCore._mask_on(mask_da, ds[var])
                         new_ds[var] = ds[var].where(mask_da, other, **kwargs)
                     out[k] = new_ds
                     continue
@@ -1794,8 +1890,7 @@ class BatchCore(dict):
                     # a DataArray takes its mask directly, as in xarray (w['BPR'].where(...))
                     mask_da = mask_obj
 
-                # Align mask to data coordinates (handles different x/y grids)
-                # Get reference DataArray from ds for alignment (use spatial variable)
+                # Get reference DataArray from ds for the dimensions check (use spatial variable)
                 if isinstance(ds, xr.Dataset):
                     ref_da = ds[BatchCore._grid_vars(ds)[0]]
                 else:
@@ -1803,8 +1898,6 @@ class BatchCore(dict):
 
                 # Deny broadcasting: mask must not add dimensions to data
                 BatchCore._mask_extra_dims(mask_da, ref_da, 'where')
-
-                mask_da = mask_da.reindex_like(ref_da, method='nearest')
 
                 if isinstance(ds, xr.Dataset):
                     # Mask ONLY spatial variables. Dataset.where broadcasts the
@@ -1815,10 +1908,10 @@ class BatchCore(dict):
                     new_ds = ds.copy()
                     for var in ds.data_vars:
                         if 'y' in ds[var].dims and 'x' in ds[var].dims:
-                            new_ds[var] = ds[var].where(mask_da, other, **kwargs)
+                            new_ds[var] = ds[var].where(BatchCore._mask_on(mask_da, ds[var]), other, **kwargs)
                     out[k] = new_ds
                 else:
-                    out[k] = ds.where(mask_da, other, **kwargs)
+                    out[k] = ds.where(BatchCore._mask_on(mask_da, ds), other, **kwargs)
             return type(self)(out)
 
         # A PLAIN XARRAY MASK without (y, x) RAISES for a Batch of Datasets, as mask() raises
@@ -2040,15 +2133,14 @@ class BatchCore(dict):
         # A BATCH MASK (adi < 0.4), as where() takes it: each burst by the mask of the same
         # burst, under the rules below; a mask whose bursts are not the data's RAISES
         if isinstance(mask, BatchCore):
-            lack = [k for k in self.keys() if not dict.__contains__(mask, k)]
-            extra = [k for k in mask.keys() if not dict.__contains__(self, k)]
-            if lack or extra:
-                raise ValueError(f"ERROR: the mask has no burst {lack[0]}." if lack else
-                                 f"ERROR: the mask has burst {extra[0]}, which the data lacks.")
+            self._mask_bursts(mask)
             out = {}
             for key, ds in self.items():
-                out[key] = dict.__getitem__(BatchCore.mask(type(self)({key: ds}), dict.__getitem__(mask, key),
-                                                           other), key)
+                m = dict.__getitem__(mask, key)
+                # its grids act within their own extent, as in where()
+                m = (BatchCore._mask_extent(m, ds) if isinstance(m, xr.DataArray) else
+                     m[BatchCore._grid_vars(m)].map(BatchCore._mask_extent, data=ds) if BatchCore._grid_vars(m) else m)
+                out[key] = dict.__getitem__(BatchCore.mask(type(self)({key: ds}), m, other), key)
             return type(self)(out)
 
         # Handle xarray mask by THE MASK RULE, as where() takes it: a Dataset
@@ -2072,9 +2164,9 @@ class BatchCore(dict):
             masks = {None: mask if das else BatchCore._mask_grid(mask)}
 
         def _on(m, ds):
-            """the mask on the burst's own y and x, as far as both have them"""
+            """the mask on the grid's own y and x, as far as both have them, and in its (y, x) chunks"""
             dims = {d: ds[d] for d in ('y', 'x') if d in m.dims and d in ds.dims}
-            return m.reindex(dims, method='nearest') if dims else m
+            return BatchCore._mask_chunks(m.reindex(dims, method='nearest'), ds) if dims else m
 
         for m in masks.values():
             if not np.issubdtype(m.dtype, np.bool_):
@@ -2097,15 +2189,13 @@ class BatchCore(dict):
                 masked = ds.copy()
                 for v in names:
                     BatchCore._mask_extra_dims(masks[v], ds[v], 'mask')
-                    masked[v] = ds[v].where(masks[v].reindex(y=ds.y, x=ds.x, method='nearest'), other)
+                    masked[v] = ds[v].where(_on(masks[v], ds[v]), other)
                 out[key] = masked
                 continue
             if isinstance(ds, xr.DataArray):
                 BatchCore._mask_extra_dims(mask, ds, 'mask')
                 out[key] = ds.where(_on(mask, ds), other)
                 continue
-            # the fastest way to align mask to burst coordinates
-            mask_burst = mask.reindex(y=ds.y, x=ds.x, method='nearest')
             # THE GRIDS ONLY, as downsample() does it. Dataset.where() broadcasts
             # EVERY variable against the mask's (y, x), so the 1-D radar metadata
             # that rides along -- `burst` is a STRING -- comes back as a (y, x)
@@ -2116,10 +2206,8 @@ class BatchCore(dict):
             _grids = BatchCore._grid_vars(ds)
             for v in _grids:
                 BatchCore._mask_extra_dims(mask, ds[v], 'mask')
-            _meta = [v for v in ds.data_vars if v not in _grids]
-            # preserve original chunking structure for lazy computation
-            masked = ds[_grids].where(mask_burst, other)
-            out[key] = masked.assign({v: ds[v] for v in _meta}) if _meta else masked
+            # each grid keeps its own chunks: the mask takes them
+            out[key] = ds.assign({v: ds[v].where(_on(mask, ds[v]), other) for v in _grids})
         return type(self)(out)
 
 
@@ -2313,12 +2401,16 @@ class BatchCore(dict):
         keys : str, list, dict, DataFrame, or None
             - str: Single burst key to select
             - list: List of burst keys to select
-            - dict/Batch: Align dimensions between batches
+            - dict/Batch: The bursts of the given batch, each with the pairs
+              its own burst holds there, matched by ref and rep and in that
+              order. A pair this batch does not hold raises KeyError
             - DataFrame: Complex filtering by dates/polarizations
             - None: Use only keyword indexers
         **indexers : slice, value, mask or Batch
             Coordinate-based selection applied to each dataset.
             Example: x=slice(650_000, 700_000), y=slice(4_100_000, 4_150_000)
+            A date slice takes strings as xarray does: a partial date is its
+            whole month or year, date=slice('2019-07-01', '2019-08')
             A Batch indexes EACH BURST BY ITS OWN, so a per-burst boolean
             mask selects per burst: date=trend.coherence > 0.5
 
@@ -2341,6 +2433,12 @@ class BatchCore(dict):
         Combine both:
         >>> subset = batch.sel(['burst1'], x=slice(650_000, 700_000))
 
+        Select a period:
+        >>> subset = stack.sel(date=slice('2019-07-01', '2019-08'))
+
+        Keep the pairs of another batch:
+        >>> subset = intf.sel(corr.isel(pair=slice(5, None)))
+
         Keep the dates a per-burst mask marks, each burst by its own:
         >>> trend = trend.sel(date=trend.coherence > 0.5)
         """
@@ -2362,12 +2460,22 @@ class BatchCore(dict):
                     idx = self._burst_indexer(idx, key, dim)
                     if isinstance(idx, slice):
                         coord_vals = ds.coords[dim].values
-                        # Get bounds from slice, use coord min/max as defaults
-                        start = idx.start if idx.start is not None else coord_vals.min()
-                        stop = idx.stop if idx.stop is not None else coord_vals.max()
-                        min_val, max_val = min(start, stop), max(start, stop)
-                        # Find indices within range (order-agnostic)
-                        mask = (coord_vals >= min_val) & (coord_vals <= max_val)
+                        if np.issubdtype(coord_vals.dtype, np.datetime64):
+                            # The pandas index reads the bounds: a date string names its whole day, month or year
+                            start, stop = idx.start, idx.stop
+                            # reversed bounds: the start is after the END of the period the stop names ('2019-06' to '2019' is not)
+                            if start is not None and stop is not None and pd.Timestamp(start) > (
+                                    pd.Period(stop).end_time if isinstance(stop, str) else pd.Timestamp(stop)):
+                                start, stop = stop, start
+                            dates = pd.DatetimeIndex(coord_vals).sort_values()
+                            mask = np.isin(coord_vals, dates[dates.slice_indexer(start, stop)].values)
+                        else:
+                            # Get bounds from slice, use coord min/max as defaults
+                            start = idx.start if idx.start is not None else coord_vals.min()
+                            stop = idx.stop if idx.stop is not None else coord_vals.max()
+                            min_val, max_val = min(start, stop), max(start, stop)
+                            # Find indices within range (order-agnostic)
+                            mask = (coord_vals >= min_val) & (coord_vals <= max_val)
                         indices = np.where(mask)[0]
                         if len(indices) > 0:
                             # Use isel with index slice (fast)
@@ -2404,7 +2512,7 @@ class BatchCore(dict):
                 return type(self)({k: self[k] for k in keys})
 
             # keys is dict-like (e.g., BatchWrap, BatchUnit)
-            # Select matching burst IDs and align dimensions (like 'pair') per key
+            # Select matching burst IDs and, per burst, the pairs of the given batch
             result = {}
             for k in keys.keys():
                 if k not in self:
@@ -2412,12 +2520,16 @@ class BatchCore(dict):
                 ds = self[k]
                 other_ds = keys[k]
 
-                # Align 'pair' dimension if both have it - use minimum size (positional indexing)
-                if hasattr(other_ds, 'dims') and 'pair' in getattr(other_ds, 'dims', []):
-                    if hasattr(ds, 'dims') and 'pair' in ds.dims:
-                        n_pairs = min(ds.sizes['pair'], other_ds.sizes['pair'])
-                        if n_pairs < ds.sizes['pair']:
-                            ds = ds.isel(pair=slice(n_pairs))
+                # A pair is its ref and rep dates: the 'pair' label is a counter, equal for unrelated pairs() calls
+                if 'pair' in getattr(other_ds, 'dims', []) and 'pair' in getattr(ds, 'dims', []):
+                    own, other = (pd.MultiIndex.from_arrays([d.coords['ref'].values, d.coords['rep'].values])
+                                  for d in (ds, other_ds))
+                    indices = own.get_indexer(other)
+                    if (indices < 0).any():
+                        ref, rep = other[int(np.argmin(indices))]
+                        raise KeyError(f"sel(): burst '{k}' has no pair {ref.date()} {rep.date()}.")
+                    if not np.array_equal(indices, np.arange(len(own))):
+                        ds = ds.isel(pair=indices)
 
                 result[k] = ds
             return type(self)(result)
@@ -3107,12 +3219,15 @@ class BatchCore(dict):
         solution's grid as xarray broadcasts it. The solution needs a (y, x)
         grid: it gives the form and the pixels of the result.
 
-        A pair-based or velocity solution: the observed, the solution and the
-        weight join in ONE task per (y, x) chunk, the output keeps the chunks of
-        the input. A solution or weight in other (y, x) chunks is rechunked to
-        the observed's, with one WARNING per call; other pair chunks raise one
-        line. A date-based solution is reconstructed per pair first; its own date
-        chunks are kept.
+        The observed, the solution and the weight join in ONE task per (y, x)
+        chunk, the output keeps the chunks of the input. A solution or weight in
+        other (y, x) chunks is rechunked to the observed's, with one WARNING per
+        call; other pair chunks raise one line. A date-based solution keeps its
+        own date chunks.
+
+        The residual is wrapped for a BatchWrap and is an angle for a
+        BatchComplex. A pair whose residual or weight is NaN is skipped in the
+        pixel; a pixel without a valid pair is NaN.
 
         Parameters
         ----------
@@ -3128,6 +3243,12 @@ class BatchCore(dict):
         -------
         Batch
             Per-pixel RMSE on (y, x) grid.
+
+        Raises
+        ------
+        ValueError
+            The solution or the weight has other y or x coordinates, or another
+            number of pairs or dates, than the observed.
         """
         import numpy as np
         import xarray as xr
@@ -3149,6 +3270,14 @@ class BatchCore(dict):
             grids only), a DataArray AS IT IS, with or without (y, x) -- broadcast against the
             solution's grid, as xarray does (a Batch of DataArrays needs no grid)."""
             return {v: a for v, a in vars_of(value).items() if isinstance(value, xr.DataArray) or 'y' in a.dims}
+        def check(key, obs, other, name, tdim=None):
+            """The values join by position: `other` lies on the grid of the observed, and along tdim it has as many slices."""
+            for d in ('y', 'x'):
+                if d in obs.indexes and d in other.indexes and not obs.indexes[d].equals(other.indexes[d]):
+                    raise ValueError(f'ERROR: rmse(): the {name} of burst {key} has other {d} coordinates.')
+            if tdim in other.dims and other.sizes[tdim] != obs.sizes[tdim]:
+                raise ValueError(f'ERROR: rmse(): the {name} of burst {key} has {other.sizes[tdim]} {tdim}s, '
+                                 f'the observed {obs.sizes[tdim]}.')
         # THE SOLUTION NEEDS A (y, x) GRID: it gives the form (pairs, dates or a rate) and the
         # pixels of the result -- _form's short error, not an IndexError below
         sol_first = next(iter(solution.values()))
@@ -3161,6 +3290,7 @@ class BatchCore(dict):
         is_pair_based = 'pair' in sample_sol_dims
         is_velocity = not is_date_based and not is_pair_based
         is_complex = isinstance(self, BatchComplex)
+        mode = 'circular' if is_complex else ('wrap' if isinstance(self, BatchWrap) else 'plain')
 
         if is_velocity:
             # One blockwise task per (y, x) chunk: the residuals against vel * dt, the weight and the rms
@@ -3203,9 +3333,11 @@ class BatchCore(dict):
                         w_da = BatchCore._weight_of(weight[key], var)
                         if w_da.dims[0] != tdim:
                             w_da = w_da.transpose(tdim, ...)
+                        check(key, obs_da, w_da, 'weight', tdim)
                         w_dask = w_da.data
+                    check(key, obs_da, vel_da, 'solution')
 
-                    rmse_dask = utils_stats.rmse_velocity(obs_da.data, vel_da.data, w_dask, dt=dt_np, circular=is_complex, moved=moved)
+                    rmse_dask = utils_stats.rmse_pairs(obs_da.data, vel_da.data, w_dask, mode=mode, dt=dt_np, moved=moved)
                     coords = {k: v for k, v in obs_da.coords.items()
                               if k in ('y', 'x', 'spatial_ref')}
                     rmse_vars[var] = xr.DataArray(
@@ -3219,142 +3351,68 @@ class BatchCore(dict):
             graph_check('rmse', out, [self, solution, weight])
             return Batch(out)
 
-        if not is_date_based:
-            # Pair-based solution: the observed, the solution and the weight in ONE task per (y, x) chunk
-            mode = 'circular' if is_complex else ('wrap' if isinstance(self, BatchWrap) else 'plain')
-            out = {}
-            for key in self:
-                if key not in solution:
-                    continue
-                obs_ds = self[key]
-                obs_vars = vars_of(obs_ds)
-                sol_vars = vars_of(solution[key])
-                rmse_vars = {}
-                obs_names = list(obs_vars_of(obs_ds))
-                sol_names = [v for v, a in sol_vars.items() if 'y' in a.dims]
-                # a Dataset of a real pair compares its grids of the same name: no common name RAISES, as before the fusion
-                by_name = isinstance(obs_ds, xr.Dataset) and not is_complex
-                if by_name and not set(obs_names) & set(sol_names):
-                    BatchCore._no_common_grids(obs_names, sol_names)
-                # a real DataArray observation against a Dataset solution gives a Dataset keyed by the solution's grids, as the
-                # difference of the two did before the fusion (measured on HEAD); every other form is keyed by the observed variables
-                split = isinstance(obs_ds, xr.DataArray) and not is_complex
-                for var in obs_names:
-                    if split:
-                        targets = [(sv, sv) for sv in sol_names]
-                    else:
-                        if var in sol_vars:
-                            sol_var = var
-                        elif by_name:
-                            # a grid the solution lacks is left out, as the Dataset operator leaves it
-                            sol_var = None
-                        else:
-                            sol_var = next((v for v, a in sol_vars.items() if 'y' in a.dims), None)
-                        targets = [] if sol_var is None else [(var, sol_var)]
-                    for out_var, sol_var in targets:
-                        obs_da = obs_vars[var]
-                        sol_da = sol_vars[sol_var]
-                        if not BatchCore._is_grid(obs_da):
-                            obs_da = obs_da.broadcast_like(sol_da)
-                        obs_da = obs_da.transpose('pair', 'y', 'x')
-                        sol_da = sol_da.transpose('pair', 'y', 'x')
-                        w_data = None
-                        if weight is not None and key in weight:
-                            # the grid of the same name: _weight() raised for one it lacks
-                            w_data = BatchCore._weight_of(weight[key], out_var).transpose('pair', 'y', 'x').data
-                        rmse_dask = utils_stats.rmse_pairs(obs_da.data, sol_da.data, w_data, mode=mode, moved=moved)
-                        coords = {k: v for k, v in obs_da.coords.items()
-                                  if k in ('y', 'x', 'spatial_ref')}
-                        rmse_vars[out_var] = xr.DataArray(
-                            rmse_dask, dims=('y', 'x'), coords=coords)
-                if isinstance(obs_ds, xr.DataArray) and not rmse_vars:
-                    continue
-                if split:
-                    out[key] = xr.Dataset(rmse_vars, attrs=self[key].attrs)
-                else:
-                    # a DataArray in, a DataArray out
-                    out[key] = BatchCore._form(obs_ds, rmse_vars, attrs=self[key].attrs)
-            warn_secondary('rmse', moved)
-            graph_check('rmse', out, [self, solution, weight])
-            return Batch(out)
-
-        # --- Date-based solution: pairs reconstructed as sol[rep] - sol[ref] (not fused: the reconstruction has its own chunks)
-        recon = {}
+        # Pair-based or date-based solution: the observed, the solution and the weight in ONE task per (y, x) chunk
+        out = {}
         for key in self:
             if key not in solution:
                 continue
             obs_ds = self[key]
             obs_vars = vars_of(obs_ds)
             sol_vars = vars_of(solution[key])
-            recon_vars = {}
-            for var, obs_da in obs_vars_of(obs_ds).items():
-                if var not in sol_vars:
-                    continue
-                # the solution (a field of dates, read by sel per pair) on the observed's (y, x) chunks; its date chunks are its own
-                sol_da = utils_stats.align_da(obs_da, sol_vars[var], 'solution', moved)
-                refs = obs_da.coords['ref'].values
-                reps = obs_da.coords['rep'].values
-                recon_list = []
-                for p in range(len(refs)):
-                    recon_list.append(
-                        utils_complex.difference(sol_da.sel(date=reps[p]), sol_da.sel(date=refs[p]))
-                    )
-                recon_vars[var] = xr.concat(recon_list, dim='pair')
-            if isinstance(obs_ds, xr.DataArray) and not recon_vars:
-                continue
-            recon[key] = BatchCore._form(obs_ds, recon_vars)
-        solution_pairs = Batch(recon)
-
-        # Compute error — angle-based for complex phase, direct for real
-        if is_complex:
-            error_dict = {}
-            for key in self:
-                if key not in solution_pairs:
-                    continue
-                obs_ds = self[key]
-                obs_vars = vars_of(obs_ds)
-                sol_vars = vars_of(solution_pairs[key])
-                err_vars = {}
-                for var in obs_vars_of(obs_ds):
-                    sol_var = var if var in sol_vars else next(
-                        (v for v, a in sol_vars.items() if 'y' in a.dims), None)
-                    if sol_var is None:
-                        continue
-                    err_vars[var] = xr.apply_ufunc(
-                        lambda obs, pred: utils_stats.phase_error(obs, pred).astype(np.float32),
-                        obs_vars[var], sol_vars[sol_var],
-                        dask='parallelized', output_dtypes=[np.float32])
-                if isinstance(obs_ds, xr.DataArray) and not err_vars:
-                    continue
-                error_dict[key] = BatchCore._form(obs_ds, err_vars)
-            error = Batch(error_dict)
-        else:
-            error = utils_complex.difference(self, solution_pairs)
-
-        # Compute per-pixel RMSE across temporal dimension (pair or date)
-        out = {}
-        for key in error:
-            err_ds = error[key]
             rmse_vars = {}
-            for var, err_da in vars_of(err_ds).items():
-                if 'y' not in err_da.dims:
-                    continue
-                tdim = next((d for d in ('pair', 'date') if d in err_da.dims), None)
-                if tdim is None:
-                    continue
-                # the grid of the same name: _weight() raised for one it lacks
-                w_da = BatchCore._weight_of(weight[key], var) if weight is not None and key in weight else None
-                if w_da is not None and var in vars_of(self[key]):
-                    # the weight on the observed's (y, x) chunks; its pair (date) chunks must equal the observed's
-                    w_da = utils_stats.align_da(vars_of(self[key])[var], w_da, 'weight', moved)
-                rmse_vars[var] = utils_stats.rms(err_da, tdim, w_da).astype('float32')
-            if isinstance(err_ds, xr.DataArray) and not rmse_vars:
+            obs_names = list(obs_vars_of(obs_ds))
+            sol_names = [v for v, a in sol_vars.items() if 'y' in a.dims]
+            # a Dataset of a real pair compares its grids of the same name: no common name RAISES, as before the fusion
+            by_name = isinstance(obs_ds, xr.Dataset) and not is_complex
+            if by_name and not set(obs_names) & set(sol_names):
+                BatchCore._no_common_grids(obs_names, sol_names)
+            # a real DataArray observation against a Dataset solution gives a Dataset keyed by the solution's grids, as the
+            # difference of the two did before the fusion (measured on HEAD); every other form is keyed by the observed variables
+            split = isinstance(obs_ds, xr.DataArray) and not is_complex and is_pair_based
+            for var in obs_names:
+                if split:
+                    targets = [(sv, sv) for sv in sol_names]
+                else:
+                    if var in sol_vars:
+                        sol_var = var
+                    elif by_name:
+                        # a grid the solution lacks is left out, as the Dataset operator leaves it
+                        sol_var = None
+                    else:
+                        sol_var = next(iter(sol_names), None)
+                    targets = [] if sol_var is None else [(var, sol_var)]
+                for out_var, sol_var in targets:
+                    obs_da = obs_vars[var]
+                    sol_da = sol_vars[sol_var]
+                    if not BatchCore._is_grid(obs_da):
+                        obs_da = obs_da.broadcast_like(sol_da.isel(date=0, drop=True) if is_date_based else sol_da)
+                    obs_da = obs_da.transpose('pair', 'y', 'x')
+                    sol_da = sol_da.transpose('date' if is_date_based else 'pair', 'y', 'x')
+                    ref = rep = None
+                    if is_date_based:
+                        # the positions of the pairs' dates in this burst's solution; a date it lacks RAISES
+                        index = xr.DataArray(np.arange(sol_da.sizes['date']), coords={'date': sol_da['date']}, dims='date')
+                        ref, rep = (index.sel(date=obs_ds[d].values).values for d in ('ref', 'rep'))
+                    w_data = None
+                    if weight is not None and key in weight:
+                        # the grid of the same name: _weight() raised for one it lacks
+                        w_da = BatchCore._weight_of(weight[key], out_var).transpose('pair', 'y', 'x')
+                        check(key, obs_da, w_da, 'weight', 'pair')
+                        w_data = w_da.data
+                    check(key, obs_da, sol_da, 'solution', 'pair')
+                    rmse_dask = utils_stats.rmse_pairs(obs_da.data, sol_da.data, w_data, mode=mode, ref=ref, rep=rep, moved=moved)
+                    coords = {k: v for k, v in obs_da.coords.items()
+                              if k in ('y', 'x', 'spatial_ref')}
+                    rmse_vars[out_var] = xr.DataArray(
+                        rmse_dask, dims=('y', 'x'), coords=coords)
+            if isinstance(obs_ds, xr.DataArray) and not rmse_vars:
                 continue
-            # a DataArray in, a DataArray out
-            out[key] = BatchCore._form(err_ds, rmse_vars, attrs=self[key].attrs)
-
+            if split:
+                out[key] = xr.Dataset(rmse_vars, attrs=self[key].attrs)
+            else:
+                # a DataArray in, a DataArray out
+                out[key] = BatchCore._form(obs_ds, rmse_vars, attrs=self[key].attrs)
         warn_secondary('rmse', moved)
-
         graph_check('rmse', out, [self, solution, weight])
         return Batch(out)
 
@@ -3464,7 +3522,7 @@ class BatchCore(dict):
                 # Single scalar (degree=0, single pair)
                 correction = xr.full_like(coord, float(coeff), dtype=float)
 
-            result[bid] = correction.rename(sample_var)
+            result[bid] = BatchCore._on_pair_chunks(correction, sample_da).rename(sample_var)
 
         # a correction is a polynomial, never re-converted: a BatchWrap does not wrap it
         return self._view(result)
@@ -4119,6 +4177,9 @@ class BatchCore(dict):
         already at, or coarser than, it -- returns the input unchanged. A burst
         with fewer pixels than one cell along y or x has no full cell and is
         left out of the result, as sel() leaves out a burst it emptied.
+
+        A variable along y or x alone (the `northing` and `easting` of
+        stack.transform()) takes the mean of the same windows along its axis.
         """
         if isinstance(new_spacing, (int, float)):
             new_spacing = (new_spacing, new_spacing)
@@ -4137,6 +4198,7 @@ class BatchCore(dict):
         # wavelength that grid was measured at.
         meta_keys = {}
         spatial = {}
+        lines = {}   # the variables along one of the grid's axes: they are on the grid, not metadata
         for key, ds in self.items():
             if isinstance(ds, xr.DataArray):
                 # a DataArray is its own grid and carries no metadata
@@ -4145,8 +4207,11 @@ class BatchCore(dict):
                 continue
             m = [v for v in ds.data_vars
                  if not (ds[v].ndim >= 2 and tuple(ds[v].dims[-2:]) == ('y', 'x'))]
-            meta_keys[key] = ds[m] if m else None
-            spatial[key] = ds[[v for v in ds.data_vars if v not in m]]
+            lines[key] = [v for v in m if ds[v].dims in (('y',), ('x',))]
+            meta = [v for v in m if v not in lines[key]]
+            meta_keys[key] = ds[meta] if meta else None
+            # the axes stay when no (y, x) plane is there to bring them
+            spatial[key] = ds[[v for v in ds.data_vars if v not in m]].assign_coords(y=ds['y'], x=ds['x'])
         # coarsen() leaves out a burst smaller than one cell; when every burst is, there is nothing to return
         if all(ds.sizes['y'] < yscale or ds.sizes['x'] < xscale for ds in self.values()):
             raise ValueError(f'ERROR: downsample({new_spacing[0]:g}, {new_spacing[1]:g}): every burst is smaller than one '
@@ -4167,6 +4232,14 @@ class BatchCore(dict):
                 result[key] = result[key].assign(
                     {v: md[v] for v in md.data_vars})
                 result[key].attrs = attrs
+            for v in lines.get(key, ()):
+                line = self[key][v]
+                dim, = line.dims
+                scale = {'y': yscale, 'x': xscale}[dim]
+                # the windows of the planes: from the coarse grid's first whole cell, the incomplete one trimmed
+                start = utils_xarray.coarsen_start(line, dim, scale)
+                line = line.isel({dim: slice(start, None)}).coarsen({dim: scale}, boundary='trim').reduce(mean64)
+                result[key] = result[key].assign({v: line.variable})
 
         # THE OUTPUT CHUNKS ARE coarsen()'s: each burst's own input chunks scaled by the window, whole windows. They
         # used to be rechunked here to a budget, and a size no chunk divides evenly (a prime) fell to 64-px chunks,
@@ -4208,7 +4281,8 @@ class BatchCore(dict):
         slice of every burst goes into the n-th slice of the output, and the
         output keeps the labels of the earliest burst (its dates or pairs, ref
         and rep). Bursts of different paths, whose labels differ, are combined
-        so too.
+        so too. The bursts must have equal counts of slices, and those of one path
+        the same days.
 
         THE NODATA VALUE IS SET BY THE DTYPE: NaN for float and complex grids,
         -1 for signed integers (fit1d_network level and conncomp), 0 for unsigned
@@ -4228,8 +4302,8 @@ class BatchCore(dict):
         chunks : str, int, or tuple, optional
             Spatial chunk size for processing. Options:
             - 'auto' (default): the output blocks follow the input blocks: a boundary where every burst has a block
-              boundary, joined up to the dask chunk size; where the bursts disagree, blocks of at most max(the chunk size,
-              twice the largest input block) per side, split at a burst's block boundary
+              boundary, joined up to the dask chunk size, all the dates of a stack chunk counted; where the bursts disagree,
+              blocks of at most max(the chunk size, twice the largest input block) per side, split at a burst's block boundary
             - int: use same chunk size for both y and x dimensions
             - tuple (y_chunk, x_chunk): explicit chunk sizes for each dimension
             Note: Only 2D spatial chunks are supported. The stack dimension
@@ -4253,6 +4327,8 @@ class BatchCore(dict):
         ValueError
             Nothing to merge: the batch has no bursts, or every burst is empty
             (e.g. after a spatial sel()). Empty bursts next to others are skipped.
+            Or the bursts have different counts of dates or pairs, or bursts of one
+            path hold different days at a position.
 
         Examples
         --------
@@ -4337,6 +4413,16 @@ class BatchCore(dict):
         first_pol = polarizations[0]
         first_datas = datas_by_pol[first_pol]
 
+        # Filter out empty bursts (e.g., after spatial .sel() subsetting)
+        # (not all of them: that raised above)
+        nonempty_indices = [i for i, ds in enumerate(first_datas) if ds.y.size > 0 and ds.x.size > 0]
+        if len(nonempty_indices) < len(first_datas):
+            burst_keys = [burst_keys[i] for i in nonempty_indices]
+            for pol in polarizations:
+                datas_by_pol[pol] = [datas_by_pol[pol][i] for i in nonempty_indices]
+            first_datas = datas_by_pol[first_pol]
+
+        from .Stack import _check_positions
         # Handle stack dimension - preserve original coordinate values. EACH VARIABLE ITS
         # OWN: a Stack's grids differ -- VV (date, y, x), ele (y, x) -- and the first
         # one's stack dimension indexed a 2-D grid as 3-D; a 2-D grid is one 'fake' slice
@@ -4346,20 +4432,21 @@ class BatchCore(dict):
             pdims = datas_by_pol[pol][0].dims
             if len(pdims) > 2:
                 stack_of[pol] = (pdims[0], datas_by_pol[pol][0][pdims[0]].values)
+                # combined by position: a burst with fewer or more slices has no place for them
+                by_count = {}
+                for k, d in zip(burst_keys, datas_by_pol[pol]):
+                    by_count.setdefault(d.sizes[pdims[0]], []).append(str(k))
+                if len(by_count) > 1:
+                    counts = '; '.join(f"{n} in {', '.join(ks) if len(ks) <= 3 else f'{len(ks)} bursts'}"
+                                       for n, ks in by_count.items())
+                    raise ValueError(f'ERROR: to_dataset(): {pol} has different {pdims[0]} counts: {counts}.')
+                if pdims[0] == 'date' and np.issubdtype(stack_of[pol][1].dtype, np.datetime64):
+                    _check_positions({k: d['date'].values for k, d in zip(burst_keys, datas_by_pol[pol])}, 'to_dataset')
             else:
                 stack_of[pol] = ('fake', [0])
-        first_datas = datas_by_pol[first_pol]
         stackvar, stackval = stack_of[first_pol]
 
         n_stack = len(stackval)
-
-        # Filter out empty bursts (e.g., after spatial .sel() subsetting)
-        # (not all of them: that raised above)
-        nonempty_indices = [i for i, ds in enumerate(first_datas) if ds.y.size > 0 and ds.x.size > 0]
-        if len(nonempty_indices) < len(first_datas):
-            for pol in polarizations:
-                datas_by_pol[pol] = [datas_by_pol[pol][i] for i in nonempty_indices]
-            first_datas = datas_by_pol[first_pol]
 
         # THE PLAN OF THE OUTPUT GRID (utils_xarray.mosaic_plan): the signed spacing of the first burst,
         # the union axes, the output blocks and the bursts of each block, from the coordinates and the input blocks
@@ -4368,8 +4455,12 @@ class BatchCore(dict):
         # each burst's merged grids' (y, x) input blocks: the 'auto' output blocks follow them
         yx_chunks = [[tuple((datas_by_pol[pol][i].chunks or tuple((s,) for s in datas_by_pol[pol][i].shape))[-2:])
                       for pol in polarizations] for i in range(len(first_datas))]
+        # an output block holds all the dates of a stack chunk: the bytes of one pixel of the largest grid (at least one
+        # complex128 value, the budget of the blocks of one date)
+        pixel_bytes = max([16] + [(max(d.chunks[0]) if d.chunks else d.shape[0]) * d.dtype.itemsize
+                                  for d in (datas_by_pol[pol][0] for pol in polarizations) if d.ndim > 2])
         plan = utils_xarray.mosaic_plan([d.y.values for d in first_datas], [d.x.values for d in first_datas],
-                                        dy, dx, chunks, yx_chunks=yx_chunks)
+                                        dy, dx, chunks, yx_chunks=yx_chunks, pixel_bytes=pixel_bytes)
         ys, xs = plan['ys'], plan['xs']
         y_sizes, x_sizes = plan['y_sizes'], plan['x_sizes']
         n_y_chunks, n_x_chunks = plan['n_y_chunks'], plan['n_x_chunks']
@@ -4548,7 +4639,8 @@ class BatchCore(dict):
         carrying the batch's variables as attributes. Pixels where every
         variable is NaN are not written -- a fit1d_network() model is mostly unsolved,
         and those rows would multiply the file by the coverage it does not
-        have. A third dimension becomes COLUMNS, one per date or pair, which
+        have. A third dimension becomes COLUMNS, one per date (`YYYYMMDD`) or
+        pair (`YYYYMMDD_YYYYMMDD`, its ref and rep dates), which
         is how a time series is carried in a vector table. A complex variable
         becomes `<name>_amp` and `<name>_phase` (degrees) -- the form the
         quantity is read in, and lossless, where `real`/`imag` are the fit's
@@ -4562,9 +4654,11 @@ class BatchCore(dict):
         raster the caller keeps; here the result is a FILE, and a scene of a
         few hundred million pixels never has to exist in memory. Each block is
         reduced to its finite points ON THE WORKER -- the same shape as
-        `snapshot()`'s batched writes -- and only those points travel. Blocks
-        go out `n_workers` at a time, so the cluster stays busy while the peak
-        stays at one batch of sparse tables.
+        `snapshot()`'s batched writes -- and only those points travel. The
+        blocks of all bursts are one graph: a step they share (a fit or a
+        trend of the whole burst) is computed once, and at most two blocks
+        per worker thread are computed or wait for the write, so the cluster
+        stays busy while the peak stays at that many sparse tables.
 
         THE BLOCKS ARE PASSED AS DELAYED BLOCKS, not as the dataset sliced
         inside the task: handing a dask-backed object to every task copies the
@@ -4614,6 +4708,7 @@ class BatchCore(dict):
         import dask
         import dask.array as da
         from tqdm.auto import tqdm
+        from .utils_dask import results_in_order
 
         if not self:
             raise ValueError('to_geopackage(): the batch is empty')
@@ -4626,33 +4721,19 @@ class BatchCore(dict):
         if overwrite and os.path.exists(filename):
             os.remove(filename)
 
-        try:
-            from dask.distributed import get_client
-            n_workers = max(len(get_client().nthreads()), 1)
-        except (ValueError, ImportError):
-            n_workers = 1
-
-        written = 0
-        pbar = tqdm(desc='GeoPackage...'.ljust(25), total=len(self))
+        # the tasks of every block of every burst, and what the writer needs to name their columns
+        tasks, layers = [], []
         for key, ds in self.items():
-            t0 = time.monotonic()
             names = [v for v in ds.data_vars
                      if ds[v].ndim >= 2 and ds[v].dims[-2:] == ('y', 'x')]
             if not names:
-                pbar.update(1)
                 continue
-            # the date or pair dimension of EACH variable, and its labels
-            dims_of, labels_of = {}, {}
+            # the labels of the date or pair dimension of EACH variable that has one
+            labels_of = {}
             for name in names:
-                dim = next((d for d in ('date', 'pair')
-                            if d in ds[name].dims), None)
-                dims_of[name] = dim
+                dim, labels = utils_xarray.stack_labels(ds[name])
                 if dim is not None:
-                    vals = np.asarray(ds[dim].values)
-                    labels_of[name] = [
-                        np.datetime_as_string(v, unit='D').replace('-', '')
-                        if np.issubdtype(vals.dtype, np.datetime64)
-                        else str(v) for v in vals]
+                    labels_of[name] = labels
 
             yv = np.asarray(ds['y'].values)
             xv = np.asarray(ds['x'].values)
@@ -4686,50 +4767,57 @@ class BatchCore(dict):
                 xsz = list(ychunks[dims.index('x')])
             yb = np.r_[0, np.cumsum(ysz)]
             xb = np.r_[0, np.cumsum(xsz)]
-
-            mode, rows = ('w' if overwrite else 'a'), 0
-            jobs = [(i, j) for i in range(len(ysz)) for j in range(len(xsz))]
-            for k in range(0, len(jobs), n_workers):
-                tasks = []
-                for i, j in jobs[k:k + n_workers]:
+            for i in range(len(ysz)):
+                for j in range(len(xsz)):
                     blocks = {n: (v[i, j] if v.ndim == 2 else v[0, i, j])
                               for n, v in dl.items()}
                     tasks.append(dask.delayed(BatchCore._gpkg_block)(
                         blocks, yv[yb[i]:yb[i + 1]], xv[xb[j]:xb[j + 1]],
                         decimals))
-                for out in dask.compute(*tasks):
-                    if out is None:
+            layers.append((key, len(names), labels_of, len(ysz) * len(xsz)))
+
+        written = 0
+        pbar = tqdm(desc='GeoPackage...'.ljust(25), total=len(self))
+        pbar.update(len(self) - len(layers))
+        # one graph of all blocks, written in their order
+        results = results_in_order(tasks)
+        for key, nvars, labels_of, nblocks in layers:
+            t0 = time.monotonic()
+            mode, rows = ('w' if overwrite else 'a'), 0
+            for _ in range(nblocks):
+                out = next(results)
+                if out is None:
+                    continue
+                cols = {}
+                for c, v in out.items():
+                    if c in ('y', 'x'):
                         continue
-                    cols = {}
-                    for c, v in out.items():
-                        if c in ('y', 'x'):
-                            continue
-                        # the trailing #i is the date/pair index, named here
-                        # where the labels of its own variable are known
-                        base, _, idx = c.rpartition('#')
-                        if base in labels_of:
-                            suf = idx.split('_', 1)
-                            lab = labels_of[base][int(suf[0])]
-                            c = (f'{base}_{lab}' if len(names) > 1 else lab)
-                            if len(suf) > 1:
-                                c = f'{c}_{suf[1]}'
-                        cols[c] = v
-                    gdf = gpd.GeoDataFrame(
-                        pd.DataFrame(cols),
-                        geometry=gpd.points_from_xy(out['x'], out['y']),
-                        crs=native_crs)
-                    if crs is not None:
-                        gdf = gdf.to_crs(crs)
-                    # ONE WRITER AT A TIME: append as the blocks arrive, so the
-                    # file grows and the client never holds the whole layer
-                    gdf.to_file(filename, layer=str(key), driver='GPKG',
-                                mode=mode)
-                    mode = 'a'
-                    rows += len(gdf)
-                    del gdf, cols
+                    # the trailing #i is the date/pair index, named here
+                    # where the labels of its own variable are known
+                    base, _, idx = c.rpartition('#')
+                    if base in labels_of:
+                        suf = idx.split('_', 1)
+                        lab = labels_of[base][int(suf[0])]
+                        c = (f'{base}_{lab}' if nvars > 1 else lab)
+                        if len(suf) > 1:
+                            c = f'{c}_{suf[1]}'
+                    cols[c] = v
+                gdf = gpd.GeoDataFrame(
+                    pd.DataFrame(cols),
+                    geometry=gpd.points_from_xy(out['x'], out['y']),
+                    crs=native_crs)
+                if crs is not None:
+                    gdf = gdf.to_crs(crs)
+                # ONE WRITER AT A TIME: append as the blocks arrive, so the
+                # file grows and the client never holds the whole layer
+                gdf.to_file(filename, layer=str(key), driver='GPKG',
+                            mode=mode)
+                mode = 'a'
+                rows += len(gdf)
+                del gdf, cols, out
             written += rows
             if debug:
-                print(f'DEBUG: {key}  {rows:,} points from {len(jobs)} block(s)'
+                print(f'DEBUG: {key}  {rows:,} points from {nblocks} block(s)'
                       f'   {time.monotonic() - t0:.1f}s', flush=True)
             pbar.update(1)
         pbar.close()
@@ -4745,9 +4833,14 @@ class BatchCore(dict):
         as a polygon rectangle. All data variables (VV, VH, etc.) are preserved
         as properties in each feature. Coordinates are rounded to 6 digits.
 
-        A pixel with a NaN in ANY variable is dropped: the merged dataset's
-        table keeps only its complete rows (unlike to_geopackage(), which
-        keeps a pixel where any variable holds a value).
+        A date or pair dimension becomes PROPERTIES, one per date (`YYYYMMDD`)
+        or pair (`YYYYMMDD_YYYYMMDD`, its ref and rep dates), after the name of
+        the variable when there are several, as in to_geopackage().
+
+        A pixel with a NaN in ANY variable without dates or pairs is dropped
+        (unlike to_geopackage(), which keeps a pixel where any variable holds a
+        value), and so is a pixel without a value at any date or pair; a date
+        or pair without a value at a kept pixel is null.
 
         Parameters
         ----------
@@ -4804,8 +4897,23 @@ class BatchCore(dict):
         data_vars = [v for v in ds.data_vars
                     if 'y' in ds[v].dims and 'x' in ds[v].dims]
 
-        # Convert to dataframe and drop NaN rows
-        df = ds.to_dataframe().dropna().reset_index()
+        # ONE COLUMN PER DATE OR PAIR, named as to_geopackage() names it: one row, and one feature, per pixel
+        grids, stacked = {}, []
+        for v in data_vars:
+            dim, labels = utils_xarray.stack_labels(ds[v])
+            if dim is None:
+                grids[v] = ds[v].reset_coords(drop=True)
+            for i, label in enumerate(labels):
+                name = f'{v}_{label}' if len(data_vars) > 1 else label
+                grids[name] = ds[v].isel({dim: i}).reset_coords(drop=True)
+                stacked.append(name)
+
+        # Convert to dataframe (one compute of all columns) and drop NaN rows
+        df = xr.Dataset(grids).compute().to_dataframe()
+        df = df.dropna(subset=[c for c in grids if c not in stacked])
+        if stacked:
+            df = df.dropna(subset=stacked, how='all')
+        df = df.reset_index()
 
         if df.empty:
             return None
@@ -4814,11 +4922,11 @@ class BatchCore(dict):
         dy, dx = self.spacing
 
         rectangles = utils_export.pixel_rectangles(df['x'].values, df['y'].values, abs(dx)/2, abs(dy)/2,
-                                                   dtype=df.values.dtype)
+                                                   dtype=df[['y', 'x']].values.dtype)
 
         # Build GeoDataFrame with rectangles
         gdf = gpd.GeoDataFrame(
-            df[['y', 'x'] + data_vars],
+            df[['y', 'x'] + list(grids)],
             geometry=[shapely.geometry.Polygon(r) for r in rectangles],
             crs=self.crs
         )
@@ -4830,7 +4938,7 @@ class BatchCore(dict):
         # Reproject if CRS specified, round values to 3 digits and coordinates to 6 digits
         if crs is not None:
             gdf = gdf.to_crs(crs)
-        for col in data_vars:
+        for col in gdf.columns.drop('geometry'):
             gdf[col] = utils_export.rounded(gdf[col], decimals)
         gdf.geometry = utils_export.snap_geometry(gdf.geometry)
 
@@ -4873,6 +4981,9 @@ class BatchCore(dict):
         topography of the data grid is interpolated linearly to the overlay grid, and takes the nearest pixel where the linear
         stencil reaches a gap. For more precision downsample the transform's ``ele`` to the grid of the data or of the overlay.
 
+        With an overlay the data are interpolated linearly to its nodes: a wrapped phase by its phasor, so no value between
+        two pixels crosses the wrap, and an integer or boolean grid by the nearest pixel.
+
         Examples
         --------
         >>> velocity.to_vtk('velocity', transform=stack)
@@ -4885,6 +4996,7 @@ class BatchCore(dict):
         from vtk import vtkStructuredGridWriter, VTK_BINARY
         from .utils_vtk import as_vtk
         from .Batch import Batch
+        from .BatchWrap import BatchWrap
         from .Stack import Stack
 
         # If Stack passed, get transform from it
@@ -4944,7 +5056,10 @@ class BatchCore(dict):
         # and computing here avoids dask graph issues (stale rechunk keys
         # when downsample/coarsen layers are combined with to_dataset mosaic).
         # the (y, x) variables only, a Dataset for one burst or many (to_dataset())
-        merged = _skip_nodata(self.to_dataset(compute=True))
+        merged = self.to_dataset(compute=True)
+        # the integer and boolean grids, float below with their nodata as NaN
+        discrete = {v for v in merged.data_vars if merged[v].dtype.kind in 'biu'}
+        merged = _skip_nodata(merged)
 
         # Get transform elevation merged via to_dataset()
         topo_merged = None
@@ -4994,25 +5109,7 @@ class BatchCore(dict):
                 ref_da = export_items[0][1]
                 layers = []
 
-                ov = None
-                if overlay is not None:
-                    if not isinstance(overlay, xr.DataArray):
-                        raise TypeError("overlay must be an xarray.DataArray")
-                    ov = overlay
-                    if 'band' not in ov.dims:
-                        ov = ov.expand_dims('band')
-                    y_min, y_max = float(ref_da.y.min()), float(ref_da.y.max())
-                    x_min, x_max = float(ref_da.x.min()), float(ref_da.x.max())
-                    try:
-                        ov_y_asc = len(ov.y) < 2 or float(ov.y[1]) > float(ov.y[0])
-                        ov_x_asc = len(ov.x) < 2 or float(ov.x[1]) > float(ov.x[0])
-                        y_slice = slice(y_min, y_max) if ov_y_asc else slice(y_max, y_min)
-                        x_slice = slice(x_min, x_max) if ov_x_asc else slice(x_max, x_min)
-                        ov = ov.sel(y=y_slice, x=x_slice)
-                    except Exception:
-                        pass
-                    if ov.size == 0:
-                        ov = None
+                ov = utils_xarray.overlay_crop(overlay, ref_da) if overlay is not None else None
 
                 target_y = ov.y if ov is not None else ref_da.y
                 target_x = ov.x if ov is not None else ref_da.x
@@ -5044,7 +5141,8 @@ class BatchCore(dict):
                 for pair_label, da_item in export_items:
                     var_name = pair_label if pair_label is not None else data_var
                     if ov is not None:
-                        da_item = da_item.interp(y=target_y, x=target_x, method='linear')
+                        da_item = utils_xarray.overlay_values(da_item, target_y, target_x, wrap=isinstance(self, BatchWrap),
+                                                              discrete=data_var in discrete)
                     layers.append(da_item.rename(var_name))
 
                 ds_out = xr.merge(layers, compat='override', join='left')
@@ -5203,24 +5301,9 @@ class BatchCore(dict):
                                 topo_da = topo_da.where(np.isfinite(base_da_item))
                             layers.append(topo_da.rename('z'))
 
-                    if overlay is not None:
-                        if not isinstance(overlay, xr.DataArray):
-                            raise TypeError("overlay must be an xarray.DataArray")
-
-                        ov = overlay
-                        if 'band' not in ov.dims:
-                            ov = ov.expand_dims('band')
-                        try:
-                            ov = ov.sel(y=slice(float(base_da_item.y.min()), float(base_da_item.y.max())),
-                                        x=slice(float(base_da_item.x.min()), float(base_da_item.x.max())))
-                        except Exception:
-                            try:
-                                ov = ov.sel(lat=slice(float(base_da_item.lat.min()), float(base_da_item.lat.max())),
-                                            lon=slice(float(base_da_item.lon.min()), float(base_da_item.lon.max())))
-                            except Exception:
-                                pass
-                        ov = _interp_to_grid(ov, base_da_item)
-                        layers.append(ov.rename('colors'))
+                    ov = utils_xarray.overlay_crop(overlay, base_da_item) if overlay is not None else None
+                    if ov is not None:
+                        layers.append(_interp_to_grid(ov, base_da_item).rename('colors'))
 
                     ds_out = xr.merge(layers, compat='override', join='left')
                     vtk_grid = as_vtk(ds_out)
@@ -5571,7 +5654,8 @@ class BatchCore(dict):
                 raise ValueError(f"Composite mode requires exactly 2 polarizations, found {len(polarizations)}: {polarizations}. "
                                "Pre-select polarizations using batch[[pol1, pol2]].plot(composite=True)")
 
-            pol1, pol2 = polarizations[0], polarizations[1]
+            from .Batch import Batch
+            pol1, pol2 = Batch._copol_first(polarizations)
             fg = plot_composite(pol1, pol2)
             return [fg]
 
@@ -5743,11 +5827,18 @@ class BatchCore(dict):
 
     @staticmethod
     def _path_subswath(bid: str) -> tuple[str, str]:
-        """The path and the subswath of a burst or scene name: the first and the third part of 'path_burst_subswath'
-        ('123_262883_IW2'). A name of fewer parts is of a mission without subswaths ('113_079', NISAR track_frame): the
-        subswath is '', the same for all its scenes, so the scenes of one path count as one swath."""
-        parts = bid.split('_')
-        return parts[0], parts[2] if len(parts) > 2 else ''
+        """The path and the subswath of a burst or scene name 'path_burst_subswath' ('123_262883_IW2'); the path of an ESA
+        scene has its prefix ('ENV_399_2781_IS2': 'ENV_399', Stack._burst_path). A name without the third part is of a mission
+        without subswaths ('113_079', NISAR track_frame): the subswath is '', the same for all its scenes, so the scenes of one
+        path count as one swath.
+
+        >>> BatchCore._path_subswath('ENV_399_2781_IS2')
+        ('ENV_399', 'IS2')
+        """
+        from .Stack import _burst_path
+        path = _burst_path(bid)
+        parts = bid[len(path):].split('_')
+        return path, parts[2] if len(parts) > 2 else ''
 
     def residuals(self, polarization: str | None = None, debug: bool = False) -> float | list[float]:
         """
@@ -5771,6 +5862,7 @@ class BatchCore(dict):
             Single pair: Weighted mean absolute median phase discrepancy in radians.
             Multiple pairs: List of discrepancies, one per pair.
             0.0 = perfect alignment, π = maximum discrepancy (for wrapped phase).
+            NaN = the bursts overlap by their extents, but no overlap of the pair has a valid pixel.
 
             Practical interpretation:
 
@@ -5789,7 +5881,10 @@ class BatchCore(dict):
         """
         from .Batch import Batch
         from .BatchWrap import BatchWrap
-        import dask
+        import uuid
+        from dask._task_spec import Task
+        from dask.delayed import Delayed
+        from dask.highlevelgraph import HighLevelGraph
 
         # Determine if we need circular statistics based on class type
         if isinstance(self, BatchWrap):
@@ -5840,33 +5935,14 @@ class BatchCore(dict):
         if debug:
             print(f'residuals: found {len(overlap_pairs)} overlap pairs, {n_pairs} pair(s)', flush=True)
 
-        # Build all lazy phase differences (dask graphs)
-        jobs = []
-        lazy_diffs = []
-        for id1, id2 in overlap_pairs:
-            i1 = BatchCore._vars_of(self[id1])[polarization]
-            i2 = BatchCore._vars_of(self[id2])[polarization]
-
-            for pair_idx in range(n_pairs):
-                i1_p = i1.isel(pair=pair_idx) if 'pair' in i1.dims else i1
-                i2_p = i2.isel(pair=pair_idx) if 'pair' in i2.dims else i2
-                phase_diff = utils_align.overlap_difference(i1_p, i2_p)
-                jobs.append((id1, id2, pair_idx))
-                lazy_diffs.append(phase_diff)
-
-        # Compute all phase differences at once - dask schedules efficiently
+        # one task per overlap and pair chunk, which returns its terms only
+        name = f'residuals-{uuid.uuid4().hex}'
+        refs, layer, arrays = self._overlap_tasks(name, polarization, overlap_pairs, utils_align.overlap_terms,
+                                                  lambda id1, id2, first_pair: (id1, id2, first_pair, use_circular, None))
+        layer[name] = Task(name, utils_align.join_terms, *refs)
         if debug:
-            print(f'Computing {len(lazy_diffs)} phase differences...', flush=True)
-        computed_diffs = dask.compute(*lazy_diffs)
-
-        # Process computed results
-        results = []
-        for (id1, id2, pair_idx), phase_diff in zip(jobs, computed_diffs):
-            term = utils_align.overlap_residual(phase_diff.values, use_circular)
-            if term is None:
-                continue
-            abs_discrepancy, weight, median_diff = term
-            results.append((pair_idx, abs_discrepancy, weight, id1, id2, median_diff))
+            print(f'Computing {len(overlap_pairs) * n_pairs} phase differences...', flush=True)
+        results = Delayed(name, HighLevelGraph.from_collections(name, layer, dependencies=arrays)).compute()
 
         discrepancies = utils_align.residual_mean([(r[0], r[1], r[2]) for r in results], n_pairs)
 
@@ -5877,6 +5953,77 @@ class BatchCore(dict):
         if n_pairs == 1 and not has_pair_dim:
             return discrepancies[0]
         return discrepancies
+
+    def _overlap_tasks(self, name: str, polarization: str, overlap_pairs: list, func, args) -> tuple:
+        """
+        The tasks over the burst overlaps for _align_coeffs() and residuals(): one per overlap and pair chunk.
+
+        A task takes the stored blocks its two overlap windows cross (the chunks as they are, no rechunk layer) and returns
+        only scalars, so no task and no client holds the overlaps of all bursts or of all pairs. All tasks are entries of
+        ONE graph layer: a layer per task would be merged again into the graph of every coefficient.
+
+        Parameters
+        ----------
+        name : str
+            The name of the graph layer, unique per call; the keys are derived from it.
+        polarization : str
+            The variable to read.
+        overlap_pairs : list
+            The overlapping bursts (id1, id2).
+        func : callable
+            The kernel: func(coords1, coords2, boxes, plans, *args, *blocks), see utils_align.overlap_offsets().
+        args : callable
+            args(id1, id2, first_pair) gives the kernel's own arguments, first_pair the index of the chunk's first pair.
+
+        Returns
+        -------
+        tuple
+            (refs, layer, arrays): the references of the tasks, the pair chunks in order within each overlap; the layer's
+            entries; the bursts' arrays it depends on.
+
+        Examples
+        --------
+        >>> refs, layer, arrays = intfs._overlap_tasks('offsets-1', 'VV', [(id1, id2)], utils_align.overlap_offsets,
+        ...                                            lambda id1, id2, first_pair: (0, 'median', True))
+        """
+        import dask.array as da
+        from dask._task_spec import DataNode, Task, TaskRef
+
+        prefix, _, token = name.partition('-')
+        refs, layer, arrays, coords = [], {}, {}, {}
+        for bid in sorted({bid for pair in overlap_pairs for bid in pair}):
+            grid = BatchCore._vars_of(self[bid])[polarization].transpose(..., 'y', 'x')
+            arrays[bid] = grid.data if isinstance(grid.data, da.Array) else da.from_array(grid.data, chunks=grid.shape)
+            coords[bid] = (grid.y.values, grid.x.values)
+            # the coordinates of a burst are one entry its tasks share, not a copy in each of them
+            key = (f'{prefix}-coords-{token}', bid)
+            layer[key] = DataNode(key, coords[bid])
+
+        # every burst is counted, also one that overlaps none: the caller takes the number of pairs from the first
+        counts = {bid: BatchCore._vars_of(ds)[polarization].isel(y=0, x=0).size for bid, ds in self.items()
+                  if polarization in BatchCore._vars_of(ds)}
+        if len(set(counts.values())) > 1:
+            raise ValueError(f'ERROR: the bursts have different numbers of pairs: {counts}.')
+
+        for k, (id1, id2) in enumerate(overlap_pairs):
+            (y1, x1), (y2, x2) = coords[id1], coords[id2]
+            rows, cols = utils_align.overlap_window(y1, y2, x1, x2)
+            spans = [None]
+            if arrays[id1].ndim > 2:
+                edges = np.cumsum((0,) + arrays[id1].chunks[0]).tolist()
+                spans = list(zip(edges[:-1], edges[1:]))
+            boxes, windows = [], []
+            for bid in (id1, id2):
+                y, x = coords[bid]
+                box = utils_align.window_span(y, rows.start, rows.stop) + utils_align.window_span(x, cols.start, cols.stop)
+                boxes.append(box)
+                windows.append(window_blocks(arrays[bid], spans, box[:2], box[2:]))
+            for c, (span, (refs1, plan1), (refs2, plan2)) in enumerate(zip(spans, *windows)):
+                key = (f'{prefix}-overlap-{token}', k, c)
+                layer[key] = Task(key, func, TaskRef((f'{prefix}-coords-{token}', id1)), TaskRef((f'{prefix}-coords-{token}', id2)),
+                                  tuple(boxes), (plan1, plan2), *args(id1, id2, span[0] if span else 0), *refs1, *refs2)
+                refs.append(TaskRef(key))
+        return refs, layer, list(arrays.values())
 
     def _align_coeffs(self,
             degree: int = 0,
@@ -5909,8 +6056,8 @@ class BatchCore(dict):
             If True, also return input residuals (before correction). Default is False.
         lazy_residual : bool, optional
             degree=0 only. If True, also return the residual AFTER subtracting the offsets, by the measure of
-            residuals(), as a lazy float32 dask array (pair,) (0-d without a pair dimension). The solve task
-            takes it from the overlaps it already holds: no second pass over the grids. Default is False.
+            residuals(), as a lazy float32 dask array (pair,) (0-d without a pair dimension). It is taken by one
+            more task per overlap and pair chunk, after the solve, from the same blocks. Default is False.
 
         Returns
         -------
@@ -5944,9 +6091,11 @@ class BatchCore(dict):
         """
         from .Batch import Batch
         from .BatchWrap import BatchWrap
-        import dask
+        import uuid
         import dask.array as _da
-        import itertools
+        from dask._task_spec import Task, TaskRef
+        from dask.delayed import Delayed
+        from dask.highlevelgraph import HighLevelGraph
 
         # Determine if we need circular statistics based on class type
         if isinstance(self, BatchWrap):
@@ -5980,14 +6129,17 @@ class BatchCore(dict):
         if debug:
             print(f'_align_coeffs(degree={degree}): {n_bursts} bursts, {n_pairs} pair(s), pol={polarization}', flush=True)
 
-        # Extract pathNumber and subswath from burst ID ("123_262883_IW2", or "113_079" without a subswath)
-        # Used to skip same-path different-subswath overlaps (small x-extent, diagonal connection)
-        # but allow cross-path overlaps which can have large x-extent with significant iono ramps
+        # Extract pathNumber and subswath from burst ID ("123_262883_IW2", "ENV_399_2781_IS2", or "113_079" without a subswath)
+        # A ramp is not measured in same-path different-subswath overlaps (small x-extent, diagonal connection),
+        # but in cross-path overlaps, which can have large x-extent with significant iono ramps
         burst_path = {}  # pathNumber (e.g., '33')
-        burst_subswath = {}  # subswath (e.g., 'IW3'), '' for a mission without subswaths: no overlap is skipped
+        burst_subswath = {}  # subswath (e.g., 'IW3'), '' for a mission without subswaths
         for bid in ids:
             if degree == 1:
                 burst_path[bid], burst_subswath[bid] = BatchCore._path_subswath(bid)
+
+        def across_subswaths(id1, id2):
+            return burst_path[id1] == burst_path[id2] and burst_subswath[id1] != burst_subswath[id2]
 
         extents = {}
         x_centers = {}
@@ -6008,23 +6160,16 @@ class BatchCore(dict):
         _y_descending = len(_sample_y) > 1 and _sample_y[0] > _sample_y[-1]
 
         # Find overlapping burst pairs
-        # For degree=1 (ramp), skip same-path cross-subswath overlaps (small x-extent, diagonal)
-        # but allow cross-path overlaps which have large x-extent with significant iono ramps
+        # For degree=1 (ramp), same-path cross-subswath overlaps (small x-extent, diagonal) show no ramp: for wrapped
+        # phase they give the offset and tie the ramps of their bursts, for real phase they are skipped
         # For degree=0 (offset), use all overlaps including cross-subswath
         all_overlap_pairs = []
         cross_subswath_skipped = 0
         for i, j in utils_align.overlap_pairs([extents[bid] for bid in ids]):
             id1, id2 = ids[i], ids[j]
-            if degree == 1:
-                # For ramp estimation, skip same-path cross-subswath overlaps (diagonal, small x-extent)
-                # but allow cross-path overlaps - they have large x-extent with iono ramp differences
-                path1, path2 = burst_path[id1], burst_path[id2]
-                sw1, sw2 = burst_subswath[id1], burst_subswath[id2]
-                if path1 == path2 and sw1 != sw2:
-                    # Same path, different subswath: diagonal overlap, skip
-                    cross_subswath_skipped += 1
-                    continue
-                # Same path + same subswath (along-track) or different paths: allow
+            if degree == 1 and not use_circular and across_subswaths(id1, id2):
+                cross_subswath_skipped += 1
+                continue
             all_overlap_pairs.append((id1, id2))
 
         if debug:
@@ -6032,138 +6177,19 @@ class BatchCore(dict):
             if degree == 1 and cross_subswath_skipped > 0:
                 print(f'  (skipped {cross_subswath_skipped} same-path cross-subswath pairs for ramp estimation)', flush=True)
 
-        # Pass raw burst data arrays (not pre-computed diffs) to a single
-        # delayed task. This creates N_bursts graph dependencies instead of
-        # N_overlaps*3 layers from xarray diff operations, keeping the graph
-        # minimal for downstream dissolve().
-
-        # Each burst goes to the solve as the strips it needs: the exact union of its overlap windows with its partners
-        # in all_overlap_pairs (a window is the box of the overlap in the burst's own index space; a burst without
-        # overlaps reads nothing). The union is cut into disjoint boxes, and ONE kernel per burst joins the stored blocks
-        # those boxes cross, as numpy inside its task: the chunks are read as they are, no rechunk layer.
-        def _span(coord, lo, hi):
-            """The slice of the monotonic coordinates inside [lo, hi]."""
-            idx = np.nonzero((coord >= lo) & (coord <= hi))[0]
-            return slice(int(idx[0]), int(idx[-1]) + 1) if idx.size else slice(0, 0)
-
-        def _minus(p, o):
-            """The boxes (y0, y1, x0, x1) of p outside the box o: disjoint, up to four."""
-            if p[0] >= o[1] or o[0] >= p[1] or p[2] >= o[3] or o[2] >= p[3]:
-                return [p]
-            out = []
-            if p[0] < o[0]:
-                out.append((p[0], o[0], p[2], p[3]))
-            if o[1] < p[1]:
-                out.append((o[1], p[1], p[2], p[3]))
-            y0, y1 = max(p[0], o[0]), min(p[1], o[1])
-            if p[2] < o[2]:
-                out.append((y0, y1, p[2], o[2]))
-            if o[3] < p[3]:
-                out.append((y0, y1, o[3], p[3]))
-            return out
-
-        def _disjoint(boxes):
-            """The boxes cut into disjoint boxes that cover exactly their union."""
-            out = []
-            for b in boxes:
-                pieces = [b]
-                for o in out:
-                    pieces = [q for p in pieces for q in _minus(p, o)]
-                out.extend(pieces)
-            return out
-
-        def _crossings(chunks, lo, hi):
-            """Per stored block of one axis that [lo, hi) crosses: (block, slice in the block, slice in the box)."""
-            out, off = [], 0
-            for k, n in enumerate(chunks):
-                a, z = max(off, lo), min(off + n, hi)
-                if a < z:
-                    out.append((k, slice(a - off, z - off), slice(a - lo, z - lo)))
-                off += n
-            return out
-
-        def _strips(da, boxes):
-            """The boxes of a burst's array as [(box, numpy array)]. The stored blocks the boxes cross are the inputs of
-            ONE task (no rechunk, no copy of the whole burst); a numpy array is sliced."""
-            if not boxes:
-                return []
-            arr = da.data
-            ydim, xdim = da.dims.index('y'), da.dims.index('x')
-            if not hasattr(arr, 'to_delayed'):
-                index = [slice(None)] * da.ndim
-                out = []
-                for b in boxes:
-                    index[ydim], index[xdim] = slice(b[0], b[1]), slice(b[2], b[3])
-                    out.append((b, np.asarray(arr)[tuple(index)]))
-                return out
-            blocks = arr.to_delayed(optimize_graph=False)
-            need, pos, shapes, plans = [], {}, [], []
-            for b in boxes:
-                rng = [(0, sum(c)) for c in arr.chunks]
-                rng[ydim], rng[xdim] = (b[0], b[1]), (b[2], b[3])
-                per_dim = [_crossings(arr.chunks[d], lo, hi) for d, (lo, hi) in enumerate(rng)]
-                plan = []
-                for combo in itertools.product(*per_dim):
-                    idx = tuple(c[0] for c in combo)
-                    if idx not in pos:
-                        pos[idx] = len(need)
-                        need.append(blocks[idx])
-                    plan.append((pos[idx], tuple(c[1] for c in combo), tuple(c[2] for c in combo)))
-                shapes.append(tuple(hi - lo for lo, hi in rng))
-                plans.append(plan)
-
-            def _join(*blocks_in):
-                out = []
-                for b, shape, plan in zip(boxes, shapes, plans):
-                    res = np.empty(shape, dtype=arr.dtype)
-                    for p, src, dst in plan:
-                        res[dst] = np.asarray(blocks_in[p])[src]
-                    out.append((b, res))
-                return out
-            return dask.delayed(_join, pure=False)(*need)
-
-        coords = {}
-        for bid in ids:
-            da = self[bid][polarization]
-            coords[bid] = (da.y.values, da.x.values)
-        pair_boxes = []  # per overlap pair: the window box in the index space of its first and of its second burst
-        burst_boxes = {bid: [] for bid in ids}
-        for id1, id2 in all_overlap_pairs:
-            e1, e2 = extents[id1], extents[id2]
-            win = (max(e1[0], e2[0]), min(e1[1], e2[1]), max(e1[2], e2[2]), min(e1[3], e2[3]))
-            pb = []
-            for bid in (id1, id2):
-                y, x = coords[bid]
-                sy, sx = _span(y, win[0], win[1]), _span(x, win[2], win[3])
-                box = (sy.start, sy.stop, sx.start, sx.stop)
-                pb.append(box)
-                burst_boxes[bid].append(box)
-            pair_boxes.append(tuple(pb))
-
-        burst_data = []
-        for bid in ids:
-            cover = _disjoint([b for b in burst_boxes[bid] if b[1] > b[0] and b[3] > b[2]])
-            burst_data.append(_strips(self[bid][polarization], cover))
-        burst_y = [coords[bid][0] for bid in ids]
-        burst_x = [coords[bid][1] for bid in ids]
-
         if debug:
             print(f'Building lazy graph for {len(all_overlap_pairs)} overlap pairs, {len(ids)} bursts...', flush=True)
 
-        # Single delayed task: receives resolved burst strips, computes overlaps + diffs internally, then solves.
-        def _align_coeffs_all(*burst_strips):
-            return utils_align.solve_coefficients(burst_strips, ids, burst_y, burst_x, all_overlap_pairs, pair_boxes,
-                                                  n_pairs, has_pair_dim, degree, method, use_circular, x_centers,
-                                                  return_residuals, lazy_residual)
-
-        # Single delayed call — dask resolves the burst strips before calling.
-        # A UNIQUE KEY PER CALL (pure=False): the arrays reach the task through
-        # finalize keys that dask names anew in every graph, so a pure key named the
-        # same task over different dependencies in two consecutive computes. When the
-        # second graph reached the scheduler before the first one's release, the
-        # scheduler kept the stale task (dask issue 9888) and the compute failed with
-        # KeyError ('held-sub-sub-...') or an AssertionError on a TaskState.
-        solve_result = dask.delayed(_align_coeffs_all, pure=False)(*burst_data)
+        # One task per overlap and pair chunk returns the overlap's offset, ramp, centre and weight; one small task
+        # solves all pairs from these scalars. The keys are unique per call.
+        name = f'align-{uuid.uuid4().hex}'
+        refs, layer, arrays = self._overlap_tasks(
+            name, polarization, all_overlap_pairs, utils_align.overlap_offsets,
+            lambda id1, id2, first_pair: (0 if degree == 1 and across_subswaths(id1, id2) else degree, method, use_circular))
+        one_path = [degree == 1 and burst_path[id1] == burst_path[id2] for id1, id2 in all_overlap_pairs]
+        layer[name] = Task(name, utils_align.solve_coefficients, ids, all_overlap_pairs, one_path, n_pairs, has_pair_dim, degree,
+                           use_circular, x_centers, return_residuals, lazy_residual, *refs)
+        solve_result = Delayed(name, HighLevelGraph.from_collections(name, layer, dependencies=arrays))
 
         # Extract per-burst dask 0-d arrays from delayed solve result
         offsets_part = solve_result['offsets']
@@ -6199,8 +6225,14 @@ class BatchCore(dict):
                 print(f'Input residuals: {residuals_out}', flush=True)
             out += (residuals_out,)
         if lazy_residual:
-            out += (_da.from_delayed(solve_result['residual_after'],
-                                     shape=(n_pairs,) if has_pair_dim else (), dtype=np.float32),)
+            # the median of the wrapped difference depends on the offset taken out, so the terms need the solution
+            name = f'align_residual-{uuid.uuid4().hex}'
+            refs, layer, arrays = self._overlap_tasks(name, polarization, all_overlap_pairs, utils_align.overlap_terms,
+                                                      lambda id1, id2, first_pair: (id1, id2, first_pair, use_circular,
+                                                                                    TaskRef(solve_result.key)))
+            layer[name] = Task(name, utils_align.residual_after, n_pairs, has_pair_dim, *refs)
+            graph = HighLevelGraph.from_collections(name, layer, dependencies=arrays + [solve_result])
+            out += (_da.from_delayed(Delayed(name, graph), shape=(n_pairs,) if has_pair_dim else (), dtype=np.float32),)
 
         return out[0] if len(out) == 1 else out
 
@@ -6234,7 +6266,8 @@ class BatchCore(dict):
         Lazy: nothing is computed at call time (return_residuals and debug excepted).
         Every burst's output carries a 'residual' variable (pair,): the residual
         after the alignment per pair, the measure of residuals(), lazy, taken
-        from the overlaps the solve already holds. No warning is printed for a
+        from the same blocks as the solve, NaN for a pair whose overlaps hold no
+        valid pixel. No warning is printed for a
         pair whose residual rose; select on the variable instead, e.g.
         aligned.sel(pair=aligned.residual < 0.5).
 
@@ -6243,7 +6276,13 @@ class BatchCore(dict):
         degree : int, optional
             Correction degree:
             - 0 (default): Offset-only correction (faster, good overlap alignment)
-            - 1: Offset + linear ramp correction (better fringe continuity)
+            - 1: Offset + linear ramp correction (better fringe continuity). It needs
+              overlapping paths: an x ramp of wrapped or complex phase is taken from an
+              overlap that is at a given y at least a quarter as wide as the narrower
+              burst. The overlaps inside one path are thin tilted strips and give no
+              such ramp: the bursts and subswaths of a path that overlap share the
+              ramp found where the paths overlap, and a single path of wrapped or
+              complex phase gets the result of degree=0.
         method : str, optional
             Estimation method: 'median' (robust, default) or 'mean' (faster).
         polarization : str, optional
@@ -6298,10 +6337,14 @@ class BatchCore(dict):
         4. Combine into final [ramp, offset] coefficients
 
         Ramp estimation uses:
-        - Same-path, same-subswath overlaps (along-track, y-direction)
         - Cross-path overlaps (can have large x-extent with significant iono ramps)
+        - Same-path, same-subswath overlaps (along-track, y-direction), for wrapped
+          and complex phase only those wide enough at a given y; the bursts of the
+          thinner ones share one ramp
 
-        It skips same-path, cross-subswath overlaps (diagonal, small x-extent).
+        Same-path, cross-subswath overlaps (diagonal, small x-extent) give no ramp:
+        for wrapped and complex phase their bursts share one, for real phase they
+        are skipped.
 
         This 3-step approach achieves better fringe continuity than single-step
         methods because it separates the offset and ramp estimation, avoiding
@@ -6498,9 +6541,10 @@ class BatchCore(dict):
         - Returns lazy data, processes per burst replacing polarization variables
         - The output keeps the input's pair (date) chunks: one task per pair chunk and burst
         """
-        import warnings
-        import dask
+        import uuid
         import dask.array as da
+        from dask._task_spec import Task
+        from dask.highlevelgraph import HighLevelGraph
         from .BatchWrap import BatchWrap
 
         if len(self) <= 1:
@@ -6533,12 +6577,10 @@ class BatchCore(dict):
             total_overlaps = sum(len(v) for v in overlapping_map.values())
             print(f'dissolve: STRtree found {total_overlaps} burst overlaps', flush=True)
 
-        # Build output — one dask.delayed task per burst, per pol and per input pair (date) chunk: the output keeps the
-        # input's pair chunks.
-        # Pass raw dask arrays (not xarray DataArrays) to avoid expensive
-        # xarray __dask_graph__() calls during dask.delayed graph construction.
-        # The _dissolve_raw_for_dask function receives numpy arrays (dask resolves
-        # them) and reconstructs minimal xarray DataArrays for coord matching.
+        # Build output: one task per burst, per pol and per input pair (date) chunk: the output keeps the input's pair chunks.
+        # A task depends on the stored blocks it reads by their keys in the input's own graph (utils_dask.window_blocks), so
+        # the tasks of neighbouring bursts share them and the upstream runs once. An array handed to dask.delayed is
+        # optimised and renamed alone for every task instead, and each task then runs the upstream again.
         output = {}
         for burst_idx, bid in enumerate(burst_ids):
             overlapping_indices = overlapping_map[burst_idx]
@@ -6557,59 +6599,33 @@ class BatchCore(dict):
                 da_current = vars_of[bid][pol]
                 das_others = [ds[pol] for ds in ds_others]
 
-                # Extract raw arrays and numpy coordinates.
-                # Raw dask arrays have O(1) __dask_graph__() (direct attribute),
-                # vs xarray DataArrays which create temp Dataset each call.
-                current_arr = da_current.data
-                current_y = da_current.y.values
-                current_x = da_current.x.values
+                # the current burst whole, and of every other burst the rows and columns inside the current burst's box
+                current_y, current_x = da_current.y.values, da_current.x.values
+                y_min, y_max, x_min, x_max = utils_align.extent(current_y, current_x)
+                arrays, ys, xs, windows = [], [], [], []
+                spans = [None]
+                for d in [da_current] + das_others:
+                    arr = d.data if isinstance(d.data, da.Array) else da.from_array(d.data, chunks=d.shape)
+                    if not arrays and arr.ndim > 2:
+                        # a stack (pair axis) gets one task per pair chunk of the current burst; a 2-D variable one task
+                        edges = np.cumsum((0,) + arr.chunks[0]).tolist()
+                        spans = list(zip(edges[:-1], edges[1:]))
+                    y, x = d.y.values, d.x.values
+                    rows, cols = utils_align.window_span(y, y_min, y_max), utils_align.window_span(x, x_min, x_max)
+                    arrays.append(arr)
+                    ys.append(y[slice(*rows)])
+                    xs.append(x[slice(*cols)])
+                    windows.append(window_blocks(arr, spans, rows, cols))
 
-                if not isinstance(current_arr, da.Array):
-                    current_arr = da.from_array(current_arr, chunks=current_arr.shape)
-
-                others_arrs = []
-                others_ys = []
-                others_xs = []
-                for d in das_others:
-                    arr = d.data
-                    if not isinstance(arr, da.Array):
-                        arr = da.from_array(arr, chunks=arr.shape)
-                    others_arrs.append(arr)
-                    others_ys.append(d.y.values)
-                    others_xs.append(d.x.values)
-
-                # a unique key per call (pure=False): the arrays arrive through finalize
-                # keys named anew in every graph, see _align_coeffs
-                # a stack (pair axis) gets one call per input pair chunk, so the output keeps the input's pair chunks;
-                # a 2-D variable has no pair axis and stays one call
-                if current_arr.ndim > 2:
-                    pieces = []
-                    p0 = 0
-                    for n_pairs in current_arr.chunks[0]:
-                        p1 = p0 + n_pairs
-                        delayed_result = dask.delayed(_dissolve_raw_for_dask, pure=False)(
-                            current_arr[p0:p1], current_y, current_x,
-                            [arr[p0:p1] for arr in others_arrs], others_ys, others_xs,
-                            wrap, extend, weight
-                        )
-                        pieces.append(da.from_delayed(
-                            delayed_result,
-                            shape=(n_pairs,) + da_current.shape[1:],
-                            dtype=da_current.dtype
-                        ))
-                        p0 = p1
-                    delayed_array = pieces[0] if len(pieces) == 1 else da.concatenate(pieces, axis=0)
-                else:
-                    delayed_result = dask.delayed(_dissolve_raw_for_dask, pure=False)(
-                        current_arr, current_y, current_x,
-                        others_arrs, others_ys, others_xs,
-                        wrap, extend, weight
-                    )
-                    delayed_array = da.from_delayed(
-                        delayed_result,
-                        shape=da_current.shape,
-                        dtype=da_current.dtype
-                    )
+                name = f'dissolve-{uuid.uuid4().hex}'
+                layer = {}
+                for p, parts in enumerate(zip(*windows)):
+                    key = (name, 0, 0) if spans[0] is None else (name, p, 0, 0)
+                    layer[key] = Task(key, _dissolve_blocks_for_dask, [plan for _, plan in parts], ys, xs, wrap, extend, weight,
+                                      *[ref for refs, _ in parts for ref in refs])
+                chunks = arrays[0].chunks[:-2] + tuple((n,) for n in da_current.shape[-2:])
+                delayed_array = da.Array(HighLevelGraph.from_collections(name, layer, dependencies=arrays), name,
+                                         chunks=chunks, dtype=da_current.dtype)
                 if is_array:
                     new_ds = da_current.copy(data=delayed_array)
                 else:

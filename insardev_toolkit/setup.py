@@ -57,6 +57,7 @@ setup(
                       'distributed>=2024.1.0',
                       'dask[complete]>=2024.4.1',
                       'joblib',
+                      'psutil',
                       'tqdm',
                       'ipywidgets',
                       'shapely>=2.0.2',

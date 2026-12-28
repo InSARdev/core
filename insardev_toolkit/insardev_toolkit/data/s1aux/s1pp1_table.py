@@ -35,6 +35,8 @@ import zipfile
 
 import requests
 
+from insardev_toolkit.HTTP import _NetrcFreeSession
+
 API = 'https://sar-mpc.eu/api/v1/?product_type=AUX_PP1'
 FIELDS = ('product_name', 'physical_name', 'validity_start', 'validity_stop', 'creation_date', 'hash', 'size',
           'remote_url')
@@ -131,7 +133,7 @@ def main():
     folder = sys.argv[1]
     outdir = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(os.path.abspath(__file__))
     os.makedirs(folder, exist_ok=True)
-    session = requests.Session()
+    session = _NetrcFreeSession()
     session.headers['Accept'] = 'application/json'
     products = []
     for row in listing(session):

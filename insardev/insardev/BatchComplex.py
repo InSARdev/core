@@ -82,7 +82,7 @@ class BatchComplex(BatchCore):
         """
         Per-pixel {height, rate} fit on the per-date complex stack, no network.
 
-        The 1d twin of fit1d_network(): the same `_3d_arc_fit` kernel on each pixel's
+        The 1d twin of fit1d_network(): the same `_1d_arc_fit` kernel on each pixel's
         own series instead of on arcs. `velocity` and `height` are named and
         scaled as fit1d_network()'s, so predict(model) inverts both. No self-check: a
         pixel is NaN where its solution lies beyond `max_dh`/`max_dv`, where its
@@ -303,6 +303,10 @@ class BatchComplex(BatchCore):
         master*conj(date), the same radians displacement_los() converts, and
         rotating it out of the stack therefore runs the other way.
 
+        That is the sign of a FIT model (fit1d(), fit1d_network()). The prediction
+        of a trend2d() model is the phase each date adds to the stack, the opposite
+        sign: `detrend(model)` removes it.
+
         Parameters
         ----------
         model : Batch
@@ -370,7 +374,7 @@ class BatchComplex(BatchCore):
         """
         import numpy as np
         import xarray as xr
-        from . import utils_fit1d
+        from . import utils_calendar, utils_fit1d
         # A trend3d() FIELD is insardev_polsar's measurement, recognised by what it carries: its predict3d()
         # evaluates it at this stack's pixels
         if BatchComplex._trend3d_field(model, list(model.keys())):
@@ -446,7 +450,7 @@ class BatchComplex(BatchCore):
             # sets the level of an unreferenced series only: the velocity term is
             # one constant per pixel and every difference is independent of it.
             # The ANNUAL term does not use it: it runs on calendar years, the time
-            # of the fit's annual columns (utils_fit1d.calendar_years), so its
+            # of the fit's annual columns (utils_calendar.calendar_years), so its
             # phase does not depend on this stack's start. Days, as the kernel
             # uses, not seconds.
             dday = (np.asarray(ds.coords['date'].values)
@@ -457,8 +461,8 @@ class BatchComplex(BatchCore):
                 while _b.ndim > 1:
                     _b = np.nanmean(_b, axis=-1)
             _, _m = utils_fit1d.master_time_origin(dday, _b)
-            t = utils_fit1d.model_time(dday, float(dday[_m]))
-            t_cal = utils_fit1d.calendar_years(dday)
+            t = utils_calendar.model_time(dday, float(dday[_m]))
+            t_cal = utils_calendar.calendar_years(dday)
 
             # ele2phase per date: BPR / median(R sin(inc)), and
             # elevation_phase() = 4 pi / (lambda R sin(inc))
@@ -744,7 +748,8 @@ class BatchComplex(BatchCore):
             and `easting` are the same grid for all of them.
 
             A variable named `<name>²` is the square of `<name>`, built
-            on demand about the midpoint of its actual_range and rebuilt
+            on demand about the midpoint of its actual_range (with union=True
+            the midpoint over all bursts) and rebuilt
             about the model's own point wherever the model is evaluated:
             `stack.transform()[['ele', 'ele²']]`. Pass it alongside its
             base, since a squared term alone pins the parabola's vertex.
@@ -767,7 +772,9 @@ class BatchComplex(BatchCore):
             False (default) fits each burst on its own pixels, so overlapping
             bursts can disagree over the ground they share. True adds every
             burst's accumulators into one fit per date; nothing is merged or
-            resampled, a sum over pixels not caring where they came from.
+            resampled, a sum over pixels not caring where they came from. The
+            bursts share one reference date, the position of the smallest
+            |BPR| summed over them.
         debug : bool
             Print each date's turn across every variable (the constant when
             there is no covariate), its coherence and its reach, and name the dates that
@@ -798,7 +805,8 @@ class BatchComplex(BatchCore):
         Raises
         ------
         ValueError
-            A covariate's values lie outside its stored range (one ERROR line names it).
+            A covariate's values lie outside its stored range (one ERROR line names it); union=True with a square
+            whose centre differs between the bursts and whose base is not among the covariates.
         """
         import numpy as np
         import builtins as _builtins
@@ -822,7 +830,7 @@ class BatchComplex(BatchCore):
                 attrs={'actual_range': [float(ds.y.min()), float(ds.y.max())]})})
                 for key, ds in self.items()})
         elif len(vars) == 1 and not isinstance(vars[0], str):
-            vars = vars[0]
+            vars, transform = vars[0], None
         elif all(isinstance(v, str) for v in vars):
             if len(vars) > 3:
                 raise ValueError(f"trend2d(): three covariates at most -- the transform "
@@ -843,6 +851,8 @@ class BatchComplex(BatchCore):
                 "'easting', 'ele') -- or ONE Batch of them -- "
                 "trend2d(stack.transform()[['ele']]); got "
                 f"{[type(v).__name__ for v in vars]}.")
+        if union:
+            vars = self._trend2d_union_squares(vars, transform)
 
         # ---- per burst: the lazy pieces, nothing computed yet --------------
         preps = []
@@ -917,14 +927,7 @@ class BatchComplex(BatchCore):
                 _b = np.asarray(ds['BPR'].values, dtype=float)
                 while _b.ndim > 1:
                     _b = np.nanmean(_b, axis=-1)
-            if nd < 2 or _b is None or _b.shape != (nd,):
-                _iref = 0
-            else:
-                _iref = int(np.argmin(np.abs(_b)))
-            # just the conjugate: samples are normalised to unit phasors
-            # after this, so the reference's magnitude cancels; a single
-            # date has no reference and keeps its phase as it is
-            _R = None if nd < 2 else data_da.isel(date=_iref).data
+            _bpr = np.zeros(nd) if _b is None or _b.shape != (nd,) else np.abs(_b)
 
             # THE VARIABLE'S OWN EXTENT, and it is READ, not measured: the
             # store records how far each raster reaches, so `range` -- a turn
@@ -949,11 +952,11 @@ class BatchComplex(BatchCore):
             _zeros = [float(tds[v].attrs.get('square_centre', 0.0))
                       for v in var_names]
             preps.append({'key': key, 'pol': pols[0], 'ds': ds,
-                          'data_da': data_da, 'data_ref': utils_detrend.trend2d_referenced(data_dask, _R),
+                          'data_da': data_da, 'bpr': _bpr,
                           'vars_dask': vars_dask, 'var_names': var_names,
                           'nd': nd, 'k': k, 'stats': stats,
                           'zero': _zeros,
-                          'vars_dims': vars_dims, 'iref': _iref})
+                          'vars_dims': vars_dims})
 
         if not preps:
             empty = BatchComplex({})
@@ -985,7 +988,7 @@ class BatchComplex(BatchCore):
         if union:
             # rule (3): one task per date chunk of the bursts AS GIVEN; one date chunk of many dates warns once here
             from .utils_dask import union_check
-            any(union_check(p['data_ref'].chunks[0], 'trend2d') for p in preps)
+            any(union_check(p['data_da'].data.chunks[0], 'trend2d') for p in preps)
             # added, not merged: the accumulator is a sum over pixels, so
             # no mosaic is built and no pixel is resampled
             nd = preps[0]['nd']
@@ -997,6 +1000,18 @@ class BatchComplex(BatchCore):
             # POSITION, NOT LABEL: bursts of one pass are acquired seconds
             # apart, so their date stamps differ and aligning on them would
             # split every date. The loader puts them in order.
+            # ONE REFERENCE FOR THE ONE FIT: bursts referenced to different
+            # dates carry different slopes and cannot be added.
+            _bpr = sum(p['bpr'] for p in preps)
+            for p in preps:
+                p['bpr'] = _bpr
+        for p in preps:
+            p['iref'] = int(np.argmin(p['bpr'])) if p['nd'] > 1 else 0
+            # just the conjugate: samples are normalised to unit phasors
+            # after this, so the reference's magnitude cancels; a single
+            # date has no reference and keeps its phase as it is
+            _R = None if p['nd'] < 2 else p['data_da'].isel(date=p['iref']).data
+            p['data_ref'] = utils_detrend.trend2d_referenced(p['data_da'].data, _R)
 
         # ---- the search geometry, all of it known before any read --------
         _K = int(np.prod(utils_detrend.trend2d_grid_shape([_cells] * k)))
@@ -1159,6 +1174,44 @@ class BatchComplex(BatchCore):
         graph_check('trend2d', out, self)
         return Batch(out)
 
+    def _trend2d_union_squares(self, vars, transform=None) -> 'Batch':
+        """The covariates `vars` of trend2d(union=True) with every `<name>²` about ONE centre.
+
+        Squares about two centres differ by a slope and a constant, which the one slope and constant of the
+        union's fit cannot hold per burst. Where the centres differ, the square is rebuilt in every burst from its
+        base about the midpoint of the base's actual_range over all bursts.
+
+        Parameters
+        ----------
+        vars : Batch
+            The covariates of the fit, a Dataset per burst.
+        transform : Batch or None
+            Where the base of a named square is read when it is not a covariate itself.
+
+        Returns
+        -------
+        Batch
+            The covariates of this batch's bursts.
+
+        >>> vars = stack._trend2d_union_squares(stack.transform()[['ele', 'ele²']])
+        """
+        out = {key: vars[key] for key in self.keys()}
+        squares = dict.fromkeys(v for ds in out.values() for v in ds.data_vars
+                                if v.endswith('²') and all(v in d for d in out.values()))
+        for name in squares:
+            base = name[:-1]
+            if len({ds[name].attrs.get('square_centre', 0.0) for ds in out.values()}) < 2:
+                continue
+            src = next((b for b in (vars, transform) if b is not None and all(base in b[key] for key in out)), None)
+            if src is None:
+                raise ValueError(f"trend2d(union=True): '{name}' needs '{base}' among the covariates.")
+            ranges = [src[key][base].attrs.get('actual_range') for key in out]
+            if any(r is None for r in ranges):
+                raise ValueError(f"trend2d(union=True): '{base}' carries no actual_range.")
+            whole = [min(float(r[0]) for r in ranges), max(float(r[1]) for r in ranges)]
+            out = {key: ds.assign({name: BatchCore._square_of(src[key], name, key, whole)}) for key, ds in out.items()}
+        return Batch(out)
+
     def _trend2d_predict(self, model, vars=None, who='predict()', strict=True) -> 'Batch':
         """The trend2d() model evaluated on this stack's grid: a dask
         expression `intercept_d + sum_i slope_di * (v_i - zero_i)` over the
@@ -1191,9 +1244,16 @@ class BatchComplex(BatchCore):
         out = {}
         from . import utils_dask
         moved = []   # the covariates rechunked in this call
-        for key, ds in self.items():
+        for key in self.keys():
             if key not in model:
                 raise KeyError(f"predict(): the model has no burst '{key}'.")
+        # THE MODEL'S NUMBERS IN ONE COMPUTE, every burst's: `intercept` and every `slope_<var>` are views of ONE lazy
+        # fit, and with union=True every burst's are views of the same one: each separate compute would run it again
+        import dask
+        _nums, = dask.compute({key: {n: model[key][n].data for n in
+                                     ['intercept'] + [f'slope_{v}' for v in model[key].attrs['trend2d_vars']]}
+                               for key in self.keys()})
+        for key, ds in self.items():
             mds = model[key]
             names = list(mds.attrs['trend2d_vars'])
             dims = list(mds.attrs['trend2d_dims'])
@@ -1220,12 +1280,9 @@ class BatchComplex(BatchCore):
                     f"'{key}' to evaluate the trend on.")
             _md = np.asarray(mds.coords['date'].values)
             _sd = np.asarray(ds.coords['date'].values)
-            # THE MODEL'S NUMBERS IN ONE COMPUTE: `intercept` and every `slope_<var>` are views of ONE lazy fit, and
-            # asked for one by one each `.values` ran the whole fit again (4 runs for 3 covariates, and the line of a
-            # date that did not resolve printed 4 times). They come before the dates: the dates are chosen from them
-            import dask
-            _need = ['intercept'] + [f'slope_{v}' for v in names]
-            _num = {n: np.asarray(v_, np.float64) for n, v_ in zip(_need, dask.compute(*[mds[n].data for n in _need]))}
+            # the numbers come before the dates: the dates are chosen from them
+            _num = {n: np.asarray(v_, np.float64) for n, v_ in _nums[key].items()}
+            _need = list(_num)
             # A DATE THE MODEL LACKS, OR CANNOT RESOLVE (trend2d() leaves a NaN in its coefficients; a caller may drop
             # the dates it does not trust), carries no trend, and the user chooses what it gives (strict): True leaves
             # it out -- the stack is selected down to the model's resolved acquisitions, in the model's order --, False
@@ -1367,7 +1424,9 @@ class BatchComplex(BatchCore):
         phase of `trend`, one of three inputs:
 
         - a phase Batch: stack.troposphere_phase() + stack.ionosphere_phase(), or
-          predict() of a model; one real (date, y, x) variable per burst;
+          predict() of a trend2d() model; one real (date, y, x) variable per burst.
+          predict() of a fit1d() or fit1d_network() model has the opposite sign: remove it by
+          stack.complex() * stack.predict(model).iexp(sign=1);
         - a trend2d() model, evaluated on the stack's own covariates;
         - an insardev_polsar trend3d() field, removed by its detrend3d().
 
@@ -1587,33 +1646,35 @@ class BatchComplex(BatchCore):
 
         Returns the MODEL ONLY -- one dataset of named parameters, no phase.
         Use predict(model=...) to reconstruct phase from it, and subtract
-        whatever you actually want removed; the caller decides, not the fit. Solved
-        PER DASK CHUNK with no inter-chunk state:
+        whatever you actually want removed; the caller decides, not the fit. A
+        scene is solved as ONE network whatever its dask chunks: each burst, or
+        the whole stack with `union=True`:
 
-          nodes    every pixel the arc test certifies; nothing is thinned, since
-                   the cell constrains ARCS, not nodes
-          arcs     each node's best partners by raw coherence inside four
-                   half-offset windows, then a maximum spanning forest and a
-                   second arc per node, every edge clearing the independence
-                   cell -- a pair inside the cell is one ground sample, and
-                   its coherence is the impulse response
+          nodes    one candidate per 2 x 2 independence cells, the pixel with the
+                   most coherent arcs longer than two cells inside its DS
+                   window. It is a PS when one of its best partners beyond half
+                   the DS window and within half the PS extent gives a fitted
+                   arc at `threshold`
+          arcs     every pair of nodes within half the PS extent is fitted; those
+                   clearing `threshold` are kept, up to a fixed number of the
+                   most coherent ones per node, where either end may keep an arc
           model    joint (height, velocity) per arc; they are NOT separable
                    one at a time, because the perpendicular baseline is not a
                    smooth function of time
-          network  least squares onto per-node values; each component's free
-                   datum is estimated from its own mean residual and removed,
-                   so a network in several pieces costs nothing
-          ground   node phase minus its own HEIGHT term only. Pixels that
-                   carry neither a node nor an attached DS are NaN; nothing is
-                   interpolated into them
-          level 1  every DS is fitted against the PS nodes inside the PS
-                   EXTENT -- the same reach the network arcs use, not the
-                   smaller DS window, since a PS is by definition a scatterer
-                   that holds a fitted arc that far. It inherits the chosen
-                   node's height, rate, seasonal and component LABEL, so it
-                   lands on the same datum. A DS with no arc clearing
-                   `threshold` stays NaN: without a coherent path to the
-                   network it has no datum
+          network  reweighted least squares onto per-node values. Arcs beyond
+                   `err_dh` or `err_dv` of the solution are dropped and it is
+                   solved again; then nodes with fewer than `consensus` arcs
+                   are dropped. Each connected component has its own free
+                   datum: the median of its nodes is zero
+          level 1  the DS candidates are the pixels with at least `consensus`
+                   coherent arcs inside their DS window. Every arc to a PS node
+                   within HALF THE DS WINDOW is fitted, whatever the PS extent,
+                   and the most coherent of those clearing `threshold` to the
+                   component of the best one are kept. Its `consensus` best
+                   must agree; the pixel is then solved from all of its kept
+                   arcs, the nodes held fixed, so it lands on their datum and
+                   takes their component LABEL. A pixel that fails stays NaN:
+                   nothing is interpolated
           level 2+ dropped: it added about 30 % more DS of clearly lower
                    accuracy at a high cost in time and memory; a request
                    prints one WARNING and runs level 1
@@ -1625,9 +1686,10 @@ class BatchComplex(BatchCore):
           `height`     rad per unit ele2phase, each burst in its own factor
                        (union=True too: the joint network is solved in the
                        earliest burst's and scaled per burst)
-          `seasonal`   complex rad, the fitted annual
+          `seasonal`   complex rad, 0 where solved: the annual is not fitted
           `coherence`  arc coherence tying the pixel to the network
-          `rmse`       sqrt(-2 ln coherence), rad
+          `rmse`       sqrt(-2 ln coherence), rad; the scatter of a pixel's own
+                       series is the `rmse` of stack.to_table(model, dates=True)
           `conncomp`   int8, -1 nodata, 0 the largest component
           `level`      int8, WHICH CASCADE STEP PLACED THE PIXEL: 0 a PS
                        network node, 1 a DS attached to that network, -1 nothing
@@ -1681,15 +1743,19 @@ class BatchComplex(BatchCore):
             ground itself is anisotropic. Everything inside the fit works in
             pixels; nothing else takes a pixel count.
 
-            The PS extent is the reach of everything that tests against a NODE
-            -- the long arcs that prove a PS, the network arcs that carry the
-            datum, and the DS attachment. It is therefore the caller's cost
-            dial as well: widening it grows the candidate partners per pixel
-            and the arc fits with them.
+            Both are full boxes centred on the pixel, so a reach is HALF of
+            one. Half the DS window is the reach of the DS: the arcs that make
+            a pixel a candidate, and the PS nodes a DS is attached to. Half the
+            PS extent is the reach of the nodes only: the long arcs that prove
+            a PS and the network arcs that carry the datum. Widening it grows
+            the arcs to fit and connects the network further; it attaches no DS
+            from further away, the DS window does.
         cell : float or tuple of float
             The independence cell in METRES: two pixels closer than this in
             both axes are one sample of the ground measured twice, so arcs
-            between them measure the sensor rather than the terrain. A single
+            between them measure the sensor rather than the terrain. The search
+            for candidates leaves such arcs out and takes one PS candidate per
+            2 x 2 cells, and PS closer than one cell give a DS one vote. A single
             number is the same distance on both axes, which is what a
             resolution cell usually is.
         baseline : str
@@ -1702,43 +1768,25 @@ class BatchComplex(BatchCore):
             itself no longer matters: the refinement used to iterate, and the
             count is kept only so existing calls still read.
         consensus : int
-            How much agreement is required before a value is reported, asked
-            once for both halves of the solve: a node must keep this many
-            arcs to stay in the network and a component this many nodes to
-            keep its datum, and a DS's best partners -- this many of them --
-            must agree with each other on its height and rate within the
-            absolute bounds `err_dh`, `err_dv`.
+            How much agreement is required before a value is reported, an
+            integer of at least 1; None raises ValueError. It is the number of
 
-            THE PARTNERS ARE INDEPENDENT SAMPLES. A DS is offered its best
-            partners by arc coherence, one per independence cell: two fixed
-            nodes closer than `cell` in both axes are one sample of the ground
-            measured twice, so the better of them holds one slot and the
-            other is never a second vote. The vote is therefore a vote of
-            distinct scatterers, and `consensus` means the same thing at every
-            pixel. Before this rule five votes could be five pixels of one
-            scatterer agreeing with itself, and those DS were the outlier
-            population of their level.
+            - best partners of a PS candidate that the PS test fits;
+            - arcs a node must keep in the network after the rejection, and
+              nodes a component must hold to be reported;
+            - coherent arcs a DS candidate must hold inside its DS window;
+            - best independent PS partners of a DS, by arc coherence, that must
+              ALL lie within `err_dh` and `err_dv` of their median, and arcs to
+              independent PS that must remain within these bounds of its
+              solution. A DS with fewer partners is not attached.
 
-            DEFAULTS TO 3, and that is measured, not chosen. With independent
-            partners, the DS that only two votes certify carry twice the
-            share of velocity outliers of the level they join (one in ten
-            past 5 mm/yr against one in twenty), agree half as well with
-            their own neighbourhood, and sit 60% further from an independent
-            reference: two partners still agree by chance at the arc noise
-            level. The third vote is where the certified set reaches the
-            quality of its neighbourhood; a fifth trims the tail further at
-            the cost of a fifth of the pixels. 2 is a coverage setting, 5 a
-            conservative one, and the nodes are the same at every value.
+            PS closer than one independence `cell` in both axes are one sample
+            of the ground and count as one partner of a DS, the most coherent.
 
-            A node the rejection leaves below `consensus` arcs leaves the
-            rasters, the stats and the DS attachment together; a DS whose
-            partners cannot muster that many agreeing is not attached.
-
-            None turns it off: the network is integrated by plain least squares
-            and a DS takes its best arc. That is the right setting when the
-            caller is tuning `threshold` themselves and does not want a second
-            rule moving the answer underneath them -- the checks exist to make a
-            LOW threshold usable, by removing what a low gate lets in.
+            With one partner an error is invisible and with two it cannot be
+            told which is wrong, so 3 is the default. 2 attaches more DS, some
+            of them on two partners that agree by chance; a larger count
+            attaches fewer.
 
         level : int
             How far to carry the solve, 0 or 1. Level 1 uses the network as its
@@ -1748,7 +1796,7 @@ class BatchComplex(BatchCore):
                 NaN. This is the answer when a caller wants only what the PS
                 test certified.
             1   plus DS attached to PS, each by `consensus` agreeing PS
-                partners inside the PS extent.
+                partners within half the DS window.
 
             The default is 1. Level 2+ is dropped: it added about 30 % more DS
             of clearly lower accuracy at a high cost in time and memory; a
@@ -1761,7 +1809,10 @@ class BatchComplex(BatchCore):
             one datum over the burst, and where two bursts overlap their
             models disagree over the shared ground, as two per-burst trends
             do. True makes the whole stack one scene: one network, one datum
-            across the burst seams. The same driver runs either way; a
+            across the burst seams. The bursts are then combined by the
+            position of a date: they need equal numbers of dates, and bursts of
+            one path the same acquisitions, or the call raises ValueError.
+            The same driver runs either way; a
             multi-burst stack under False runs it once per burst. A caller
             who wants a small area crops the stack first -- the crop is then
             the scene, and the chunking is dask's business alone.
@@ -1860,50 +1911,30 @@ class BatchComplex(BatchCore):
             the freedom to fit it cost the rate more than it returned. It
             comes back when a stack with a real annual signal exists to design
             it against.
-        Returns
-        -------
-        BatchCore
-            complex64 unit phasors of the atmospheric phase, NaN where not
-            solved.
-
-        THE SCREEN COMES FROM PS AND FROM NOTHING ELSE. Distributed scatterers
-        can receive it; they cannot source it, because their residuals are noise
-        and averaging more of them converges to zero rather than to the delay.
-        The nodes are therefore the PS raster -- a DS window's best pixel,
-        verified against partners BEYOND the window -- and the network is bounded
-        by the same PS window, so `window` is the only reach the caller sets.
-
-        RETURNS TWO THINGS, AND THE SECOND IS NOT DECORATION. Each connected
-        component of the network carries its own free constant per date, because
-        arcs cancel exactly that, so two pixels are comparable only if they came
-        from the same component. `labels` says which, exactly as the 2D
-        unwrapping reports its own components, and a caller who ignores it will
-        compare values that share no reference.
 
         Returns
         -------
-        Batches of two Batch
-            `model = stack.fit1d_network(...)`, then `stack.predict(model=model)`.
+        Batch
+            One lazy dataset per burst on the burst's own grid, with the variables
+            `velocity`, `height`, `seasonal`, `coherence`, `rmse`, `conncomp` and
+            `level` described above. Pixels are comparable only within one
+            `conncomp`: each component carries its own free datum.
 
-            screen  complex unit phasors per date, NaN where no component
-                    reached the pixel. NaN is the answer there: away from the
-                    nodes the field is extrapolated, not measured.
-            labels  int8. 0 is the largest component, 1 the next, by node
-                    count; -1 is nodata. A scene that needs more than 127 has
-                    shattered rather than resolved, and says so rather than
-                    folding one component's label onto another's. Where two
-                    components reach one pixel the screen is taken from the one
-                    with the more arcs per node, never averaged between --
-                    their datums are unrelated, and mixing them is worse than
-                    either alone.
+        Raises
+        ------
+        ValueError
+            At the call: a bad argument, a stack of more than one polarisation, or
+            with `union=True` bursts whose dates cannot be combined. In the
+            compute: a scene without a PS network, or a burst without a PS
+            candidate where some dates cover far fewer pixels than the others,
+            which the error names.
 
         Examples
         --------
         >>> model = stack.fit1d_network()
         >>> predicted = stack.predict(model=model)
         >>> model['velocity'].plot(cmap='turbo')   # rad/yr
-        >>> good = model.where(model['conncomp'] == 0)
-        >>> main = velocity.where(labels == 0)   # one datum, comparable
+        >>> good = model.where(model['conncomp'] == 0)   # one datum, comparable
         """
         from . import utils_fit1d
         from .Batch import Batch
@@ -1923,7 +1954,7 @@ class BatchComplex(BatchCore):
         # validated HERE, not only in the kernel: fit1d_network() returns a lazy Batch,
         # so a bad value would otherwise surface at compute time far from where
         # it was written
-        utils_fit1d._3d_consensus(consensus)
+        utils_fit1d._1d_consensus(consensus)
         if int(level) < 0:
             raise ValueError(f'level must be >= 0; got {level!r}')
         # LEVEL 2+ IS DROPPED: it added about 30 % more DS of
@@ -1938,7 +1969,7 @@ class BatchComplex(BatchCore):
                    consensus=consensus, err_dh=err_dh, err_dv=err_dv,
                    iterations=iterations, debug=debug)
         if union or len(self) == 1:
-            return utils_fit1d._fit3d_union(self, union=union, **_kw)
+            return utils_fit1d._fit1d_union(self, union=union, **_kw)
         # union=False: EACH BURST ITS OWN SCENE, as trend2d() fits each burst
         # on its own pixels. The same driver runs once per burst -- there is
         # no second code path -- and a scene waits for the ones before it
@@ -1953,7 +1984,7 @@ class BatchComplex(BatchCore):
         ep = Batch._elevation_phase_approximate(self)
         out = {}
         for k in self.keys():
-            out.update(utils_fit1d._fit3d_union(type(self)({k: self[k]}),
+            out.update(utils_fit1d._fit1d_union(type(self)({k: self[k]}),
                 after=after, tag=f' [{k}]', ep=ep, **_kw).items())
         graph_check('fit1d_network', out, self)
         return Batch(out)
@@ -2225,7 +2256,8 @@ class BatchComplex(BatchCore):
         Parameters
         ----------
         pairs : array-like (n_pairs, 2)
-            Pairs as [[ref_date, rep_date], ...]. Dates as datetime64 or indices.
+            Pairs as [[ref_date, rep_date], ...]. Dates as datetime64 or indices,
+            taken in each burst's own dates as in Stack.pairs().
             [] pairs every date of each burst with its reference (the reference
             with itself included); a None inside a pair is the burst's reference date.
         baseline : str or None, default 'BPR'
@@ -2239,21 +2271,29 @@ class BatchComplex(BatchCore):
         tuple (ref, rep)
             Two BatchComplex with 'pair' dimension instead of 'date'.
 
+        Raises
+        ------
+        KeyError
+            A burst does not hold a date of the pairs.
+        ValueError
+            Bursts of one path hold different days at an index of the pairs.
+
         Examples
         --------
         ref, rep = bc.pairs([])   # every date with its burst's reference
         """
         import numpy as np
-        from .Stack import _atmosphere_reference
+        from .Stack import _atmosphere_reference, _check_positions, _date_positions
         from . import utils_baseline
 
-        keys = list(self.keys())
-        # Map dates to integer indices (match by day to handle precision differences)
-        date_days = np.array(self[keys[0]].coords['date'].values, dtype='datetime64[D]')
-        date_to_idx = {d: i for i, d in enumerate(date_days)}
+        dates = {k: np.asarray(ds.coords['date'].values) for k, ds in self.items()}
+        # a date is its position in each burst's own dates, looked up once for all bursts
+        found = {}
 
-        def _index(d, row):
-            return date_to_idx[np.datetime64(d, 'D')]
+        def _index(k, d):
+            if str(d) not in found:
+                found[str(d)] = _date_positions(dates, d, 'pairs')
+            return found[str(d)][k]
 
         # THE REFERENCE of each burst: _atmosphere_reference, as Stack.pairs() takes it
         refs = None if ref is None else _atmosphere_reference(self, baseline, ref, 'pairs')
@@ -2265,8 +2305,12 @@ class BatchComplex(BatchCore):
             return 0 if refs is None else refs[k]
 
         # each burst its own index pairs: a None or [] names the burst's own reference
-        idx = {k: utils_baseline.pair_indices(pairs, ds.sizes['date'], lambda k=k: reference(k), _index)
+        idx = {k: utils_baseline.pair_indices(pairs, ds.sizes['date'], lambda k=k: reference(k),
+                                              lambda d, row, k=k: _index(k, d))
                for k, ds in self.items()}
+        # the entries given as positions name one day per path
+        _check_positions(dates, 'pairs', sorted({d for row in pairs for d in (row if isinstance(row, (list, tuple, np.ndarray)) else [row])
+                                                 if isinstance(d, (int, np.integer))}))
 
         # Select, rename date→pair, and assign pair coords matching the caller.
         # The per-date 'residual' of Stack.align() is dropped, as Stack.pairs() does
@@ -2340,16 +2384,13 @@ class BatchComplex(BatchCore):
 
     @staticmethod
     def _unwrap_joined(x, kernel, token):
-        """The date chunks of x joined per YX block: one task per YX block joins its date blocks (numpy inside) and
+        """The date chunks of x joined per YX block: one task per YX block hands the kernel the list of its date blocks and
         unwraps the whole span of dates, one task per output block takes the dates of its own chunk. The output keeps
         the chunks of x; the dates are the unknowns, so the join is the function's design, not a rechunk."""
         import dask.array as da
         import numpy as np
         from dask.base import tokenize
         from dask.highlevelgraph import HighLevelGraph
-
-        def join(blocks):
-            return kernel(np.concatenate(blocks, axis=0))
 
         def take(stack, start, stop):
             return stack[start:stop]
@@ -2363,7 +2404,7 @@ class BatchComplex(BatchCore):
         for by in range(x.numblocks[1]):
             for bx in range(x.numblocks[2]):
                 jk = (join_name, by, bx)
-                dsk[jk] = (join, [(x.name, j, by, bx) for j in range(x.numblocks[0])])
+                dsk[jk] = (kernel, [(x.name, j, by, bx) for j in range(x.numblocks[0])])
                 for j in range(x.numblocks[0]):
                     dsk[(out_name, j, by, bx)] = (take, jk, starts[j], starts[j + 1])
         graph = HighLevelGraph.from_collections(out_name, dsk, dependencies=[x])
@@ -2401,11 +2442,22 @@ class BatchComplex(BatchCore):
         knowable when its siblings are outside what the acquisition plan can
         express. No user prior is involved -- dt_min decides it.
 
+        No pair crosses a gap longer than `duration`, so the cycle between the
+        dates before and after it comes from the fitted rate, one rate for the
+        whole series with a separate constant per group of dates. The dates after
+        the gap are NaN when three standard errors of the rate over the gap reach
+        half a cycle, and so is the whole pixel when fewer than min_dates remain
+        before it. The rate is linear: motion that departs from it by half a
+        cycle over the gap is not seen.
+
         Parameters
         ----------
         duration : float
             Temporal baseline of the date pairs used as smoothness
-            constraints. Default 90.
+            constraints; a longer interval between consecutive valid dates
+            splits the series into groups. When all intervals are longer, every
+            date is a group of its own, no rate is known and the result is NaN:
+            raise it for sparse dates. Default 90.
         max_iter : int
             Coordinate-descent sweeps over the integers. Default 40.
         search : int

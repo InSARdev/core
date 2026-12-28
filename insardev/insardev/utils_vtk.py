@@ -289,27 +289,34 @@ def _piece_writer(vdir, burst, labels, nb, own, Gy, Gx, Ey, Ex, masked):
         R, C = arr.shape[1], arr.shape[2]
         D = [arr[j * (P + 1): j * (P + 1) + P] for j in range(nb)]
         Zb = [arr[j * (P + 1) + P] for j in range(nb)]
-        # the to_dataset() value of every pixel: the most recent burst with finite data wins
-        M = np.full((P, R, C), np.nan, dtype=np.float32)
         Zf = np.full((R, C), np.nan, dtype=np.float32)
         for j in range(nb):
-            M = np.where(np.isfinite(D[j]), D[j], M)
             Zf = np.where(np.isfinite(Zb[j]), Zb[j], Zf)
-        # data priority: a pixel of this burst is dropped where a later burst has finite data
-        lost = np.zeros((P, R, C), dtype=bool)
-        for j in range(own + 1, nb):
-            lost |= np.isfinite(D[j])
-        inG = np.zeros((R, C), dtype=bool)
-        inG[:own_r, :own_c] = True
-        K = inG[None] & ~lost & np.isfinite(M)
-        # the points of the block's cells: the kept pixels and their next row and column (the shared edge)
-        S = K.copy()
-        S[:, 1:, :] |= K[:, :-1, :]
-        S[:, :, 1:] |= K[:, :, :-1]
-        S[:, 1:, 1:] |= K[:, :-1, :-1]
-        V = np.where(S, M, np.float32(np.nan)).astype(np.float32)
-        Z = np.where(np.isfinite(M[0]), Zf, np.float32(np.nan)) if masked else Zf
-        Sany = S.any(axis=0)
+
+        def layer(p):
+            # ONE DATE AT A TIME: the block holds every date already, and its merged copy and masks would hold them again
+            # the to_dataset() value of every pixel: the most recent burst with finite data wins
+            m = np.full((R, C), np.nan, dtype=np.float32)
+            for j in range(nb):
+                m = np.where(np.isfinite(D[j][p]), D[j][p], m)
+            # data priority: a pixel of this burst is dropped where a later burst has finite data
+            k = np.zeros((R, C), dtype=bool)
+            k[:own_r, :own_c] = np.isfinite(m[:own_r, :own_c])
+            for j in range(own + 1, nb):
+                k &= ~np.isfinite(D[j][p])
+            # the points of the block's cells: the kept pixels and their next row and column (the shared edge)
+            s = k.copy()
+            s[1:, :] |= k[:-1, :]
+            s[:, 1:] |= k[:, :-1]
+            s[1:, 1:] |= k[:-1, :-1]
+            return m, s
+
+        Sany = np.zeros((R, C), dtype=bool)
+        for p in range(P):
+            m, s = layer(p)
+            Sany |= s
+            if p == 0:
+                Z = np.where(np.isfinite(m), Zf, np.float32(np.nan)) if masked else Zf
         rows = np.flatnonzero(Sany.any(axis=1))
         cols = np.flatnonzero(Sany.any(axis=0))
         if rows.size == 0:
@@ -327,7 +334,9 @@ def _piece_writer(vdir, burst, labels, nb, own, Gy, Gx, Ey, Ex, masked):
         vp.SetData(vn.numpy_to_vtk(points, deep=True))
         sg.SetPoints(vp)
         for p, lab in enumerate(labels):
-            arr_p = vn.numpy_to_vtk(V[p, r0:r1, c0:c1].ravel(order='C'), deep=True, array_type=VTK_FLOAT)
+            m, s = layer(p)
+            v = np.where(s, m, np.float32(np.nan))[r0:r1, c0:c1]
+            arr_p = vn.numpy_to_vtk(v.ravel(order='C'), deep=True, array_type=VTK_FLOAT)
             arr_p.SetName(lab)
             sg.GetPointData().AddArray(arr_p)
         w = vtkXMLStructuredGridWriter()

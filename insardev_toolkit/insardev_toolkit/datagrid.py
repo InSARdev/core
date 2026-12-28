@@ -152,6 +152,10 @@ class datagrid:
         right corner of the output spans the same number of pixels as the diagonal of the source; the width and height are the
         extent over the pixel size, rounded to the nearest integer. The transformation is a pyproj Transformer.
 
+        PROJ gives longitudes in -180..180, so for a geographic dst_crs the longitudes of the sampled points are made
+        continuous along the outline of the source and the west edge lies in -180..180: a grid across 180 degrees has
+        longitudes above 180.
+
         Parameters
         ----------
         src_crs : rasterio.crs.CRS
@@ -178,19 +182,26 @@ class datagrid:
         import numpy as np
         from affine import Affine
         from pyproj import Transformer
+        from .utils_grid import unwrap_lon
 
         to_dst = Transformer.from_crs(src_crs.to_wkt(), dst_crs.to_wkt(), always_xy=True)
-        # the cell edges sampled at 21 points each, corners included, as (column, row) of the source: the top edge (indices
-        # 0-20), the bottom edge (21-41), the left (42-62) and the right (63-83)
+        # the cell edges sampled at 21 points each, corners included, as (column, row) of the source, along its outline: the
+        # top edge (indices 0-20), the right edge down (21-41), the bottom edge back (42-62) and the left edge up (63-83)
         u, v = np.linspace(0.0, nx, 21), np.linspace(0.0, ny, 21)
-        cols = np.concatenate([u, u, np.zeros(21), np.full(21, float(nx))])
-        rows = np.concatenate([np.zeros(21), np.full(21, float(ny)), v, v])
+        cols = np.concatenate([u, np.full(21, float(nx)), u[::-1], np.zeros(21)])
+        rows = np.concatenate([np.zeros(21), v, np.full(21, float(ny)), v[::-1]])
         X, Y = src_transform * (cols, rows)
         xs, ys = to_dst.transform(np.asarray(X, dtype=np.float64), np.asarray(Y, dtype=np.float64))
         xs, ys = np.asarray(xs, dtype=np.float64), np.asarray(ys, dtype=np.float64)
         finite = np.isfinite(xs) & np.isfinite(ys)
         if not finite.any():
             raise ValueError('ERROR: no edge of the source grid transforms to the output CRS.')
+        if dst_crs.is_geographic:
+            # continuous along the outline, each point against the one before it, the west end in -180..180; only whole turns
+            # are added, so a longitude that needs none keeps its bits
+            outline = np.unwrap(xs[finite], period=360.0)
+            outline -= 360.0 * np.floor((outline.min() + 180.0) / 360.0)
+            xs[finite] = unwrap_lon(xs[finite], outline)
         left, right = xs[finite].min(), xs[finite].max()
         bottom, top = ys[finite].min(), ys[finite].max()
         # the top left corner (column 0, row 0) is index 0, the bottom right corner (column nx, row ny) is index 41
@@ -220,10 +231,14 @@ class datagrid:
         the input or one of which is nodata. Complex grids (complex64, complex128) are sampled the same way, bilinear on their
         complex values.
 
+        Across 180 degrees: PROJ gives longitudes in -180..180, so for a geographic input CRS the longitudes of the pixel
+        centres are moved by whole turns to within 180 degrees of the input's centre, whatever frame the input is in; an
+        output grid in a geographic CRS has continuous longitudes, above 180 east of it (suggested_grid()).
+
         One dask task per output block reads the input blocks its sampling can reach (the input blocks under the block's
-        bounds in the input CRS, with two input cells more on each side), transforms the block's pixel centres once and
-        samples the slices in strips of rows. The result is lazy: every compute that uses it samples its blocks again,
-        and .compute() keeps the grid in memory.
+        bounds in the input CRS, with two input cells more on each side) and, one strip of rows after another, transforms
+        the pixel centres of the strip once and samples every slice there. The result is lazy: every compute that uses it
+        samples its blocks again, and .compute() keeps the grid in memory.
 
         Parameters
         ----------
@@ -255,6 +270,7 @@ class datagrid:
         from dask.highlevelgraph import HighLevelGraph
         from pyproj import Transformer
         from rasterio.crs import CRS
+        from .utils_grid import unwrap_lon
 
         if resampling not in ('nearest', 'bilinear'):
             raise ValueError(f"ERROR: reproject() supports the resampling 'nearest' and 'bilinear', not '{resampling}'")
@@ -282,6 +298,8 @@ class datagrid:
         # the output grid: GDAL's suggested output, computed with pyproj
         dst_transform, width, height = datagrid.suggested_grid(src_crs, src_transform, nx, ny, dst_crs)
         inverse = ~src_transform
+        # the longitude of the input's centre: the frame of the pixel centres in a geographic input CRS
+        src_lon = (src_transform * (0.5 * nx, 0.5 * ny))[0] if src_crs.is_geographic else None
         # every leading slice in one input block: an output task holds all the slices of its block
         data = da.data.rechunk({i: -1 for i in range(nlead)}) if nlead else da.data
         ychunks, xchunks = data.chunks[nlead:]
@@ -297,14 +315,18 @@ class datagrid:
         # the bounds in the output CRS of every input block, padded by two input cells: a pixel samples its cell and the
         # neighbours of that cell, so its input block is one of these
         boxes = np.empty((len(ychunks), len(xchunks), 4))
+        # a block the transform cannot place is read by every output block
+        everywhere = (-180.0, -90.0, 180.0, 90.0) if dst_crs.is_geographic else (-np.inf, -np.inf, np.inf, np.inf)
         for r in range(len(ychunks)):
             for c in range(len(xchunks)):
                 left, top = src_transform * (xedges[c] - 2, yedges[r] - 2)
                 right, bottom = src_transform * (xedges[c + 1] + 2, yedges[r + 1] + 2)
                 w, s, e, n = to_dst.transform_bounds(min(left, right), min(bottom, top), max(left, right), max(bottom, top), densify_pts=21)
-                # a block the transform cannot place is read by every output block
-                boxes[r, c] = (w, s, e, n) if np.all(np.isfinite((w, s, e, n))) else (-np.inf, -np.inf, np.inf, np.inf)
-        STRIP = 512   # output rows of the sampled slices computed at once: the memory of a block is that of its strips
+                if w > e:
+                    # the west and east longitudes of a block across 180 degrees
+                    e += 360.0
+                boxes[r, c] = (w, s, e, n) if np.all(np.isfinite((w, s, e, n))) else everywhere
+        STRIP = 512   # output rows transformed and sampled at once: the memory of a block is that of its strips
 
         def is_nodata(values):
             return np.isnan(values) if nodata_is_nan else values == nodata
@@ -316,54 +338,54 @@ class datagrid:
 
         def warp(meta, *blocks):
             """The output block of meta = (first input row, first input column, input block rows, input block columns, first
-            output row, first output column, rows, columns) from the input blocks: the sampling of the whole block once, then
-            its slices in strips of rows."""
+            output row, first output column, rows, columns) from the input blocks: strip by strip of rows, the sampling once,
+            then every slice."""
             r0, c0, nr, nc, y0, x0, by, bx = meta
             source = np.block([[blocks[i * nc + j] for j in range(nc)] for i in range(nr)])
             lead = source.shape[:-2]
             sh, sw = source.shape[-2:]
             to_source = Transformer.from_crs(dst_wkt, src_wkt, always_xy=True)
-            # the pixel centres of the block, transformed once
             cols = np.arange(x0, x0 + bx) + 0.5
-            rows = np.arange(y0, y0 + by) + 0.5
-            X, Y = dst_transform * (cols[None, :], rows[:, None])
-            xs, ys = to_source.transform(np.ascontiguousarray(X).ravel(), np.ascontiguousarray(Y).ravel())
-            # fractional input column and row: the cell (i, j) spans [j, j + 1) x [i, i + 1), its centre is at j + 0.5
-            cf, rf = inverse * (np.asarray(xs), np.asarray(ys))
-            cf, rf = cf.reshape(by, bx), rf.reshape(by, bx)
-            if resampling == 'nearest':
-                inside = (cf >= 0) & (cf < nx) & (rf >= 0) & (rf < ny)
-                ci = np.floor(np.where(inside, cf, c0)).astype(np.intp) - c0
-                ri = np.floor(np.where(inside, rf, r0)).astype(np.intp) - r0
-                check(ci[inside], sw)
-                check(ri[inside], sh)
-            else:
-                # the cell centres sit at j + 0.5: the four cells around the point, all of them in the input
-                u, w = cf - 0.5, rf - 0.5
-                inside = (u >= 0) & (u <= nx - 1) & (w >= 0) & (w <= ny - 1)
-                u, w = np.where(inside, u, 0.0), np.where(inside, w, 0.0)
-                gc, gr = np.minimum(np.floor(u), nx - 2), np.minimum(np.floor(w), ny - 2)
-                tx, ty = u - gc, w - gr
-                ci = np.where(inside, gc.astype(np.intp) - c0, 0)
-                ri = np.where(inside, gr.astype(np.intp) - r0, 0)
-                check(ci[inside], sw - 1)
-                check(ri[inside], sh - 1)
             out = np.full(lead + (by, bx), nodata, dtype=dtype)
             acc = np.complex128 if np.issubdtype(dtype, np.complexfloating) else np.float64
             for s in range(0, by, STRIP):
                 e = min(by, s + STRIP)
+                # the pixel centres of the strip, transformed once
+                rows = np.arange(y0 + s, y0 + e) + 0.5
+                X, Y = dst_transform * (cols[None, :], rows[:, None])
+                xs, ys = to_source.transform(np.ascontiguousarray(X).ravel(), np.ascontiguousarray(Y).ravel())
+                if src_lon is not None:
+                    # PROJ gives -180..180: into the frame of the input grid
+                    xs = unwrap_lon(xs, src_lon)
+                # fractional input column and row: the cell (i, j) spans [j, j + 1) x [i, i + 1), its centre is at j + 0.5
+                cf, rf = inverse * (np.asarray(xs), np.asarray(ys))
+                cf, rf = cf.reshape(e - s, bx), rf.reshape(e - s, bx)
                 if resampling == 'nearest':
-                    val = np.where(inside[s:e], source[..., ri[s:e], ci[s:e]], nodata)
+                    inside = (cf >= 0) & (cf < nx) & (rf >= 0) & (rf < ny)
+                    ci = np.floor(np.where(inside, cf, c0)).astype(np.intp) - c0
+                    ri = np.floor(np.where(inside, rf, r0)).astype(np.intp) - r0
+                    check(ci[inside], sw)
+                    check(ri[inside], sh)
+                    val = np.where(inside, source[..., ri, ci], nodata)
                 else:
-                    v00, v01 = source[..., ri[s:e], ci[s:e]], source[..., ri[s:e], ci[s:e] + 1]
-                    v10, v11 = source[..., ri[s:e] + 1, ci[s:e]], source[..., ri[s:e] + 1, ci[s:e] + 1]
+                    # the cell centres sit at j + 0.5: the four cells around the point, all of them in the input
+                    u, w = cf - 0.5, rf - 0.5
+                    inside = (u >= 0) & (u <= nx - 1) & (w >= 0) & (w <= ny - 1)
+                    u, w = np.where(inside, u, 0.0), np.where(inside, w, 0.0)
+                    gc, gr = np.minimum(np.floor(u), nx - 2), np.minimum(np.floor(w), ny - 2)
+                    tx, ty = u - gc, w - gr
+                    ci = np.where(inside, gc.astype(np.intp) - c0, 0)
+                    ri = np.where(inside, gr.astype(np.intp) - r0, 0)
+                    check(ci[inside], sw - 1)
+                    check(ri[inside], sh - 1)
+                    v00, v01 = source[..., ri, ci], source[..., ri, ci + 1]
+                    v10, v11 = source[..., ri + 1, ci], source[..., ri + 1, ci + 1]
                     missing = is_nodata(v00) | is_nodata(v01) | is_nodata(v10) | is_nodata(v11)
                     f00, f01, f10, f11 = (v.astype(acc) for v in (v00, v01, v10, v11))
-                    txs, tys = tx[s:e], ty[s:e]
-                    val = (1 - tys) * ((1 - txs) * f00 + txs * f01) + tys * ((1 - txs) * f10 + txs * f11)
+                    val = (1 - ty) * ((1 - tx) * f00 + tx * f01) + ty * ((1 - tx) * f10 + tx * f11)
                     if np.issubdtype(dtype, np.integer):
                         val = np.rint(val)
-                    val = np.where(inside[s:e] & ~missing, val, nodata)
+                    val = np.where(inside & ~missing, val, nodata)
                 out[..., s:e, :] = val.astype(dtype)
             return out
 
@@ -374,7 +396,12 @@ class datagrid:
                 # the bounds of the output block in its CRS: its pixel edges
                 xa, ya = dst_transform * (x0, y0)
                 xb, yb = dst_transform * (x0 + bx, y0 + by)
-                hit = ((boxes[..., 0] <= max(xa, xb)) & (boxes[..., 2] >= min(xa, xb)) &
+                west, east = boxes[..., 0], boxes[..., 2]
+                if dst_crs.is_geographic:
+                    # every box moved by whole turns to start within a turn west of the output block's east edge
+                    west = unwrap_lon(west, max(xa, xb) - 180.0)
+                    east = west + (boxes[..., 2] - boxes[..., 0])
+                hit = ((west <= max(xa, xb)) & (east >= min(xa, xb)) &
                        (boxes[..., 1] <= max(ya, yb)) & (boxes[..., 3] >= min(ya, yb)))
                 if not hit.any():
                     # no input under the block

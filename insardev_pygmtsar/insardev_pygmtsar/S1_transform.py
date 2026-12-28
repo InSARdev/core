@@ -8,16 +8,55 @@
 # See the LICENSE file in the insardev_pygmtsar directory for license terms.
 # ----------------------------------------------------------------------------
 # Accuracy note: the S1 phase follows the simplified GMTSAR model and is evaluated at the
-# pixel the geocoding uses (half-pixel fix). Against the exact geometry it keeps a floor of
-# 0.007-0.047 rad in magnitude over the pairs measured (mean about -0.047 rad on the Turkiye
-# case), and a seam jump between bursts of up to -0.052 rad was seen on one of three ~46 m
-# Gastein pairs. The causes are the approximations of the model (2-D triangle, baseline time
-# axis, Bx term, orbit curvature), not a defect of the port; it is not an error to fix.
+# pixel the geocoding uses. The small difference it keeps from the exact geometry comes from
+# the approximations of the model (2-D triangle, Bx term, orbit curvature), not from a defect
+# of the port; it is not an error to fix.
 from .S1_align import S1_align
+from .Stripmap_transform import _date_groups
 from .utils_satellite import remap_radar_to_geo, s1_burst_half_window as _burst_half_window
 from insardev_toolkit.utils_S1 import measurement_path
 from insardev_toolkit.utils_files import exists
 from insardev_toolkit.utils_pool import release_workers, loky_pool
+
+# The time of a burst's common part (its geocoding transform, topography and alignment grid, computed once) over the time
+# of one date (its alignment and resampling). The common part solves the geometry of every output cell, a date only
+# resamples on it. The value is that of a whole burst: a small bbox has a lower one (a date still reads and aligns its
+# whole burst), but there both paths are short. Only the choice of the parallel path uses it, never the results.
+_BURST_TO_DATE_TIME = 6
+
+
+def _burst_parallel(n_bursts, n_rep_dates, n_jobs):
+    """
+    Whether the transform is estimated to be faster with a worker per burst than with a worker per date.
+
+    A worker per burst computes the common part of its burst and then the dates one after another, and the bursts take
+    ceil(n_bursts / n_jobs) rounds. A worker per date needs the common part first, so the bursts go one after another,
+    each with ceil(n_rep_dates / n_jobs) rounds of dates. The shorter estimate wins, and equal ones give the bursts.
+
+    Parameters
+    ----------
+    n_bursts : int
+        The number of bursts to process.
+    n_rep_dates : int
+        The number of repeat dates of a burst, those of each polarization counted.
+    n_jobs : int
+        The number of parallel jobs.
+
+    Returns
+    -------
+    bool
+        True for the burst-parallel path, False for the date-parallel path.
+
+    Examples
+    --------
+    >>> _burst_parallel(n_bursts=10, n_rep_dates=30, n_jobs=16)
+    True
+    >>> _burst_parallel(n_bursts=1, n_rep_dates=30, n_jobs=16)
+    False
+    """
+    burst_time = -(-n_bursts // n_jobs) * (_BURST_TO_DATE_TIME + n_rep_dates)
+    date_time = n_bursts * (_BURST_TO_DATE_TIME + -(-n_rep_dates // n_jobs))
+    return burst_time <= date_time
 
 
 def _process_date_worker(args):
@@ -35,7 +74,7 @@ def _process_date_worker(args):
      topo, transform,
      prm_ref_df, prm_ref_orbit_df, sc_height,
      topo_llt, epsg, remove_tidal_phase,
-     reference_height, n_jobs, debug) = args
+     reference_height, n_jobs, debug, box) = args
 
     import warnings
     import numpy as np
@@ -58,7 +97,7 @@ def _process_date_worker(args):
         if is_reference:
             # Reference: deramped SLC for symmetric geocoding (no alignment offsets)
             from insardev_pygmtsar.utils_s1 import deramped_burst as deramped_burst_func
-            _, _, slc, reramp_params = deramped_burst_func(xml_file, tiff_file, orbit_file)
+            _, _, slc, reramp_params = deramped_burst_func(xml_file, tiff_file, orbit_file, box=box)
             prm = prm_ref
             baseline_params = None
         else:
@@ -100,21 +139,23 @@ def _process_date_worker(args):
 
             # Filter valid points for fitoffset (boolean indexing makes the copy)
             from .utils_satellite import offset_valid_mask
-            rmax = prm_rep_temp.get('num_rng_bins')
-            amax = prm_rep_temp.get('num_lines')
+            # the points lie in the reference burst: its size limits them, as in align_rep
+            rmax = prm_ref.get('num_rng_bins')
+            amax = prm_ref.get('num_lines')
             par_tmp = offset_dat[offset_valid_mask(offset_dat, rmax, amax)]
             par_tmp[:, 2] += nl
 
-            # Load deramped SLC (no shift, no reramp)
+            # Load the deramped SLC window of the output (no shift, no reramp)
+            offsets = PRM.fitoffset(3, 3, par_tmp)
             prm_dict, orbit_df, slc, reramp_params = deramped_burst(
-                xml_file, tiff_file, orbit_file
+                xml_file, tiff_file, orbit_file, box=box, offsets=offsets
             )
             prm = PRM()
             prm.set(**prm_dict)
             prm.orbit_df = orbit_df
 
             # Apply fitoffset parameters (bilinear offset model)
-            prm.set(PRM.fitoffset(3, 3, par_tmp))
+            prm.set(offsets)
             prm.calc_dop_orb(earth_radius, inplace=True, debug=debug)
 
             baseline_result = prm_ref.SAT_baseline(prm, search_half_window=_burst_half_window(prm))
@@ -208,7 +249,8 @@ def _transform_slc_int16(outdir, transform, topo, prm_rep, prm_ref, slc_data,
 
     Module-level function usable from both class methods and joblib workers.
 
-    Input: complex64 SLC data from deramped_burst() (raw DN values, no scaling).
+    Input: complex64 SLC data from deramped_burst() (raw DN values, no scaling), whole or the window the output reads, at
+    line0 and sample0 of reramp_params; topo is on the whole radar grid or the window the output reads.
     Output: int16 zarr of the raw DN at scale 0.5 (int16 = 2*DN).
     """
     import os
@@ -235,15 +277,8 @@ def _transform_slc_int16(outdir, transform, topo, prm_rep, prm_ref, slc_data,
     scale = 0.5
 
     # the 0-based line and range sample of every SLC pixel, the radar coordinates of the transform
-    coords = {'a': np.arange(slc_complex.shape[0]), 'r': np.arange(slc_complex.shape[1])}
-
-    nonzero_mask = slc_complex != 0
-    col_valid = nonzero_mask.sum(axis=0) > 0.8 * slc_complex.shape[0]
-    row_valid = nonzero_mask.sum(axis=1) > 0.8 * slc_complex.shape[1]
-    del nonzero_mask
-    # in place, no second full-burst copy (the caller drops the array afterwards)
-    slc_complex[~(col_valid[np.newaxis, :] & row_valid[:, np.newaxis])] = np.nan + 0j
-
+    line0, sample0 = (reramp_params['line0'], reramp_params['sample0']) if reramp_params is not None else (0, 0)
+    coords = {'a': line0 + np.arange(slc_complex.shape[0]), 'r': sample0 + np.arange(slc_complex.shape[1])}
     slc_xa = xr.DataArray(slc_complex, coords=coords, dims=['a', 'r']).rename('data')
     del slc_complex
     _timings['slc_prep'] = time.perf_counter() - _t0
@@ -254,6 +289,8 @@ def _transform_slc_int16(outdir, transform, topo, prm_rep, prm_ref, slc_data,
     # Ref bursts get no tidal correction (no differential to compute).
     is_reference = prm_rep is prm_ref
     tidal_dt = None
+    # the whole radar grid of the reference, whose corners the tide is interpolated between
+    radar_grid = [np.arange(n, dtype=np.float32) for n in prm_ref.bounds()]
     if remove_tidal_phase and topo is not None and not is_reference:
         import datetime as _dt
         def _sc_clock_to_dt(prm):
@@ -297,7 +334,7 @@ def _transform_slc_int16(outdir, transform, topo, prm_rep, prm_ref, slc_data,
                                                 baseline_params=baseline_params,
                                                 sc_height_params=sc_height_params)
             if tidal_dt is not None:
-                topo_phase.values += tidal_phase_radar(topo, prm_ref, tidal_dt).values
+                topo_phase.values += tidal_phase_radar(topo, prm_ref, tidal_dt, grid=radar_grid).values
             topo_src = remap_source(topo_phase)
             del topo_phase
         slc_src = remap_source(slc_xa)
@@ -367,7 +404,7 @@ def _transform_slc_int16(outdir, transform, topo, prm_rep, prm_ref, slc_data,
 
             # Tidal phase correction
             if tidal_dt is not None:
-                phase.values += tidal_phase_radar(topo, prm_ref, tidal_dt).values
+                phase.values += tidal_phase_radar(topo, prm_ref, tidal_dt, grid=radar_grid).values
 
             # Apply phase correction
             _t0 = time.perf_counter()
@@ -495,6 +532,9 @@ class S1_transform(S1_align):
     import xarray as xr
     import numpy as np
 
+    # the records of a burst grouped by date, the co-pol that defines the date's alignment first
+    _date_groups = staticmethod(_date_groups)
+
     def transform(self,
                   target: str,
                   ref: str,
@@ -556,10 +596,13 @@ class S1_transform(S1_align):
             Overwrite existing results and process all bursts. Default True (it was False before): a completed
             target is removed and processed again, with a NOTE; overwrite=False keeps the completed target.
         append : bool, optional
-            Append new burstID processed with the same parameters to the existing results. Requires overwrite=True: the
-            existing target is kept and extended (the consolidated zarr.json is written again). A complete burst is kept as
-            it is: the dates of its scan that it does not hold are not added, with a NOTE naming them. With overwrite=False
-            an existing target is never modified and the call skips it, with or without append.
+            Append new bursts, dates and polarizations to the existing results. Requires overwrite=True: the
+            existing target is kept and extended (the consolidated zarr.json is written again). Every burst, date and
+            polarization of the call that the target lacks is processed and added, the ones it holds are not processed again.
+            Only what has no folder in the target is added, and nothing stored is replaced or compared: ref, bbox, resolution,
+            epsg, DEM and the processing settings can differ between calls. What is added to a stored burst is on the grid of
+            this call, and the burst keeps its transform; without a valid output cell in this call it stays as it is, with a NOTE.
+            With overwrite=False an existing target is never modified and the call skips it, with or without append.
         n_jobs : int, optional
             The number of jobs to run in parallel, for every internal step: the burst or date workers and the
             geocoding and alignment (satellite_llt2rat) workers, which share it inside a burst or date worker
@@ -639,37 +682,11 @@ class S1_transform(S1_align):
                     epsg = epsgs[0]
                     print(f'NOTE: EPSG code is computed automatically for all bursts: {epsg}.')
 
-                if bbox is not None and refrep_dict:
+                if bbox is not None:
                     # only the bursts whose footprint meets the bbox: the scan geometry of the reference record, the record
-                    # of the burst transform. Checked before the target is touched, so a wrong bbox removes no results.
-                    # One frame: the footprints of the scan are read in one window (footprint_window on the set), and each
-                    # is moved by whole turns next to the bbox's centre (unwrap_lon of its own centre)
-                    from shapely import affinity
-                    from shapely.geometry import box
-                    from insardev_toolkit.utils_grid import footprint_window, unwrap_lon
-                    area = box(*bbox)
-                    centre = 0.5 * (bbox[0] + bbox[2])
-                    keys = list(refrep_dict)
-                    footprints = footprint_window([self.get_record(refrep_dict[key][0][0][-1]).geometry.iloc[0] for key in keys])
-
-                    def near_bbox(footprint):
-                        """
-                        The footprint moved by whole turns so that its centre is within 180 degrees of the bbox's centre.
-
-                        Examples
-                        --------
-                        >>> near_bbox(footprints[0])
-                        """
-                        middle = 0.5 * (footprint.bounds[0] + footprint.bounds[2])
-                        turns = round((unwrap_lon(middle, centre) - middle) / 360.0)
-                        return footprint if turns == 0 else affinity.translate(footprint, xoff=360.0 * turns)
-                    skipped = [key for key, footprint in zip(keys, footprints) if not near_bbox(footprint).intersects(area)]
-                    if len(skipped) == len(refrep_dict):
-                        raise ValueError(f'ERROR: bbox {bbox_given} does not overlap any of the {len(refrep_dict)} bursts.')
-                    if skipped:
-                        if debug:
-                            print(f'NOTE: bbox does not overlap {len(skipped)} of {len(refrep_dict)} bursts, skipped: {", ".join(skipped)}.')
-                        refrep_dict = {key: value for key, value in refrep_dict.items() if key not in skipped}
+                    # of the burst transform
+                    footprints = [self.get_record(refs[0][-1]).geometry.iloc[0] for refs, _ in refrep_dict.values()]
+                    refrep_dict = self._bbox_groups(refrep_dict, footprints, bbox, bbox_given, debug=debug)
                 refreps = [v for v in refrep_dict.values()]
 
                 # add asserts for the obvious expectations
@@ -678,6 +695,9 @@ class S1_transform(S1_align):
                 if os.path.exists(target) and not overwrite:
                     print(f'NOTE: target exists and overwrite=False: skipping, nothing is modified.')
                     return
+                # a repeat date whose polarization has no reference record raises before anything is removed or written
+                for burst_refs, burst_reps in refreps:
+                    self._alignment_refs(burst_refs, burst_reps)
                 # an orbit that cannot be used raises before anything is removed or written
                 self._check_orbits(refreps, target, overwrite, append)
                 if overwrite and not append and os.path.exists(target):
@@ -687,25 +707,14 @@ class S1_transform(S1_align):
                 # consolidated metadata file zarr.json is saved at the end of the processing
                 metafile = os.path.join(target, 'zarr.json')
                 assert not os.path.exists(metafile) or os.path.isfile(metafile), f'ERROR: target metadata is not a file'
-                # append (overwrite=True) extends the existing target; an empty metadata file raises, the bursts' before any processing
+                # append (overwrite=True) extends the existing target; an empty metadata file raises, the bursts' before any
+                # processing. The metadata of the target lists its finished records until it is written again at the end
                 if os.path.exists(target):
                     if not exists(metafile, again='run the processing'):
                         print(f'NOTE: target processing is not completed before. Continuing...')
-                    for burst_refs, burst_reps in refreps:
-                        burst_dir = os.path.join(target, self.fullBurstId(burst_refs[0][-1]))
-                        if not exists(os.path.join(burst_dir, 'zarr.json'), again='run the processing'):
-                            continue
-                        # a complete burst is kept as it is (append adds burst IDs): the dates of its scan without a
-                        # store of their own in it are not added, and are named
-                        new_dates = sorted({str(self.get_record(item[-1]).startTime.iloc[0].date())
-                                            for item in burst_refs + burst_reps
-                                            if not os.path.isdir(os.path.join(burst_dir, item[-1]))})
-                        if new_dates:
-                            print(f'NOTE: {self.fullBurstId(burst_refs[0][-1])} is complete and kept as it is (append adds '
-                                  f'burst IDs): the dates of its scan not in it are not added: {", ".join(new_dates)}.')
-                # remove the consolidated metadata file when appending
-                if os.path.exists(metafile):
-                    os.remove(metafile)
+                # the records of every burst that the target lacks: all of them in a new target
+                refreps = self._missing_records(refreps, target)
+                self._clean_other_groups(refreps, target)
 
                 def process_burst_sequential(bursts, target, n_jobs_inner, debug=False):
                     """Process a single burst with dates processed sequentially (efficient - caches prm/transform).
@@ -721,20 +730,12 @@ class S1_transform(S1_align):
                                                 message='Consolidated metadata is currently not part in the Zarr format 3 specification',
                                                 category=UserWarning)
 
-                        burst_refs = bursts[0]
-                        burst_reps = bursts[1]
+                        burst_refs, burst_reps, missing = bursts
                         fullBurstId = self.fullBurstId(burst_refs[0][-1])
-                        outdir = os.path.join(target, fullBurstId)
-                        metafile = os.path.join(outdir, 'zarr.json')
-
-                        # Check if already completed
-                        if os.path.exists(outdir):
-                            assert os.path.isdir(outdir), f'ERROR: {fullBurstId} exists but is not a directory'
-                            if exists(metafile, again='run the processing'):
-                                return True  # Already done
-                            else:
-                                print(f'NOTE: {fullBurstId} directory exists but metadata file is missing. Removing...')
-                                shutil.rmtree(outdir)
+                        # a finished burst takes the records it lacks
+                        outdir = self._group_outdir(fullBurstId, missing, target)
+                        if outdir is None:
+                            return True  # Already done
 
                         # Phase 1: Compute transform - cache PRMs (computed once, reused)
                         prm_cache = {}
@@ -746,7 +747,7 @@ class S1_transform(S1_align):
                         prm_ref_main = prm_cache[ref_burst_name]
 
                         # Load DEM and compute transform
-                        from .utils_satellite import compute_transform_inverse, get_dem_wgs84ellipsoid, save_transform, get_utm_epsg, NoOutputGridError
+                        from .utils_satellite import compute_transform_inverse, get_dem_wgs84ellipsoid, save_transform, get_utm_epsg, NoOutputGridError, transform_radar_box, radar_window
                         record = self.get_record(ref_burst_name)
                         # epsg=None: this burst's own UTM zone, from the centroid of its reference record
                         _centroid = record.geometry.iloc[0].centroid
@@ -755,13 +756,16 @@ class S1_transform(S1_align):
                         try:
                             topo, transform = compute_transform_inverse(prm_ref_main, dem, self.DEM, scale_factor=1/dem_vertical_accuracy, epsg=burst_epsg, resolution=resolution, bbox=bbox, compute_topo=remove_topo_phase, n_jobs=n_jobs_inner, debug=debug, datum=self.dem_datum())
                         except NoOutputGridError:
-                            # the bbox meets the footprint but not the output grid: nothing is written for this burst
+                            # the bbox meets the footprint but not the output grid: nothing is written for this burst, and a
+                            # finished one stays as it is
                             print(f'NOTE: {fullBurstId} skipped: the bbox meets its footprint but not its output grid (no valid output cell).')
-                            return False
+                            return self._skip_group(outdir, missing)
                         del dem
 
                         # Save transform to zarr
-                        save_transform(transform, outdir, scale_factor=1/dem_vertical_accuracy)
+                        # a finished burst keeps its stored transform
+                        if not os.path.exists(os.path.join(outdir, 'zarr.json')):
+                            save_transform(transform, outdir, scale_factor=1/dem_vertical_accuracy)
 
                         if not remove_topo_phase:
                             # flat-earth reference: the WGS84 ellipsoid at reference_height per radar pixel, referenced to the
@@ -770,6 +774,9 @@ class S1_transform(S1_align):
                             topo = reference_surface_topo(prm_ref_main, topo, reference_height)
                         # Drop ele - not needed for geocoding
                         transform = transform.drop_vars('ele')
+                        # the radar coordinates of the output: only their window of the topo and of every SLC is processed
+                        box = transform_radar_box(transform)
+                        topo = topo[radar_window(box, topo.shape)]
 
                         # Pre-compute SC_height (cached)
                         sc_height_cache = {}
@@ -790,25 +797,25 @@ class S1_transform(S1_align):
                             topo_llt_cache[burst_ref[-1]] = self._get_topo_llt(burst_ref[-1], degrees=alignment_spacing)
 
                         # Phase 2: Process dates sequentially (efficient - reuses cached data)
-                        all_dates = burst_reps + burst_refs
+                        all_dates = missing
+                        alignment_refs = self._alignment_refs(burst_refs, burst_reps)
                         valid_dates = []
                         for burst_item in all_dates:
                             is_reference = burst_item in burst_refs
-                            burst_ref = [b for b in burst_refs if b[:2] == burst_item[:2]][0]
-                            burst_ref_name = burst_ref[-1]
+                            burst_ref_name = (burst_item if is_reference else alignment_refs[burst_item])[-1]
                             burst_name = burst_item[-1]
                             prm_ref = prm_cache[burst_ref_name]
 
                             if is_reference:
                                 # Deramped SLC for symmetric geocoding (same as rep path)
-                                _, slc, reramp_params = self.align_ref(burst_name, debug=debug)
+                                _, slc, reramp_params = self.align_ref(burst_name, debug=debug, box=box)
                                 prm = prm_ref  # use cached PRM (ensures is_reference identity check works)
                                 baseline_params = None
                             else:
                                 prm, slc, reramp_params = self.align_rep(burst_name, burst_ref_name, prm_ref,
                                                                           degrees=alignment_spacing, debug=debug,
                                                                           topo_llt=topo_llt_cache.get(burst_ref_name),
-                                                                          n_jobs=n_jobs_inner)
+                                                                          n_jobs=n_jobs_inner, box=box)
                                 baseline_result = prm_ref.SAT_baseline(prm, search_half_window=_burst_half_window(prm))
                                 baseline_params = {
                                     'baseline_start': baseline_result.get('baseline_start'),
@@ -830,14 +837,14 @@ class S1_transform(S1_align):
                                                     reference_height=ref_height))
                             del slc
 
-                        # no valid output cell in any date (the radar data is NaN in the bbox): the burst is skipped, nothing is kept
+                        # no valid output cell in any date (the radar data is NaN in the bbox): the burst is skipped, nothing is kept,
+                        # and a finished one stays as it is
                         if not any(valid_dates):
                             print(f'NOTE: {fullBurstId} skipped: no valid output cell in the bbox (its radar data is NaN there).')
-                            shutil.rmtree(outdir)
-                            return False
+                            return self._skip_group(outdir, missing)
                         # Cleanup and consolidate
                         del topo, transform, prm_cache
-                        self.consolidate_metadata(target, record_id=all_dates[-1][-1])
+                        self.consolidate_metadata(outdir)
                         return True
 
                 def process_burst_dates_parallel(bursts, target, n_jobs_inner, scheduler_inner=None, debug=False):
@@ -845,20 +852,12 @@ class S1_transform(S1_align):
                     import numpy as np
                     import xarray as xr
 
-                    burst_refs = bursts[0]
-                    burst_reps = bursts[1]
+                    burst_refs, burst_reps, missing = bursts
                     fullBurstId = self.fullBurstId(burst_refs[0][-1])
-                    outdir = os.path.join(target, fullBurstId)
-                    metafile = os.path.join(outdir, 'zarr.json')
-
-                    # Check if already completed
-                    if os.path.exists(outdir):
-                        assert os.path.isdir(outdir), f'ERROR: {fullBurstId} exists but is not a directory'
-                        if exists(metafile, again='run the processing'):
-                            return True  # Already done
-                        else:
-                            print(f'NOTE: {fullBurstId} directory exists but metadata file is missing. Removing...')
-                            shutil.rmtree(outdir)
+                    # a finished burst takes the records it lacks
+                    outdir = self._group_outdir(fullBurstId, missing, target)
+                    if outdir is None:
+                        return True  # Already done
 
                     # Phase 1: Compute transform inline (same as process_burst_sequential)
                     prm_cache = {}
@@ -869,7 +868,7 @@ class S1_transform(S1_align):
                     ref_burst_name = burst_refs[0][-1]
                     prm_ref_main = prm_cache[ref_burst_name]
 
-                    from .utils_satellite import compute_transform_inverse, get_dem_wgs84ellipsoid, save_transform, get_utm_epsg, NoOutputGridError
+                    from .utils_satellite import compute_transform_inverse, get_dem_wgs84ellipsoid, save_transform, get_utm_epsg, NoOutputGridError, transform_radar_box, radar_window
                     record = self.get_record(ref_burst_name)
                     # epsg=None: this burst's own UTM zone, from the centroid of its reference record
                     _centroid = record.geometry.iloc[0].centroid
@@ -878,17 +877,23 @@ class S1_transform(S1_align):
                     try:
                         topo, transform = compute_transform_inverse(prm_ref_main, dem, self.DEM, scale_factor=1/dem_vertical_accuracy, epsg=burst_epsg, resolution=resolution, bbox=bbox, compute_topo=remove_topo_phase, n_jobs=n_jobs_inner, debug=debug, datum=self.dem_datum())
                     except NoOutputGridError:
-                        # the bbox meets the footprint but not the output grid: nothing is written for this burst
+                        # the bbox meets the footprint but not the output grid: nothing is written for this burst, and a
+                        # finished one stays as it is
                         print(f'NOTE: {fullBurstId} skipped: the bbox meets its footprint but not its output grid (no valid output cell).')
-                        return False
+                        return self._skip_group(outdir, missing)
                     del dem
 
-                    save_transform(transform, outdir, scale_factor=1/dem_vertical_accuracy)
+                    # a finished burst keeps its stored transform
+                    if not os.path.exists(os.path.join(outdir, 'zarr.json')):
+                        save_transform(transform, outdir, scale_factor=1/dem_vertical_accuracy)
 
                     if not remove_topo_phase:
                         from .utils_satellite import reference_surface_topo
                         topo = reference_surface_topo(prm_ref_main, topo, reference_height)
                     transform = transform.drop_vars('ele')
+                    # the radar coordinates of the output: only their window of the topo and of every SLC is processed
+                    box = transform_radar_box(transform)
+                    topo = topo[radar_window(box, topo.shape)]
 
                     # Pre-compute SC_height and topo_llt caches
                     sc_height_cache = {}
@@ -908,19 +913,19 @@ class S1_transform(S1_align):
                         topo_llt_cache[burst_ref[-1]] = self._get_topo_llt(burst_ref[-1], degrees=alignment_spacing)
 
                     # Phase 2: Build worker args and process dates in parallel
-                    all_dates = burst_reps + burst_refs
+                    all_dates = missing
                     prm_ref_df = prm_cache[ref_burst_name].df
                     prm_ref_orbit_df = prm_cache[ref_burst_name].orbit_df
                     topo_llt = topo_llt_cache.get(ref_burst_name)
                     # each of the concurrent date workers takes its share of n_jobs for its satellite_llt2rat workers
                     n_jobs_date = max(1, n_jobs_inner // min(n_jobs_inner, len(all_dates)))
 
+                    alignment_refs = self._alignment_refs(burst_refs, burst_reps)
                     worker_args = []
                     for burst_item in all_dates:
                         is_ref = burst_item in burst_refs
                         burst_name = burst_item[-1]
-                        burst_ref = [b for b in burst_refs if b[:2] == burst_item[:2]][0]
-                        burst_ref_name = burst_ref[-1]
+                        burst_ref_name = (burst_item if is_ref else alignment_refs[burst_item])[-1]
 
                         prefix = self.fullBurstId(burst_name)
                         record = self.get_record(burst_name)
@@ -943,7 +948,7 @@ class S1_transform(S1_align):
                             topo, transform,
                             prm_ref_df, prm_ref_orbit_df, sc_height_cache[burst_ref_name],
                             topo_llt, burst_epsg, remove_tidal_phase,
-                            ref_height, n_jobs_date, debug
+                            ref_height, n_jobs_date, debug, box
                         ))
 
                     # loky_pool: a pool of its own for the dates of this burst (its workers start for them and stop when
@@ -955,14 +960,14 @@ class S1_transform(S1_align):
                                                       backend=None if scheduler_inner == 'loky' else scheduler_inner)(
                             joblib.delayed(_process_date_worker)(args) for args in worker_args
                         )
+                    # as in process_burst_sequential
                     if not any(has_valid for _, has_valid in valid_dates):
                         print(f'NOTE: {fullBurstId} skipped: no valid output cell in the bbox (its radar data is NaN there).')
-                        shutil.rmtree(outdir)
-                        return False
+                        return self._skip_group(outdir, missing)
 
                     # Cleanup and consolidate
                     del topo, transform, prm_cache
-                    self.consolidate_metadata(target, record_id=all_dates[-1][-1])
+                    self.consolidate_metadata(outdir)
                     return True
 
                 # Default n_jobs to cpu_count(), -1 too (joblib convention), before any min(n_jobs, ...)
@@ -976,18 +981,21 @@ class S1_transform(S1_align):
                         print(f'NOTE: n_jobs=1, auto-selecting scheduler="sequential" for lowest memory usage.')
                         print(f'      Use scheduler="loky" or "threading" to override if needed.')
 
-                n_bursts = len(refreps)
-                # n_dates is total dates, n_rep_dates is repeat dates only (excluding reference)
-                n_dates = len(refreps[0][0]) + len(refreps[0][1]) if refreps else 1
-                n_rep_dates = n_dates - 1  # Only repeat dates matter for parallelization comparison
+                # the bursts that lack no record return at once: only the others count
+                lacking = [bursts for bursts in refreps if bursts[2]]
+                n_bursts = max(1, len(lacking))
+                # n_dates is total dates to process, n_rep_dates is repeat dates only (excluding reference)
+                n_dates = len(lacking[0][2]) if lacking else 1
+                # Only repeat dates matter for parallelization comparison
+                n_rep_dates = n_dates - (not lacking or any(item in lacking[0][0] for item in lacking[0][2]))
 
                 # Force sequential scheduler for debug mode
                 if debug and scheduler is None:
                     scheduler = 'sequential'
 
                 # Determine scheduler: 'sequential', 'threading', or 'loky' (default)
-                if n_bursts >= n_rep_dates or scheduler == 'sequential':
-                    # More bursts than repeat dates: parallelize across bursts
+                if scheduler == 'sequential' or _burst_parallel(n_bursts, n_rep_dates, n_jobs):
+                    # Estimated faster with a worker per burst: parallelize across bursts
                     # e.g., 1000 bursts × 2 dates → burst-parallel
                     n_procs = min(n_jobs, n_bursts)
                     # each of the concurrent burst workers takes its share of n_jobs for its satellite_llt2rat workers
@@ -1002,7 +1010,7 @@ class S1_transform(S1_align):
                                 joblib.delayed(process_burst_sequential)(bursts, target, n_jobs_burst, debug) for bursts in refreps
                             )
                 else:
-                    # More repeat dates than bursts: parallelize dates within each burst
+                    # Estimated faster with a worker per date: parallelize dates within each burst
                     # e.g., 1 burst × 100 dates → date-parallel
                     if debug:
                         print(f'NOTE: Processing {n_bursts} bursts sequentially, {n_dates} dates each with {n_jobs} workers (date-parallel, scheduler={scheduler}).')
@@ -1043,7 +1051,7 @@ class S1_transform(S1_align):
         """
         Perform geocoding from radar to geographic coordinates.
 
-        Input: complex64 SLC data (raw DN values from deramped_burst).
+        Input: complex64 SLC data (raw DN values from deramped_burst), whole or the window the output reads.
         Output: int16 zarr of the raw DN at scale 0.5.
 
         Delegates to the module-level _transform_slc_int16 function.

@@ -9,7 +9,7 @@
 # Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
 # ----------------------------------------------------------------------------
 from __future__ import annotations
-from .BatchCore import BatchCore, _RULE_OPERANDS
+from .BatchCore import BatchCore
 import numpy as np
 import xarray as xr
 from .utils_circular import wrap_phase, circular_aggregate, coarsen_phasors, resultant_length, _std_of_R
@@ -83,63 +83,6 @@ class BatchWrap(BatchCore):
             "Use BatchComplex for complex phase fitting, or unwrap first for real polynomial fitting."
         )
 
-    # THE OPERATOR RULE (BatchCore._binary_vars): the grids are operated on, the
-    # rest passes through; the result is wrapped again, as wrapped-phase
-    # arithmetic is. `w + w` doubled radar_wavelength and `w * 2` raised on the
-    # burst strings before.
-    def __add__(self, other: Batch):
-        if not BatchCore._is_operand(other):
-            return NotImplemented
-        import operator as _operator
-        if isinstance(other, _RULE_OPERANDS):
-            return self._result({k: BatchCore._binary_vars(v, other, _operator.add) for k, v in self.items()})
-        keys = self.keys()
-        return self._result({k: (BatchCore._binary_vars(self[k], other[k], _operator.add) if k in other else self[k])
-                           for k in keys})
-
-    def __sub__(self, other: Batch):
-        if not BatchCore._is_operand(other):
-            return NotImplemented
-        import xarray as xr
-        import operator as _operator
-        # SUBTRACT THE GRIDS, CARRY THE REST. A whole-Dataset `ds - val` reaches
-        # the burst ids and the radar geometry too: numpy refuses to subtract
-        # <U43 strings, so align() raised, and radar_wavelength minus itself is
-        # 0, so meter2rad became infinite where it did not. _binary_vars is the
-        # one place that rule lives.
-        _sub_grids = lambda d, v: BatchCore._binary_vars(d, v, _operator.sub)
-        if isinstance(other, _RULE_OPERANDS):
-            return self._result({k: _sub_grids(v, other) for k, v in self.items()})
-        # the per-pair coefficients of align() go through the DataArray polyval() correction
-        return self._result({k: (self._sub_coeffs(k, self[k], other[k]) if k in other else self[k])
-                           for k in self.keys()})
-
-    def __mul__(self, other: Batch):
-        if not BatchCore._is_operand(other):
-            return NotImplemented
-        import operator as _operator
-        if isinstance(other, _RULE_OPERANDS):
-            return self._result({k: BatchCore._binary_vars(v, other, _operator.mul) for k, v in self.items()})
-        keys = self.keys()
-        return self._result({k: (BatchCore._binary_vars(self[k], other[k], _operator.mul) if k in other else self[k])
-                           for k in keys})
-
-    def __rmul__(self, other):
-        if not isinstance(other, _RULE_OPERANDS):
-            return NotImplemented
-        # scalar * batch  → map scalar * each dataset
-        return self._result({k: BatchCore._binary_vars(v, other, lambda a, b: b * a) for k, v in self.items()})
-
-    def __truediv__(self, other: Batch):
-        if not BatchCore._is_operand(other):
-            return NotImplemented
-        import operator as _operator
-        if isinstance(other, _RULE_OPERANDS):
-            return self._result({k: BatchCore._binary_vars(v, other, _operator.truediv) for k, v in self.items()})
-        keys = self.keys()
-        return self._result({k: (BatchCore._binary_vars(self[k], other[k], _operator.truediv) if k in other else self[k])
-                           for k in keys})
-
     def sin(self, **kwargs) -> Batch:
         """
         Return a Batch of the sin(theta) DataArrays, preserving attrs if requested.
@@ -167,7 +110,8 @@ class BatchWrap(BatchCore):
     def _agg(self, name: str, dim=None, **kwargs):
         """
         Converts wrapped phase to complex numbers before aggregation and back to wrapped phase after: the phase
-        reductions (mean, sum, median, min, max). The spread is not phase: see std() and var().
+        reductions (mean, sum, median, min, max). The median is taken around the circular mean
+        (utils_circular.phasor_median). The spread is not phase: see std() and var().
 
         THE OPERATOR RULE: the grids are aggregated, every other variable passes
         through unchanged (the string metadata raised in astype() before).
@@ -381,7 +325,7 @@ class BatchWrap(BatchCore):
             If False (default), link disconnected components using ILP.
             If True, keep components separate and return conncomp labels.
         conncomp_size : int
-            Minimum pixels for a connected component. Default 1000.
+            Minimum pixels for a connected component: a smaller one is NaN. Default 1000.
         conncomp_gap : int or None
             Maximum pixel distance between connectable components.
         conncomp_linksize : int
@@ -474,7 +418,7 @@ class BatchWrap(BatchCore):
             Smoothing of the L1 norm at the end of its continuation. Default 1e-2.
         conncomp_size : int
             Minimum connected component size in pixels. Components smaller than this
-            are marked invalid (label 0). Default 30.
+            are invalid: NaN, label 0. Default 30.
         debug : bool
             Print diagnostic information.
         **kwargs
@@ -500,6 +444,7 @@ class BatchWrap(BatchCore):
         from .Batch import Batch
         from .BatchWrap import BatchWrap
         from .BatchUnit import BatchUnit
+        from .utils_dask import warn_secondary
 
         phase = self
         assert isinstance(phase, BatchWrap), 'ERROR: phase should be a BatchWrap object'
@@ -528,6 +473,7 @@ class BatchWrap(BatchCore):
         conncomp_result = {}
 
         burst_idx = 0
+        moved = []
         for key in phase.keys():
             phase_ds = phase[key]
             weight_ds = weight[key] if weight is not None and key in weight else None
@@ -559,6 +505,7 @@ class BatchWrap(BatchCore):
                 n_pairs = None
                 if 'pair' in phase_da.dims:
                     n_pairs = phase_da.sizes['pair']
+                    orig_pair_chunks = phase_da.data.chunks[0]
                     for k, v in phase_da.coords.items():
                         if k != 'pair' and hasattr(v, 'dims') and v.dims == ('pair',):
                             vals = v.values if hasattr(v, 'values') else v
@@ -568,7 +515,7 @@ class BatchWrap(BatchCore):
                 rechunk_dict = {}
                 if 'pair' in phase_da.dims:
                     chunks = phase_da.data.chunks
-                    if chunks[0][0] != 1:
+                    if any(c != 1 for c in chunks[0]):
                         rechunk_dict['pair'] = 1
                 if hasattr(phase_da.data, 'chunks'):
                     chunks = phase_da.data.chunks
@@ -576,10 +523,15 @@ class BatchWrap(BatchCore):
                         rechunk_dict['y'] = -1
                     if len(chunks[-1]) > 1:
                         rechunk_dict['x'] = -1
+                # a SECONDARY weight goes to all chunks of the solved phase: blockwise splits a phase of one block by a
+                # weight of several, and each piece would be unwrapped alone. A weight given on the phase's own chunks
+                # moves with the phase; one given on other chunks is named in one WARNING per call
+                if weight_da is not None and weight_da.chunks is not None and weight_da.chunks != phase_da.data.chunks:
+                    moved.append('weight')
                 if rechunk_dict:
                     phase_da = phase_da.chunk(rechunk_dict)
-                    if weight_da is not None:
-                        weight_da = weight_da.chunk(rechunk_dict)
+                if weight_da is not None:
+                    weight_da = weight_da.chunk(dict(zip(phase_da.dims, phase_da.data.chunks)))
 
                 if 'pair' in phase_da.dims:
                     # Drop pair coordinate - use positional indexing only
@@ -603,6 +555,10 @@ class BatchWrap(BatchCore):
                     dtype=np.float32, meta=np.empty((0,) * len(out_ind), dtype=np.float32), new_axes={'c': 2})
                 unwrapped_dask = result_dask[:, 0] if lead else result_dask[0]
                 conncomp_dask = (result_dask[:, 1] if lead else result_dask[1]).astype(np.uint16)
+                if lead:
+                    # back to the caller's pair chunks (no task is added when they hold one pair each)
+                    unwrapped_dask = unwrapped_dask.rechunk({0: orig_pair_chunks})
+                    conncomp_dask = conncomp_dask.rechunk({0: orig_pair_chunks})
 
                 # Build xarray results with proper dimensions
                 # unwrapped_dask and conncomp_dask already have (n_pairs, y, x) shape
@@ -650,6 +606,7 @@ class BatchWrap(BatchCore):
                 unwrap_result[key] = utils_xarray.write_crs(unwrap_result[key], crs)
                 conncomp_result[key] = utils_xarray.write_crs(conncomp_result[key], crs)
 
+        warn_secondary('unwrap2d', moved)
         from .Batches import Batches
         # the labels are integers, not units: a plain Batch
         return Batches((Batch(unwrap_result), Batch(conncomp_result)))
@@ -727,9 +684,10 @@ class BatchWrap(BatchCore):
             phase_ds = _grids(phase_ds)
             weight_ds = _grids(weight_ds) if weight_ds is not None else None
 
-        # THE SOLVE: one task per input pair chunk (rule (3)). dask concatenates the YX blocks of a chunk into its task,
-        # the task loops over the pairs of the chunk in numpy, and the output keeps the input's pair chunks: nothing is
-        # rechunked here. The merged raster is the single burst of this solve.
+        # THE SOLVE: one task per input pair chunk (rule (3)). The task takes the YX blocks of a chunk as nested lists, the
+        # solver assembles the raster of each pair from them (no joined copy of the chunk beside it), the task loops over the
+        # pairs of the chunk in numpy, and the output keeps the input's pair chunks: nothing is rechunked here. The merged
+        # raster is the single burst of this solve.
         import dask.array as da
         accuracy = kwargs.pop('accuracy', 2e-3)
         max_iter = kwargs.pop('max_iter', 100)
@@ -749,20 +707,22 @@ class BatchWrap(BatchCore):
                     conncomp_linkcount=conncomp_linkcount, debug=debug)
 
         def unwrap2d_union_block(phase_b, weight_b, params):
-            """The pairs of one input chunk, with its YX blocks joined: each pair is solved and, if asked, linked as one raster."""
+            """The pairs of one input chunk, given as its nested YX blocks: each pair is solved and, if asked, linked as one raster."""
             accuracy, max_iter, epsilon, conncomp_size, threads, debug, conncomp, link, lead = params
-            if not lead:
-                phase_b = phase_b[np.newaxis]
-                weight_b = None if weight_b is None else weight_b[np.newaxis]
-            out = np.empty((phase_b.shape[0], 2) + phase_b.shape[1:], dtype=np.float32)
-            for p in range(phase_b.shape[0]):
-                w = None if weight_b is None else weight_b[p:p + 1]
-                res = utils_unwrap2d.irls_unwrap_block(phase_b[p:p + 1], w, (accuracy, max_iter, epsilon, conncomp_size,
-                                                                            threads, debug, True))[0]
-                unwrapped, labels = res[0], res[1]
+
+            def pair_of(blocks, p):
+                """The YX blocks of the pair p of the chunk (views)."""
+                return [[b[p] for b in row] for row in blocks] if lead and blocks is not None else blocks
+
+            n_pairs = phase_b[0][0].shape[0] if lead else 1
+            yx = sum(row[0].shape[-2] for row in phase_b), sum(b.shape[-1] for b in phase_b[0])
+            out = np.empty((n_pairs, 2) + yx, dtype=np.float32)
+            for p in range(n_pairs):
+                unwrapped, labels = utils_unwrap2d.irls_unwrap_2d(
+                    pair_of(phase_b, p), pair_of(weight_b, p), accuracy=accuracy, max_iter=max_iter, epsilon=epsilon,
+                    conncomp_size=conncomp_size, threads=threads, debug=debug)
                 if not conncomp:
-                    unwrapped = utils_unwrap2d.link_components_block(
-                        unwrapped[np.newaxis], labels[np.newaxis].astype(np.uint16), **link)[0]
+                    unwrapped = utils_unwrap2d.link_components_block(unwrapped[np.newaxis], labels[np.newaxis], **link)[0]
                 out[p, 0], out[p, 1] = unwrapped, labels
             return out if lead else out[0]
 
@@ -798,7 +758,7 @@ class BatchWrap(BatchCore):
                       bool(conncomp), link, lead)
             solved = da.blockwise(
                 unwrap2d_union_block, out_ind, da.asarray(phase_da.data), inds, *weight_arg, params, None,
-                concatenate=True, new_axes={'c': 2, 'Y': phase_da.sizes['y'], 'X': phase_da.sizes['x']},
+                concatenate=False, new_axes={'c': 2, 'Y': phase_da.sizes['y'], 'X': phase_da.sizes['x']},
                 dtype=np.float32, meta=np.empty((0,) * len(out_ind), dtype=np.float32))
             unwrapped_dask = solved[:, 0] if lead else solved[0]
             conncomp_dask = (solved[:, 1] if lead else solved[1]).astype(np.uint16)

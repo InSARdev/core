@@ -100,9 +100,10 @@ class Alos1_align(Stripmap_align, Alos1_slc):
         wavelength, the PRF, the range sampling and the effective velocity at the first and the last bin, at the scene's
         median DEM height over its footprint (_native_height, once per date).
 
-        The alignment and the transform's chunk workers turn the zero-Doppler lines into image lines with them
-        (utils_satellite.native_doppler_shift), the transform applies the native-geometry phase (native_doppler_phase), and
-        the output extent follows the reference image (utils_satellite.native_doppler_lines).
+        The alignment and the transform's chunk workers turn the zero-Doppler lines and range bins into image lines and bins
+        with them (utils_satellite.native_doppler_shift and native_doppler_range_shift), the transform applies the
+        native-geometry phase (native_doppler_phase), and the output extent follows the lines of the reference image
+        (utils_satellite.native_doppler_lines).
 
         Parameters
         ----------

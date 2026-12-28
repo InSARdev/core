@@ -149,7 +149,7 @@ class PRM(datagrid, PRM_gmtsar):
 
         Parameters
         ----------
-        prm : str
+        filename : str
             The filename of the PRM file to save to.
 
         Returns
@@ -478,6 +478,8 @@ class PRM(datagrid, PRM_gmtsar):
         rank : int
             Number of model parameters to fit. Should be 1, 2, or 3. If rank is 1, the function fits a constant trend.
             If rank is 2, it fits a linear trend. If rank is 3, it fits a planar trend.
+        debug : bool, optional
+            If True, prints the number of iterations of the fit. Default is False.
 
         Returns
         -------
@@ -603,6 +605,8 @@ class PRM(datagrid, PRM_gmtsar):
         SNR : int, optional
             Signal-to-noise ratio cutoff. Data points with SNR below this threshold are discarded.
             Default is 20.
+        debug : bool, optional
+            If True, prints the number of iterations of the range and azimuth fits. Default is False.
 
         Returns
         -------

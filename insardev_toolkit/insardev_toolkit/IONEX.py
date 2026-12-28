@@ -150,7 +150,7 @@ class IONEX(datagrid, progressbar_joblib, AtmosphereModel):
         Parameters
         ----------
         basedir : str - The download folder (files in basedir/IONEX, index basedir/IONEX.vrt).
-        scenes : pandas.DataFrame, object or list - A DataFrame with startTime, an object with such a DataFrame as .df, or Sentinel-1 scene names; only the start time is used.
+        scenes : pandas.DataFrame, object or list - A DataFrame with startTime, an object with such a DataFrame as .df, or Sentinel-1 scene names; the days of the start and the stop time are taken (stopTime of the row, else the start plus 60 seconds).
         skip_exist : bool, optional - True keeps the existing day files and downloads nothing for them. Default True.
         n_jobs : int, optional - Parallel downloads, at most two per CPU. Negative values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises ValueError. Default 8.
         retries : int, optional - Attempts per file request, the first included. Default 30.
@@ -176,7 +176,7 @@ class IONEX(datagrid, progressbar_joblib, AtmosphereModel):
         import pandas as pd
         from tqdm.auto import tqdm
         from .HTTP import attempts, download_jobs
-        from .utils_epochs import _lists_all
+        from .utils_epochs import _lists_all, scene_times
         from .utils_files import exists
 
         # a negative retries raises before any request
@@ -185,32 +185,7 @@ class IONEX(datagrid, progressbar_joblib, AtmosphereModel):
         except ValueError as e:
             raise ValueError(f'ERROR: {e}') from None
 
-        if isinstance(scenes, pd.DataFrame) or isinstance(getattr(scenes, 'df', None), pd.DataFrame):
-            frame = scenes if isinstance(scenes, pd.DataFrame) else scenes.df
-            if 'startTime' not in frame.columns:
-                raise ValueError('ERROR: the scenes have no startTime column')
-            try:
-                times = pd.to_datetime(frame['startTime'])
-            except (TypeError, ValueError):
-                raise ValueError('ERROR: the startTime column of the scenes cannot be read as times') from None
-            if times.isna().any():
-                raise ValueError(f'ERROR: {int(times.isna().sum())} scene(s) have no startTime')
-            if times.dt.tz is not None:
-                times = times.dt.tz_convert('UTC').dt.tz_localize(None)
-        elif isinstance(scenes, (list, tuple)) and all(isinstance(s, str) for s in scenes):
-            from .utils_epochs import _name_start
-            starts = []
-            for s in scenes:
-                try:
-                    starts.append(_name_start(s))
-                except ValueError:
-                    raise ValueError(f'ERROR: no Sentinel-1 start time in the scene name {s}') from None
-            times = pd.DatetimeIndex(starts)
-        else:
-            raise ValueError('ERROR: scenes must be a DataFrame with startTime, an object with .df, or a list of '
-                             'Sentinel-1 scene names')
-
-        days = sorted({t.date() for t in times})
+        days = sorted({t.date() for times in scene_times(scenes) for t in times})
         if not days:
             return None
         folder = os.path.join(basedir, self.source)

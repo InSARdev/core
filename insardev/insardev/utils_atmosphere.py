@@ -369,7 +369,8 @@ def cut_block(ycoord, xcoord, const, node_lat, node_lon, tables=None):
 
 def gather(tiles, arrays, i0, i1, j0, j1):
     """The tile arrays on the box of the model's lattice: one array (i1 - i0, j1 - j0, ...), NaN where no tile holds a node of
-    the box.
+    the box. Neighbour tiles share their edge nodes: a tile is copied where it is finite, so a tile without the epoch (NaN) keeps
+    the values of the tile beside it.
 
     Parameters
     ----------
@@ -394,7 +395,8 @@ def gather(tiles, arrays, i0, i1, j0, j1):
         r0, r1 = max(i0, y0), min(i1, y0 + ty)
         c0, c1 = max(j0, x0), min(j1, x0 + tx)
         if r0 < r1 and c0 < c1:
-            out[r0 - i0:r1 - i0, c0 - j0:c1 - j0] = a[r0 - y0:r1 - y0, c0 - x0:c1 - x0]
+            part = a[r0 - y0:r1 - y0, c0 - x0:c1 - x0]
+            np.copyto(out[r0 - i0:r1 - i0, c0 - j0:c1 - j0], part, where=np.isfinite(part))
     return out
 
 

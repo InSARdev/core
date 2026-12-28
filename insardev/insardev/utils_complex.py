@@ -37,7 +37,7 @@ def screens(data, screen_ref, screen_rep):
 
 
 def difference(first, second):
-    """first - second, the real subtraction of Batches.subtract and of BatchCore.rmse."""
+    """first - second, the real subtraction of Batches.subtract."""
     return first - second
 
 

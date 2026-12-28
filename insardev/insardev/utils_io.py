@@ -8,6 +8,7 @@
 # See the LICENSE file in the insardev directory for license terms.
 # Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
 # ----------------------------------------------------------------------------
+import contextlib
 from insardev_toolkit.progressbar_joblib import progressbar_joblib
 
 # Zarr v3 performance fix: disable expensive all_equal() check on every chunk
@@ -95,22 +96,55 @@ def _zarr_fill_value(da):
     return None
 
 def _store_path_to_kvstore(store_path, storage_options=None):
-    """Convert filesystem path to TensorStore kvstore spec."""
+    """
+    The TensorStore kvstore spec of a store path: a local folder, s3:// or gs:// (gcs://); another protocol raises.
+
+    TensorStore signs its requests with the credentials of the environment (an AWS profile, the Google application
+    credentials) and has no place for a key or a token in a spec: such an option raises, it is never dropped.
+
+    Parameters
+    ----------
+    store_path : str
+        The path or the URL of the store or of an array in it.
+    storage_options : dict, optional
+        The options of the fsspec file system. s3://: endpoint_url and region_name (also inside client_kwargs), anon, profile
+        and requester_pays.
+
+    Returns
+    -------
+    dict
+        The kvstore spec.
+
+    Examples
+    --------
+    >>> _store_path_to_kvstore('s3://bucket/store', {'endpoint_url': 'https://host', 'profile': 'work'})
+    """
     import os
-    opts = storage_options or {}
-    if store_path.startswith('s3://'):
-        parts = store_path[5:].split('/', 1)
-        kvstore = {'driver': 's3', 'bucket': parts[0], 'path': parts[1] if len(parts) > 1 else ''}
-        if 'endpoint_url' in opts: kvstore['endpoint'] = opts['endpoint_url']
-        if 'key' in opts and 'secret' in opts:
-            kvstore['aws_credentials'] = {'access_key': opts['key'], 'secret_key': opts['secret']}
-        if 'region_name' in opts: kvstore['aws_region'] = opts['region_name']
-        return kvstore
-    elif store_path.startswith(('gs://', 'gcs://')):
-        prefix = 'gs://' if store_path.startswith('gs://') else 'gcs://'
-        parts = store_path[len(prefix):].split('/', 1)
-        return {'driver': 'gcs', 'bucket': parts[0], 'path': parts[1] if len(parts) > 1 else ''}
-    return {'driver': 'file', 'path': os.path.abspath(store_path) + '/'}
+    if '://' not in store_path:
+        return {'driver': 'file', 'path': os.path.abspath(store_path) + '/'}
+    protocol, path = store_path.split('://', 1)
+    bucket, _, path = path.partition('/')
+    opts = {**(storage_options or {}), **((storage_options or {}).get('client_kwargs') or {})}
+    if protocol == 's3':
+        kvstore = {'driver': 's3', 'bucket': bucket, 'path': path}
+        if opts.get('endpoint_url'): kvstore['endpoint'] = opts['endpoint_url']
+        if opts.get('region_name'): kvstore['aws_region'] = opts['region_name']
+        if opts.get('requester_pays'): kvstore['requester_pays'] = True
+        if opts.get('anon'):
+            kvstore['aws_credentials'] = {'type': 'anonymous'}
+        elif opts.get('profile'):
+            kvstore['aws_credentials'] = {'type': 'profile', 'profile': opts['profile']}
+        refused = ('key', 'secret', 'token', 'username', 'password', 'aws_access_key_id', 'aws_secret_access_key', 'aws_session_token')
+    elif protocol in ('gs', 'gcs'):
+        kvstore = {'driver': 'gcs', 'bucket': bucket, 'path': path}
+        # 'google_default' names the credentials of the environment, the ones TensorStore takes
+        refused = ('token',) if opts.get('token') != 'google_default' else ()
+    else:
+        raise ValueError(f'lazy data cannot be written to {protocol}://, use a folder, s3:// or gs://')
+    given = [name for name in refused if opts.get(name)]
+    if given:
+        raise ValueError(f'storage option {given[0]!r} cannot be used to write {protocol}://, set the credentials in the environment')
+    return kvstore
 
 def _zarr_codecs_to_ts(zarr_codecs):
     """Convert zarr v3 codec config to TensorStore codec list."""
@@ -181,7 +215,7 @@ def _make_ts_target(zarr_array, store_path, var_name, group_path=None, storage_o
         elif np.issubdtype(dtype, np.floating):
             spec['metadata']['fill_value'] = float(fill)
         else:
-            spec['metadata']['fill_value'] = int(fill)
+            spec['metadata']['fill_value'] = bool(fill) if dtype.kind == 'b' else int(fill)
     return _TensorStoreTarget(spec)
 
 class _TensorStoreTarget:
@@ -282,17 +316,57 @@ def _table_attrs(n_parts, divisions, footprints=None):
                                    'crs': None if footprints.crs is None else footprints.crs.to_wkt()}
     return attrs
 
-def _save_table_root(store, attrs):
-    """Write the root of a store that holds a Table alone: its attributes and the consolidated metadata, no group. An existing
-    store is replaced, as _save() replaces it."""
-    import os, shutil
-    import zarr
-    if os.path.exists(store):
-        shutil.rmtree(store, ignore_errors=True)
-    root = zarr.group(store=store, zarr_format=3, overwrite=True)
-    root.attrs['__class__'] = ['Table']
-    root.attrs.update(attrs)
-    zarr.consolidate_metadata(store, zarr_format=3)
+@contextlib.contextmanager
+def _replaced_store(store):
+    """
+    The path to write a store to, so that a store of the same name stays whole until the new one is complete.
+
+    A local store is written into a sibling folder with a name of its own in every call and renamed over the old one at the end
+    of the with-block: data read from the old store can be saved under its name, and a task of a stopped call never writes into
+    a later store. When the block fails or is interrupted, the old store stays and the sibling folder is removed. Both stores
+    take disk space until the rename. A URL and a store object have no rename: they are written in place.
+
+    Parameters
+    ----------
+    store : str or zarr.storage.Store
+        The path, the URL or the store object the data are saved to.
+
+    Yields
+    ------
+    str or zarr.storage.Store
+        The path to write to: the sibling folder of a local path, else the store itself.
+
+    Examples
+    --------
+    >>> with _replaced_store('stack_snapshot') as path:
+    ...     zarr.group(store=path, zarr_format=3)
+    """
+    import os, shutil, time, uuid
+    if not isinstance(store, str) or '://' in store:
+        yield store
+        return
+    # the folder itself, not a link to it: the sibling has to be on its disk, and the link stays
+    path = os.path.realpath(store)
+    if os.path.exists(path) and not os.path.isdir(path):
+        raise NotADirectoryError(f'{store!r} is a file, not a store folder')
+    name = f'{path}.{uuid.uuid4().hex}'
+    new, old = f'{name}.tmp', f'{name}.old'
+    try:
+        yield new
+        # a folder cannot be renamed over a folder with files
+        if os.path.exists(path):
+            os.rename(path, old)
+        os.rename(new, path)
+    finally:
+        if os.path.exists(old) and not os.path.exists(path):
+            os.rename(old, path)
+        # ignore_errors: macOS writes .DS_Store files into a folder while it is removed
+        shutil.rmtree(old, ignore_errors=True)
+        # the new folder is here only after a failure: a task that was in the middle of a write makes its folder again after the
+        # removal, so it is removed for as long as such a write takes (a later one finds no array to open and writes nothing)
+        for _ in range(10 if os.path.exists(new) else 0):
+            shutil.rmtree(new, ignore_errors=True)
+            time.sleep(0.2)
 
 def _write_table_part(part, meta, folder, i, storage_options=None):
     """Write one part of the table, a GeoDataFrame, with the dtypes and the CRS of meta. The file gets its name when it is
@@ -305,17 +379,29 @@ def _write_table_part(part, meta, folder, i, storage_options=None):
         Table._concat([part], meta).to_parquet(f)
     fs.mv(path + '.tmp', path)
 
-def _save_table(parts, meta, store, storage_options=None):
-    """Write the table's parts as GeoParquet files into the folder of a saved store: the delayed parts on the workers that
-    hold them, the computed ones here."""
+def _save_table(parts, meta, attrs, store, storage_options=None):
+    """Write a store that holds a Table alone: its root with the attributes, no group; the parts as GeoParquet files in the
+    table's folder, the delayed ones on the workers that hold them, the computed ones here; the consolidated metadata,
+    which declares the store complete, last."""
+    import warnings
     import dask
     import fsspec
+    import zarr
+    root = zarr.group(store=store, zarr_format=3, overwrite=True, storage_options=storage_options)
+    root.attrs['__class__'] = ['Table']
+    root.attrs.update(attrs)
     folder = _table_folder(store)
     fs, path = fsspec.core.url_to_fs(folder, **(storage_options or {}))
     fs.makedirs(path, exist_ok=True)
     write = dask.delayed(_write_table_part, pure=False)
     dask.compute(*[(write if dask.is_dask_collection(part) else _write_table_part)(part, meta, folder, i, storage_options)
                    for i, part in enumerate(parts)])
+    with warnings.catch_warnings():
+        # zarr's 'Object at table.parquet is not recognized as a component of a Zarr hierarchy' (a ZarrUserWarning): expected,
+        # the table's folder holds GeoParquet files; and the same for a .DS_Store file of macOS, as in _write_store()
+        warnings.filterwarnings('ignore', message=r'Object at (table\.parquet|\.DS_Store) is not recognized as a component of a Zarr '
+                                r'hierarchy', category=UserWarning)
+        zarr.consolidate_metadata(root.store_path, zarr_format=3)
 
 def _read_table_part(folder, i, storage_options=None, empty=False):
     """One part of a stored table, a GeoDataFrame; empty=True reads the file's schema only and returns no rows."""
@@ -374,7 +460,8 @@ def snapshot(*args, store: str | None = None, storage_options: dict[str, str] | 
     *args : dict[str, xr.Dataset]
         Batch/BatchComplex dicts to save. Each arg is a dict mapping burst ID to Dataset.
     store : str, optional
-        Path to the store (directory name).
+        Path to the store (directory name). A local store is written beside the old one and replaces it when it is complete
+        (see save).
     storage_options : dict[str, str], optional
         Storage options for the store.
     caption : str, optional
@@ -424,28 +511,45 @@ def save(*args, store, storage_options: dict[str, str] | None = None,
     store : str or zarr.storage.Store
         Path to the store directory or a Zarr storage object.
     storage_options : dict[str, str], optional
-        Storage options for cloud stores.
+        Storage options for cloud stores. Lazy data are written to s3:// and gs:// with the credentials of the environment: a
+        key or a token among the options raises.
+    caption : str, optional
+        The text of the progress bar. Default is 'Saving...'.
     debug : bool, optional
         If True, print debug information. Default is False.
 
     class_names : list[str], optional
         The classes recorded in the store, one per arg (a Stack saves its per-burst Datasets as 'Stack').
         Default: the type names of the args.
+    wrapper : type, optional
+        The class that holds the args (Batches), recorded in the store so that it is opened as that class. Default None.
 
     Notes
     -----
     Uses dask.array.store() to write arrays with shared upstream computation.
     Interleaved outputs from the same burst are written together to avoid
     duplicate computation.
+
+    A local store is written into a folder beside the old store and renamed over it when it is complete. The data may be
+    read from the store they replace, and a failed or interrupted call leaves the old store as it was; both stores take
+    disk space meanwhile. An object store (s3://, gs://) and a Zarr storage object have no rename: the old store is
+    replaced at the start, so data read from it are lost and a failed call leaves an incomplete store.
     """
     return _save(*args, store=store, storage_options=storage_options, caption=caption, debug=debug,
                  class_names=class_names, wrapper=wrapper)
 
-def _save(*args, store, storage_options: dict[str, str] | None = None,
+def _save(*args, store, **kwargs):
+    """The body of save() and of snapshot()'s write, with the arguments of _write_store(): the store replaces the old one when
+    it is complete (see _replaced_store)."""
+    import os
+    with _replaced_store(os.fspath(store) if isinstance(store, os.PathLike) else store) as path:
+        _write_store(*args, store=path, **kwargs)
+
+def _write_store(*args, store, storage_options: dict[str, str] | None = None,
             caption: str | None = 'Saving...', debug=False,
             class_names: list[str] | None = None, wrapper: type | None = None,
             compressors='auto', root_attrs: dict | None = None):
-    """The body of save() and of snapshot()'s write: `compressors` is zarr's argument of create_array, 'auto' (zarr's
+    """Write the data and the metadata of a store: `compressors` is zarr's argument of create_array, 'auto' (zarr's
     default, zstd level 0) for save() and _SNAPSHOT_COMPRESSOR (zstd level -1) for a snapshot; `root_attrs` are written with
     the other root attributes, before any data."""
     import warnings
@@ -471,6 +575,8 @@ def _save(*args, store, storage_options: dict[str, str] | None = None,
         if not isinstance(args[0], dict):
             raise ValueError(f'Expected Batch dict, got {type(args[0]).__name__}')
         datas.update(args[0])
+    if not datas:
+        raise ValueError('save: the batch holds no bursts')
 
     # THE LAZY STRINGS OF AN OPENED STORE (burst, startTime, ...), read here in one compute. The lazy variables
     # are written through TensorStore, which has no string type; these are written directly, as the first save
@@ -486,12 +592,10 @@ def _save(*args, store, storage_options: dict[str, str] | None = None,
     # Check if store is a string path or a store object
     is_store_object = not isinstance(store, str)
 
-    # Remove existing store manually before zarr.group to avoid OS errors
-    # (macOS .DS_Store files from Spotlight can prevent zarr's shutil.rmtree)
-    import os, shutil
-    if not is_store_object and os.path.exists(store):
-        shutil.rmtree(store, ignore_errors=True)
-    root = zarr.group(store=store, zarr_format=3, overwrite=True)
+    # a protocol or an option the writer of the lazy data cannot serve raises here, before an old store is replaced
+    if not is_store_object and any(hasattr(ds[v].data, 'dask') for ds in datas.values() for v in ds.data_vars):
+        _store_path_to_kvstore(store, storage_options)
+    root = zarr.group(store=store, zarr_format=3, overwrite=True, storage_options=storage_options)
     root.attrs['__class__'] = list(class_names) if class_names is not None else [
         type(arg).__name__ for arg in args
     ]
@@ -514,17 +618,6 @@ def _save(*args, store, storage_options: dict[str, str] | None = None,
     except ValueError:
         _client = None
 
-    # Pre-scan to get total pairs/chunks for progress bar
-    n_pairs = 0
-    for grp, ds in burst_groups[burst_ids[0]]:
-        for var_name in ds.data_vars:
-            da_xr = ds[var_name]
-            if hasattr(da_xr.data, 'dask') and da_xr.ndim >= 3:
-                n_pairs = da_xr.shape[0]
-                break
-        if n_pairs > 0:
-            break
-
     # Process all bursts together
     pbar = tqdm(desc=caption.ljust(25), total=0)  # set total after path selection
 
@@ -544,7 +637,7 @@ def _save(*args, store, storage_options: dict[str, str] | None = None,
                 grp_store = f'{store}/{grp}'
 
             # Initialize the group structure
-            ds_grp = zarr.group(store=grp_store, path=grp_path, zarr_format=3, overwrite=True)
+            ds_grp = zarr.group(store=grp_store, path=grp_path, zarr_format=3, overwrite=True, storage_options=storage_options)
             grp_info.append((grp, ds, grp_store))
 
             for var_name in ds.data_vars:
@@ -606,19 +699,19 @@ def _save(*args, store, storage_options: dict[str, str] | None = None,
         else:
             n_workers = 1
 
-        ref_3d = next((s for s in sources if s.ndim >= 3), None)
-        n_pairs = ref_3d.shape[0] if ref_3d is not None else 1
-        dim0_merged = ref_3d is not None and ref_3d.chunksize[0] == ref_3d.shape[0]
+        idx_2d = [i for i, s in enumerate(sources) if s.ndim < 3]
+        # the grids of one chunk along dates or pairs are written in one pass, the others in batches of dates or pairs
+        idx_merged = [i for i, s in enumerate(sources) if s.ndim >= 3 and s.chunksize[0] == s.shape[0]]
+        idx_3d = [i for i, s in enumerate(sources) if s.ndim >= 3 and s.chunksize[0] != s.shape[0]]
+        # the bursts can have different numbers of dates: the batches run to the largest
+        n_pairs = max((sources[i].shape[0] for i in idx_3d), default=0)
 
         if debug:
-            print(f'DEBUG save: {len(sources)} sources, ref_3d={ref_3d is not None}, '
-                  f'n_pairs={n_pairs}, dim0_merged={dim0_merged}')
+            print(f'DEBUG save: {len(sources)} sources, 2D={len(idx_2d)}, one chunk along dates={len(idx_merged)}, '
+                  f'in batches={len(idx_3d)}, n_pairs={n_pairs}')
             for i, s in enumerate(sources):
                 print(f'  source[{i}]: ndim={s.ndim}, shape={s.shape}, '
                       f'chunks={s.chunks if hasattr(s, "chunks") else "N/A"}')
-
-        idx_3d = [i for i, s in enumerate(sources) if s.ndim >= 3]
-        idx_2d = [i for i, s in enumerate(sources) if s.ndim < 3]
 
         # LOCK ONLY WHERE WE FELL BACK TO A PLAIN ZARR ARRAY. The array is
         # created with a single uniform `chunksize`, while dask chunks may be
@@ -645,58 +738,49 @@ def _save(*args, store, storage_options: dict[str, str] | None = None,
             da.store([sources[i] for i in idx_2d],
                      [targets[i] for i in idx_2d], lock=_lock)
 
-        if idx_3d:
-            if dim0_merged:
-                # 1D chunks: single pass, scheduler pipelines optimally. The arrays go to da.store as built, as the
-                # 2D ones above: dask.optimize by hand computed a layer feeding several variables once per variable
-                arrays = [sources[i] for i in idx_3d]
-                store_arr = da.store(arrays, [targets[i] for i in idx_3d],
-                                    lock=_lock, compute=False)
-                if _client is not None:
-                    persisted = _client.persist(store_arr)
-                    all_futures = futures_of(persisted)
-                    pbar.total = len(all_futures)
-                    for batch in dask.distributed.as_completed(all_futures, with_results=False).batches():
-                        for f in batch:
-                            if f.status == 'error':
-                                raise f.exception()
-                            f.cancel()
-                        pbar.update(len(batch))
-                    del all_futures, persisted
-                else:
-                    pbar.total = 1
-                    dask.compute(store_arr)
-                    pbar.update(1)
-                del arrays, store_arr
-            else:
-                # 2D chunks: batch by pairs, same pipeline as 1D per batch.
-                batch_pairs = n_workers
-                pbar.total = (n_pairs + batch_pairs - 1) // batch_pairs
-                for k in range(0, n_pairs, batch_pairs):
-                    k_end = min(k + batch_pairs, n_pairs)
-                    arrays = [sources[i][k:k_end] for i in idx_3d]
-                    store_arr = da.store(arrays, [targets[i] for i in idx_3d],
-                                         lock=_lock, compute=False,
-                                         regions=[(slice(k, k_end),)] * len(arrays))
-                    if _client is not None:
-                        persisted = _client.persist(store_arr)
-                        all_futures = futures_of(persisted)
-                        n_total = len(all_futures)
-                        n_done = 0
-                        for batch in dask.distributed.as_completed(all_futures, with_results=False).batches():
-                            for f in batch:
-                                if f.status == 'error':
-                                    raise f.exception()
-                                f.cancel()
-                            n_done += len(batch)
-                            pbar.set_postfix_str(f'{n_done}/{n_total}')
-                            pbar.refresh()
-                        del all_futures, persisted
-                    else:
-                        dask.compute(store_arr)
-                    del arrays, store_arr
-                    pbar.set_postfix_str('')
-                    pbar.update(1)
+        def write(store_arr, step):
+            """Compute the lazy writes of one pass, step(finished now, finished, all) shows them in the bar; the writes a failure
+            or an interrupt leaves are cancelled."""
+            if _client is None:
+                dask.compute(store_arr)
+                step(1, 1, 1)
+                return
+            all_futures = futures_of(_client.persist(store_arr))
+            n_done = 0
+            try:
+                for batch in dask.distributed.as_completed(all_futures, with_results=False).batches():
+                    for f in batch:
+                        if f.status == 'error':
+                            raise f.exception()
+                        f.cancel()
+                    n_done += len(batch)
+                    step(len(batch), n_done, len(all_futures))
+            finally:
+                _client.cancel([f for f in all_futures if not f.cancelled()])
+
+        if idx_merged:
+            # 1D chunks: single pass, scheduler pipelines optimally. The arrays go to da.store as built, as the
+            # 2D ones above: dask.optimize by hand computed a layer feeding several variables once per variable
+            store_arr = da.store([sources[i] for i in idx_merged], [targets[i] for i in idx_merged],
+                                 lock=_lock, compute=False)
+
+            def count(n, done, total):
+                pbar.total = total
+                pbar.update(n)
+            write(store_arr, count)
+            del store_arr
+        # 2D chunks: batch by pairs, same pipeline as 1D per batch; a batch holds the sources that still have pairs there
+        batch_pairs = n_workers
+        pbar.total += (n_pairs + batch_pairs - 1) // batch_pairs
+        for k in range(0, n_pairs, batch_pairs):
+            idx = [i for i in idx_3d if sources[i].shape[0] > k]
+            store_arr = da.store([sources[i][k:k + batch_pairs] for i in idx], [targets[i] for i in idx],
+                                 lock=_lock, compute=False,
+                                 regions=[(slice(k, min(k + batch_pairs, sources[i].shape[0])),) for i in idx])
+            write(store_arr, lambda n, done, total: pbar.set_postfix_str(f'{done}/{total}'))
+            del store_arr
+            pbar.set_postfix_str('')
+            pbar.update(1)
 
     with warnings.catch_warnings():
         # zarr's 'Consolidated metadata is currently not part in the Zarr format 3 specification' (a ZarrUserWarning, zarr/api/
@@ -723,16 +807,17 @@ def _save(*args, store, storage_options: dict[str, str] | None = None,
                 ds_clean[coord].encoding.pop('chunks', None)
                 ds_clean[coord].attrs = _json_attrs(ds_clean[coord].attrs)
             if is_store_object:
-                ds_clean.to_zarr(store=store, group=grp, mode='a', consolidated=True, zarr_format=3)
+                # consolidated=True consolidates the root here, which declares the groups still to be written complete
+                ds_clean.to_zarr(store=store, group=grp, mode='a', consolidated=False, zarr_format=3)
             else:
-                ds_clean.to_zarr(store=grp_store, mode='a', consolidated=True, zarr_format=3)
+                ds_clean.to_zarr(store=grp_store, mode='a', consolidated=True, zarr_format=3, storage_options=storage_options)
 
         # idx_3d / idx_2d exist only when there were dask arrays to write: a numpy-backed batch has none
         del sources, targets, grp_info
         pbar.close()
 
         # consolidate metadata for the groups in the store
-        zarr.consolidate_metadata(store, zarr_format=3)
+        zarr.consolidate_metadata(root.store_path, zarr_format=3)
     del datas, burst_groups
 
     gc.collect()

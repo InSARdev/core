@@ -107,9 +107,9 @@ class EOF(progressbar_joblib):
             Another error of the request or of read, of its own type, naming the request and the URL.
         """
         import requests
-        from .HTTP import send, read_body, ProxyStatusError
+        from .HTTP import send, http_get, read_body, ProxyStatusError
         try:
-            response = send(requests.get, url, what=f'{request} cannot be downloaded from {url}',
+            response = send(http_get, url, what=f'{request} cannot be downloaded from {url}',
                             stream=True, timeout=EOF.http_timeout)
         except (requests.HTTPError, ProxyStatusError):
             raise

@@ -31,6 +31,14 @@ def short_id_list(ids, first=3):
     return f'{", ".join(ids[:first])} and {len(ids) - first} more'
 
 
+def call_transform_dir(outdir):
+    """The transform written by compute_conversion_chunked: outdir/transform, stored with a new scene. A finished scene keeps
+    its own, and the one of a call that adds dates to it is temporary: removed with the conversion directory."""
+    import os
+    finished = os.path.exists(os.path.join(outdir, 'zarr.json'))
+    return os.path.join(outdir, 'conversion', 'added') if finished else os.path.join(outdir, 'transform')
+
+
 def precise_transform_dir(outdir):
     """The precise transform of compute_conversion_chunked: azi, rng and ele as the tile workers compute them
     (float32, NaN outside the swath). The processing reads it; outdir/transform is only its rounded copy for the
@@ -2304,36 +2312,45 @@ def satellite_baseline(orbit_df1: "pd.DataFrame", orbit_df2: "pd.DataFrame",
     # Vertical baseline (radial component)
     bv1 = (x21 - x11) * xu1 + (y21 - y11) * yu1 + (z21 - z11) * zu1
 
-    # Get sign (GMTSAR's get_sign function)
-    rlnref = np.arctan2(y11, x11)
-    rlnrep = np.arctan2(y21, x21)
-
     # Compute derivatives for hermite interpolation of each velocity component
     dt_orb = orbit_time1[1] - orbit_time1[0]
     ax1 = np.gradient(orbit_df1['vx'].values, dt_orb)  # x-acceleration for vx interpolation
     az1 = np.gradient(orbit_df1['vz'].values, dt_orb)  # z-acceleration for vz interpolation
 
-    # Check orbit direction from z-velocity at scene start
-    vz1 = _hermite_interp(orbit_time1, orbit_df1['vz'].values, az1, np.array([t11]))[0]
+    def get_sign(t1_pos, rlnref, rlnrep):
+        """
+        Sign of the horizontal baseline at one position of the record (GMTSAR's get_sign, SAT_baseline.c:533-534): positive when
+        the repeat orbit lies on the look side.
 
-    sign = 1
-    if vz1 < 0:  # Descending orbit
-        sign = -sign
-    # GMTSAR get_sign (SAT_baseline.c:533-534): a left-looking radar (NISAR) flips bh, so bh stays positive
-    # toward the look side; sign_after_orb carries the flip to the centre and end positions too
-    if lookdir == 'L':
-        sign = -sign
-    sign_after_orb = sign
-    if rlnrep < rlnref:
-        sign = -sign
+        Parameters
+        ----------
+        t1_pos : float
+            The reference time, in seconds of orbit_time1.
+        rlnref, rlnrep : float
+            Longitudes of the reference and of the repeat position (radians).
+
+        Examples
+        --------
+        >>> get_sign(t11, rlnref, rlnrep)
+        """
+        # the orbit direction at this very time: the orbit can turn inside the record, at its highest or lowest latitude
+        sign = -1 if _hermite_interp(orbit_time1, orbit_df1['vz'].values, az1, np.array([t1_pos]))[0] < 0 else 1
+        # a left-looking radar (NISAR) flips bh, so bh stays positive toward the look side
+        if lookdir == 'L':
+            sign = -sign
+        # the arctan2 longitudes jump by a turn at 180 degrees: the repeat is west when their difference in -pi..pi is negative
+        dlon = rlnrep - rlnref
+        return -sign if dlon - 2 * np.pi * np.round(dlon / (2 * np.pi)) < 0 else sign
+
+    rlnref = np.arctan2(y11, x11)
+    rlnrep = np.arctan2(y21, x21)
+    sign = get_sign(t11, rlnref, rlnrep)
 
     # Debug output
     import os
     if os.environ.get('INSAR_DEBUG'):
-        print(f'  DEBUG satellite_baseline: vz1={vz1:.2f}, rlnref={np.degrees(rlnref):.4f}°, '
-              f'rlnrep={np.degrees(rlnrep):.4f}°, sign_after_orb={sign_after_orb}, '
-              f'rlnrep<rlnref={rlnrep < rlnref}, final_sign={sign}, '
-              f'baseline={baseline_start:.2f}, bv={bv1:.2f}')
+        print(f'  DEBUG satellite_baseline: rlnref={np.degrees(rlnref):.4f}°, rlnrep={np.degrees(rlnrep):.4f}°, '
+              f'final_sign={sign}, baseline={baseline_start:.2f}, bv={bv1:.2f}')
 
     # Horizontal baseline with sign
     bh1 = sign * np.sqrt(max(0, baseline_start**2 - bv1**2))
@@ -2438,17 +2455,8 @@ def satellite_baseline(orbit_df1: "pd.DataFrame", orbit_df2: "pd.DataFrame",
         # Vertical baseline
         bv = (x2 - x1) * xu + (y2 - y1) * yu + (z2 - z1) * zu
 
-        # Sign: start from orbit direction only, then apply longitude check for THIS position
-        # Bug fix: previously used 'sign' which already included start position's longitude check,
-        # causing double-flip if center/end positions have different longitude relationship
-        rlnref = np.arctan2(y1, x1)
-        rlnrep = np.arctan2(y2, x2)
-        sign_local = sign_after_orb  # Start from orbit direction only
-        if rlnrep < rlnref:
-            sign_local = -sign_local
-
-        # Horizontal baseline
-        bh = sign_local * np.sqrt(max(0, baseline_val**2 - bv**2))
+        # Horizontal baseline, its sign from the orbit direction and the longitudes at THIS position
+        bh = get_sign(t1_pos, np.arctan2(y1, x1), np.arctan2(y2, x2)) * np.sqrt(max(0, baseline_val**2 - bv**2))
 
         # Alpha angle
         alpha_val = np.arctan2(bv, bh)
@@ -2864,7 +2872,7 @@ def save_transform(transform, outdir, scale_factor=2.0):
     The store is written in two steps, so no full-size int32 copy of a variable exists: xarray writes the metadata,
     the attributes and the coordinates from placeholders equal to zarr's fill value (zarr stores no such chunk),
     then zarr writes every chunk of every variable, encoded on its own. The files are those of one to_zarr() call
-    with the whole int32 arrays.
+    with the whole int32 arrays. The consolidated metadata, which declares the store complete, is written last.
 
     Parameters
     ----------
@@ -2946,7 +2954,7 @@ def save_transform(transform, outdir, scale_factor=2.0):
         store=store,
         mode='w',
         zarr_format=3,
-        consolidated=True,
+        consolidated=False,
         encoding=encoding
     )
     del trans_int
@@ -2960,6 +2968,7 @@ def save_transform(transform, outdir, scale_factor=2.0):
             for x0 in range(0, n_x, chunk_x):
                 arr[y0:y0 + chunk_y, x0:x0 + chunk_x] = _scaled_int32(src[y0:y0 + chunk_y, x0:x0 + chunk_x],
                                                                       scale, fill_value)
+    zarr.consolidate_metadata(store)
 
 
 def load_transform(outdir):
@@ -3273,9 +3282,13 @@ def azimuth_carrier_restore(re, im, doppler, azi, line0):
 
 
 def _native_doppler(bins, native):
-    """The zero-Doppler slant range R of the range bins, the date's Doppler centroid fdc(R) and its effective velocity
-    squared v^2(R) (linear in the bin between its values at the first and the last bin): the terms of native_doppler_shift()
-    and native_doppler_phase().
+    """The zero-Doppler slant range R of the range bins, the relative excess (R_squint - R) / R of the range at which the image
+    holds them, the date's Doppler centroid fdc(R) and its effective velocity squared v^2(R) (linear in the bin between its
+    values at the first and the last bin): the terms of native_doppler_shift(), native_doppler_range_shift() and
+    native_doppler_phase().
+
+    On the hyperbolic range history R(t)^2 = R^2 + v^2 t^2 the range at the Doppler centroid time is
+    R_squint = R / sqrt(1 - s^2), s = wavelength fdc(R) / (2 v).
 
     Parameters
     ----------
@@ -3287,7 +3300,7 @@ def _native_doppler(bins, native):
     Returns
     -------
     tuple of numpy.ndarray
-        (R in m, fdc in Hz, v^2 in m^2/s^2), float64, the shape of bins.
+        (R in m, (R_squint - R) / R, fdc in Hz, v^2 in m^2/s^2), float64, the shape of bins.
 
     Examples
     --------
@@ -3299,7 +3312,8 @@ def _native_doppler(bins, native):
     fdc = native['fd1'] + native['fdd1'] * R
     v_first, v_last = native['velocity']
     v2 = v_first * v_first + (v_last * v_last - v_first * v_first) * bins / (native['pixels'] - 1)
-    return R, fdc, v2
+    s2 = (native['wavelength'] * fdc) ** 2 / (4.0 * v2)
+    return R, 1.0 / np.sqrt(1.0 - s2) - 1.0, fdc, v2
 
 
 def native_doppler_shift(bins, native):
@@ -3307,11 +3321,11 @@ def native_doppler_shift(bins, native):
     lines, at its zero-Doppler range bin.
 
     Closed form of the hyperbolic range history R(t)^2 = R^2 + v^2 t^2 (R the zero-Doppler range, v the effective velocity):
-    the point is imaged when its Doppler -2 v^2 t / (wavelength R(t)) is the centroid fdc(R) = fd1 + fdd1 R, so its azimuth
-    time offset is -wavelength fdc(R) R / (2 v^2), times the PRF in lines (R(t) - R is below 1e-6 R: taken as R). v^2 is the
-    effective velocity squared, V.V + (S - P).A at the scene centre (the satellite position S, velocity V and acceleration A,
-    the ground point P), which changes by about 6 m/s across an ALOS-1 swath: it is linear in the bin between its values at
-    the first and the last bin.
+    the point is imaged when its Doppler -2 v^2 t / (wavelength R(t)) is the centroid fdc(R) = fd1 + fdd1 R, at the range
+    R_squint = R(t) of native_doppler_range_shift(), so its azimuth time offset is -wavelength fdc(R) R_squint / (2 v^2), times
+    the PRF in lines. v^2 is the effective velocity squared, V.V + (S - P).A at the scene centre (the satellite position S,
+    velocity V and acceleration A, the ground point P), which changes by about 6 m/s across an ALOS-1 swath: it is linear in
+    the bin between its values at the first and the last bin.
 
     The bistatic term: with native['bistatic'] true the shift also holds R / c x PRF lines (c the speed of light, R the
     zero-Doppler slant range of the bin), where R / c is the time the pulse needs to reach the ground, during which the satellite
@@ -3358,11 +3372,42 @@ def native_doppler_shift(bins, native):
     ...                 range_pixel=7.8, velocity=(7100.0, 7100.0), pixels=5000, bistatic=True)
     >>> np.round(native_doppler_shift([0.0, 2500.0, 4999.0], bistatic), 3)
     """
-    R, fdc, v2 = _native_doppler(bins, native)
-    shift = -native['wavelength'] * fdc * R / (2.0 * v2) * native['prf']
+    R, excess, fdc, v2 = _native_doppler(bins, native)
+    shift = -native['wavelength'] * fdc * (R + R * excess) / (2.0 * v2) * native['prf']
     if native.get('bistatic', False):
         shift = shift + R / 299792458.0 * native['prf']
     return shift
+
+
+def native_doppler_range_shift(bins, native):
+    """The image range bin of a point of a date focused at its Doppler centroid (ALOS-1 L1.1) minus its zero-Doppler range bin,
+    in bins, at its zero-Doppler range bin: (R_squint - R) / range_pixel.
+
+    The image holds a point at its squinted (beam-centre) range R_squint, the range at its Doppler centroid time, and bin 0 of
+    the image is at native['near_range'] in that range; the zero-Doppler geometry counts the bins of the zero-Doppler range R
+    from the same near range. The squinted range is never the shorter one (_native_doppler), so the shift is positive, and it
+    grows with the square of the centroid. A date focused at zero Doppler (centroid 0: the ESA images) has the shift 0.
+
+    Parameters
+    ----------
+    bins : array_like
+        0-based range bins of the date's zero-Doppler geometry (NaN gives NaN).
+    native : dict
+        The native-geometry parameters of the date (native_doppler_shift()).
+
+    Returns
+    -------
+    numpy.ndarray
+        The image range bin minus the zero-Doppler range bin, float64, the shape of bins.
+
+    Examples
+    --------
+    >>> native = dict(fd1=66.7, fdd1=-8.5e-5, wavelength=0.2360571, prf=2159.827, near_range=846566.6,
+    ...               range_pixel=9.3685, velocity=(7182.4, 7176.4), pixels=4672)
+    >>> np.round(native_doppler_range_shift([0.0, 2335.0, 4671.0], native), 4)
+    """
+    R, excess, _, _ = _native_doppler(bins, native)
+    return R * excess / native['range_pixel']
 
 
 def native_doppler_phase(bins, native):
@@ -3371,8 +3416,8 @@ def native_doppler_phase(bins, native):
 
     The image phase of a point follows its squinted (beam-centre) range R_squint, the range at its Doppler centroid time, and
     the SLC phase is exp(-4 pi i R / wavelength) (the convention of flat_earth_topo_phase()): the term exp(i phase) leaves
-    exp(-4 pi i R / wavelength) of the zero-Doppler range R. On the hyperbolic range history of native_doppler_shift()
-    R_squint = R / sqrt(1 - s^2), s = wavelength fdc(R) / (2 v). Measured on raw/alos1_rosamond as native_doppler_shift():
+    exp(-4 pi i R / wavelength) of the zero-Doppler range R. R_squint - R is that of _native_doppler(), the range shift of
+    native_doppler_range_shift() in metres. Measured on raw/alos1_rosamond as native_doppler_shift():
     R_squint - R is 0.46-0.51 m, and this form is within 0.001 fringe of the exact solve.
 
     A date with native['range_phase_rate'] (radians per metre of slant range, utils_esa.esa_native_geometry: the Envisat ASAR local
@@ -3401,9 +3446,8 @@ def native_doppler_phase(bins, native):
     ...                velocity=(7100.0, 7100.0), pixels=5000, range_phase_rate=-1.0e-3)
     >>> np.round(native_doppler_phase([0.0, 2500.0, 4999.0], envisat), 3)
     """
-    R, fdc, v2 = _native_doppler(bins, native)
-    s2 = (native['wavelength'] * fdc) ** 2 / (4.0 * v2)
-    phase = 4.0 * np.pi / native['wavelength'] * R * (1.0 / np.sqrt(1.0 - s2) - 1.0)
+    R, excess, _, _ = _native_doppler(bins, native)
+    phase = 4.0 * np.pi / native['wavelength'] * R * excess
     if 'range_phase_rate' in native:
         phase = phase + native['range_phase_rate'] * R
     return phase
@@ -3535,6 +3579,71 @@ def compute_merged_transform(transform, prm_rep, rows=None):
     return azi_rep, rng_rep
 
 
+def transform_radar_box(transform):
+    """The extent of the radar coordinates of a transform: the input of radar_window().
+
+    Parameters
+    ----------
+    transform : xr.Dataset
+        Reference scene/burst transform with azi, rng variables (NaN: no radar coordinates).
+
+    Returns
+    -------
+    tuple
+        ((azi_min, azi_max), (rng_min, rng_max)); zeros for a transform without any radar coordinates.
+
+    Examples
+    --------
+    >>> import numpy as np, xarray as xr
+    >>> azi = xr.DataArray(np.float32([[10.5, 11.5], [np.nan, 12.5]]), dims=['y', 'x'])
+    >>> [[float(v) for v in extent] for extent in transform_radar_box(xr.Dataset({'azi': azi, 'rng': azi + 100}))]
+    [[10.5, 12.5], [110.5, 112.5]]
+    """
+    return tuple(tuple(float(np.nan_to_num(f.reduce(transform[name].values, axis=None))) for f in (np.fmin, np.fmax))
+                 for name in ('azi', 'rng'))
+
+
+def radar_window(box, shape, offsets=None):
+    """The window of a radar grid that remap_rows() reads for output pixels with radar coordinates inside a box.
+
+    The Lanczos-4 kernel of a pixel at coordinate c reads the cells floor(c) - 3 .. floor(c) + 4, c rounded by cv2.remap
+    to a multiple of 1/32 cell. The box is widened by that step before the kernel is added, which covers the rounding of c
+    and of the float32 radar coordinates. The offset model is linear in the line and in the bin, so the coordinates of a repeat
+    date are inside the extent of the four corners of the box. A pixel whose kernel leaves the radar grid leaves the
+    window as well, and is NaN in both.
+
+    Parameters
+    ----------
+    box : tuple
+        ((azi_min, azi_max), (rng_min, rng_max)), the reference radar coordinates of transform_radar_box().
+    shape : tuple
+        Lines and samples of the whole radar grid.
+    offsets : PRM, optional
+        The alignment offsets of the repeat date (PRM.fitoffset()). None, the default, is the reference date.
+
+    Returns
+    -------
+    tuple
+        (slice of lines, slice of samples) inside the radar grid, at least one kernel wide.
+
+    Examples
+    --------
+    >>> radar_window(((100.5, 200.5), (0.0, 50.5)), (1500, 20000))
+    (slice(97, 205, None), slice(0, 55, None))
+    """
+    import xarray as xr
+
+    azi, rng = np.meshgrid(*box, indexing='ij')
+    if offsets is not None:
+        azi, rng = compute_merged_transform(xr.Dataset({'azi': (['y', 'x'], azi), 'rng': (['y', 'x'], rng)}), offsets)
+    window = []
+    for coord, n in ((azi, int(shape[0])), (rng, int(shape[1]))):
+        start = int(np.clip(np.floor(coord.min() - 1 / 32) - 3, 0, max(n - 8, 0)))
+        stop = int(np.clip(np.floor(coord.max() + 1 / 32) + 5, start + 8, n))
+        window.append(slice(start, stop))
+    return tuple(window)
+
+
 def _tidal_enu_look(azi_corners, rng_corners, prm, tidal_dt):
     """Differential solid Earth tide (ref - rep) E, N, U [m] and the unit look vector (ground -> satellite) E, N, U
     at radar coordinates of prm's grid (1-D float64 arrays): the point of the WGS84 ellipsoid (height 0) seen there,
@@ -3629,7 +3738,7 @@ def tidal_phase_nodes(prm, tidal_dt, grid, shape=(33, 33)):
     return ya, xr_, phase.reshape(A.shape)
 
 
-def tidal_phase_radar(topo, prm, tidal_dt, nodes=None):
+def tidal_phase_radar(topo, prm, tidal_dt, nodes=None, grid=None):
     """Compute differential solid Earth tidal phase correction on radar grid.
 
     Computes tide at both ref and rep epochs, takes the difference
@@ -3654,7 +3763,10 @@ def tidal_phase_radar(topo, prm, tidal_dt, nodes=None):
         (a_nodes, r_nodes, phase) of tidal_phase_nodes() when topo is a block of a larger radar grid (NISAR, block
         by block): the phase is interpolated bilinearly between these nodes of the whole grid, so every block holds
         the whole-grid values bit for bit, whatever the blocks (the corners of each block made the phase depend on
-        the blocks, and so on the chunk size). None, the default, uses the corners of topo itself.
+        the blocks, and so on the chunk size). None, the default, uses the corners of the radar grid.
+    grid : tuple, optional
+        (a, r) coordinates of the whole radar grid when topo is a window of it (S1): the corners are those of that grid, so
+        the window holds the whole-grid values bit for bit. None, the default, is topo's own grid.
 
     Returns
     -------
@@ -3684,10 +3796,9 @@ def tidal_phase_radar(topo, prm, tidal_dt, nodes=None):
     n_rng = len(topo.r)
 
     # --- (a) 4 radar corner coordinates ---
-    azi_corners = np.array([topo.a.values[0], topo.a.values[0],
-                            topo.a.values[-1], topo.a.values[-1]])
-    rng_corners = np.array([topo.r.values[0], topo.r.values[-1],
-                            topo.r.values[0], topo.r.values[-1]])
+    grid_a, grid_r = (topo.a.values, topo.r.values) if grid is None else grid
+    azi_corners = np.array([grid_a[0], grid_a[0], grid_a[-1], grid_a[-1]])
+    rng_corners = np.array([grid_r[0], grid_r[-1], grid_r[0], grid_r[-1]])
 
     # --- (b)-(d) tide and look vectors at the corners ---
     tide_e, tide_n, tide_u, look_E, look_N, look_U = _tidal_enu_look(azi_corners, rng_corners, prm, tidal_dt)
@@ -3695,8 +3806,8 @@ def tidal_phase_radar(topo, prm, tidal_dt, nodes=None):
     # --- (e) Bilinear interpolation between the corners + LOS ---
     # The corner values belong to the first and last line and column. cv2.resize of a 2x2 image aligns pixel
     # CENTRES and puts them at the quarter points instead: flat outer quarters, twice the gradient between
-    a0, a1 = float(topo.a.values[0]), float(topo.a.values[-1])
-    r0, r1 = float(topo.r.values[0]), float(topo.r.values[-1])
+    a0, a1 = float(grid_a[0]), float(grid_a[-1])
+    r0, r1 = float(grid_r[0]), float(grid_r[-1])
     u_all = ((topo.a.values - a0) / (a1 - a0) if a1 != a0 else np.zeros(n_azi)).astype(np.float32)[:, None]
     v = ((topo.r.values - r0) / (r1 - r0) if r1 != r0 else np.zeros(n_rng)).astype(np.float32)[None, :]
 
@@ -3826,7 +3937,8 @@ def flat_earth_topo_phase(topo, prm_rep, prm_ref, earth_radius_azi=None, baselin
     # the span of the precise clocks: the SC_clock_* attributes hold whole seconds only
     tspan = 86400 * abs(prm2.get('clock_stop') - prm2.get('clock_start'))
 
-    drange = constants.speed_of_light / (2 * prm2.get('rng_samp_rate'))
+    # the range bins of topo are the reference's, whatever the repeat's sampling rate
+    drange = constants.speed_of_light / (2 * prm1.get('rng_samp_rate'))
     alpha = prm2.get('alpha_start') * np.pi / 180
     cnst = -4 * np.pi / prm2.get('radar_wavelength')
 
@@ -3862,7 +3974,8 @@ def flat_earth_topo_phase(topo, prm_rep, prm_ref, earth_radius_azi=None, baselin
     x_coords_f64 = x_coords.astype(np.float64)
     y_coords_f64 = y_coords.astype(np.float64)
 
-    t_arr = y_coords_f64 * tspan / (ydim - 1)
+    # the baselines and heights are those of line 0, of the middle and of the end, one line after the last line
+    t_arr = y_coords_f64 * tspan / ydim
     Bh = Bh0 + dBh * t_arr + ddBh * t_arr**2
     Bv = Bv0 + dBv * t_arr + ddBv * t_arr**2
     Bx = Bx0 + dBx * t_arr + ddBx * t_arr**2
@@ -4027,6 +4140,9 @@ def compute_transform_inverse(prm, dem, dem_path,
         Target EPSG code. If None, auto-detect UTM zone.
     resolution : tuple[float, float], optional
         Output resolution (dy, dx) in meters. Default is (16.0, 4.0).
+    bbox : list or tuple, optional
+        The output area [lon_min, lat_min, lon_max, lat_max] in WGS84: the output grid of the burst is cropped to it.
+        Default is None (the whole burst).
     n_chunks : int, optional
         Number of azimuth chunks for memory-efficient processing. Default is 8.
     compute_topo : bool, optional
@@ -4473,7 +4589,8 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     - outdir/transform/   : Persistent transform zarr (azi, rng, ele) for geocoding: azi/rng are the 0-based
       pixel-centre line and bin of each output pixel (empty outside the image), ele its WGS84 ellipsoidal height, also on
       the buffer of 2 cells along each axis around the image where azi and rng are empty, rounded to int32 counts of
-      1/scale_factor for the stack
+      1/scale_factor for the stack. A finished scene, to which a call adds dates, keeps its own: that of the call is
+      written to outdir/conversion/added/ (call_transform_dir)
     - outdir/conversion/transform/ : Temporary precise transform (float32, precise_transform_dir), which the
       processing reads (the topo below and the SLC chunks); the caller removes it when the dates are processed
     - outdir/conversion/topo/ : Topo zarr in radar coordinates for the flat-earth and topographic phase: the
@@ -4495,6 +4612,9 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
         Target EPSG code. If None, auto-detect UTM zone.
     resolution : tuple[float, float], optional
         Output resolution (dy, dx) in meters. Default is (16.0, 4.0).
+    bbox : list or tuple, optional
+        The output area [lon_min, lat_min, lon_max, lat_max] in WGS84: the output grid of the scene is cropped to it.
+        Default is None (the whole scene).
     compute_topo : bool, optional
         If True, compute topo array in radar coords. Default is True.
     n_jobs : int, optional
@@ -4702,8 +4822,8 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     topo_chunk = 1024
     radar_chunks = (min(topo_chunk, n_azi), min(topo_chunk, n_rng))
 
-    # Transform zarr - persistent at scene level for geocoding
-    transform_dir = os.path.join(outdir, 'transform')
+    # Transform zarr - persistent at scene level for geocoding, but for a call that adds dates to a finished scene
+    transform_dir = call_transform_dir(outdir)
     os.makedirs(transform_dir, exist_ok=True)
     trans_store = zarr.storage.LocalStore(transform_dir)
     trans_root = zarr.group(store=trans_store, zarr_format=3, overwrite=True)
@@ -4746,7 +4866,6 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     for name in ('azi', 'rng', 'ele'):
         precise_root.create_array(name, shape=(n_y, n_x), chunks=precise_chunks, dtype=np.float32, fill_value=np.nan,
                                   overwrite=True, dimension_names=['y', 'x'])
-    zarr.consolidate_metadata(precise_store)
 
     # Write coordinate arrays (compute directly, don't keep in memory)
     out_y_coords = (y_min + dy * (np.arange(n_y) + 0.5)).astype(np.float64)
@@ -4797,6 +4916,7 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
         print(f'PROFILE: transform pool ({len(tile_args)} tiles, {n_workers} workers) {time.perf_counter() - _t0_tiles:.3f}s')
 
     del tile_args
+    zarr.consolidate_metadata(precise_store)
 
     # how far each variable reaches, combined from the tiles that wrote it --
     # they carried it back, so nothing is re-read. A variable no tile could

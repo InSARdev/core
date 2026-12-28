@@ -328,6 +328,17 @@ class Batch(BatchCore):
         from . import utils_rgb
         return utils_rgb.rgb_composite(copol, xpol, gamma=gamma, brightness=brightness, quantile=quantile)
 
+    @staticmethod
+    def _copol_first(names: list) -> list:
+        """
+        The polarisation names of a dual-pol composite, the co-polarisation (two equal letters: VV, HH) first.
+        Names that are both co-polarisations, or neither, keep their stored order.
+
+        >>> Batch._copol_first(['VH', 'VV'])
+        ['VV', 'VH']
+        """
+        return sorted(names, key=lambda name: not (len(name) == 2 and name[0] == name[1]))
+
     def plot(
         self,
         cmap = 'turbo',
@@ -385,13 +396,7 @@ class Batch(BatchCore):
 
         Examples
         --------
-        >>> model = stack.fit1d_network()
-        >>> # modelled displacement per date, unwrapped
-        >>> disp  = stack.predict(model=model).displacement_los(stack.transform())
-        >>> # remove the modelled ground motion, keeping topography
-        >>> ground = stack.complex() * stack.predict(model=model).iexp(-1)
-        >>> # remove the whole model, topography included
-        >>> resid  = stack.complex() * stack.predict(model=model, baseline='BPR').iexp(-1)
+        >>> image = stack.complex().power().rgb()
         """
         import numpy as np
         import xarray as xr
@@ -404,7 +409,7 @@ class Batch(BatchCore):
         if len(polarizations) != 2:
             raise ValueError(f"rgb() requires exactly 2 polarizations, found {len(polarizations)}: {polarizations}")
 
-        pol1, pol2 = polarizations[0], polarizations[1]
+        pol1, pol2 = Batch._copol_first(polarizations)
 
         # Get stack variable (date or pair)
         stackvar = list(sample[pol1].dims)[0] if len(sample[pol1].dims) > 2 else None
@@ -503,7 +508,11 @@ class Batch(BatchCore):
         Parameters
         ----------
         transform : BatchCore or None
-            Coordinate transform from stack.transform() containing 'azi' and 'rng'.
+            The covariates, at the phase's posting: every variable of it over y and x, a raster ('azi', 'rng',
+            'ele') or, like the map coordinates 'northing' and 'easting', a vector along one axis. With both 'azi'
+            and 'rng', as in the whole stack.transform(), 'northing' and 'easting' are left out: they are the same
+            two directions, and a fit of both pairs is ill-conditioned. Where a covariate is NaN the trend and the
+            detrended phase are NaN (degree 1 and higher).
             If None, uses y,x grid coordinates as regressors.
         weight : BatchUnit or None
             Optional weight for the fitting (typically correlation).
@@ -513,6 +522,8 @@ class Batch(BatchCore):
             If True, return detrended data instead of the trend surface.
             Fuses fit+subtract into one blockwise call so the input phase is
             referenced only once in the dask graph, avoiding memory pinning.
+        extrapolate : bool
+            If True, the trend is also given where the input is NaN. Default False: NaN there.
         debug : bool
             Print diagnostic information.
 
@@ -572,15 +583,20 @@ class Batch(BatchCore):
 
             if transform is not None:
                 trans_ds = transform[key]
+                # a map coordinate is a vector along one axis, as BatchComplex.trend2d() takes it
                 var_names = [v for v in trans_ds.data_vars
-                            if 'y' in trans_ds[v].dims and 'x' in trans_ds[v].dims]
+                             if trans_ds[v].dims and set(trans_ds[v].dims) <= {'y', 'x'}]
+                # the radar and the map coordinates span the same two directions: one pair of them
+                if {'azi', 'rng'} <= set(var_names):
+                    var_names = [v for v in var_names if v not in ('northing', 'easting')]
+                if not var_names:
+                    raise ValueError(f"trend2d() found no covariates over y and x in the transform for '{key}'.")
 
                 # Check that transform resolution matches phase resolution
-                trans_da_ref = trans_ds[var_names[0]]
-                trans_shape = trans_da_ref.shape
+                trans_shape = (trans_ds.sizes['y'], trans_ds.sizes['x'])
                 if phase_shape != trans_shape:
-                    trans_dy = float(trans_da_ref.y.diff('y')[0])
-                    trans_dx = float(trans_da_ref.x.diff('x')[0])
+                    trans_dy = float(trans_ds.y.diff('y')[0])
+                    trans_dx = float(trans_ds.x.diff('x')[0])
                     raise ValueError(
                         f"Transform shape {trans_shape} does not match phase shape {phase_shape}. "
                         f"Phase spacing: dy={phase_dy:.1f}, dx={phase_dx:.1f}. "
@@ -627,10 +643,17 @@ class Batch(BatchCore):
                     var_dask_list = []
                     for v in var_names:
                         # a covariate is a SECONDARY input: its (y, x) chunks go to the phase's, one WARNING per call
-                        var_dask, changed = align_secondary(phase_dask, trans_ds[v].data, 'trend2d', f"covariate '{v}'",
-                                                            check_dates=False)
+                        dims = trans_ds[v].dims
+                        var_dask = trans_ds[v].data
+                        if not isinstance(var_dask, da.Array):
+                            var_dask = da.from_array(var_dask, chunks=tuple(phase_spatial_chunks['yx'.index(d)] for d in dims))
+                        var_dask, changed = align_secondary(phase_dask, var_dask, 'trend2d', f"covariate '{v}'",
+                                                            check_dates=False, dims=dims)
                         if changed:
                             moved.append(f"covariate '{v}'")
+                        # a vector is constant along the other axis
+                        var_dask = da.broadcast_to(var_dask[tuple(slice(None) if d in dims else None for d in ('y', 'x'))],
+                                                   phase_shape, chunks=phase_spatial_chunks)
                         var_dask_list.append(var_dask)
                 else:
                     # Use y,x grid coordinates as regressors
@@ -835,7 +858,7 @@ class Batch(BatchCore):
             NO `conncomp`: every pixel is solved alone.
 
             A pixel refused by `max_dh` or by `threshold` has velocity, height and seasonal NaN
-            while `coherence` and `rmse` survive, which is _3d_arc_fit()'s
+            while `coherence` and `rmse` survive, which is _1d_arc_fit()'s
             convention: they describe the fit that was attempted, and a caller
             diagnosing why a pixel was refused needs them.
 
@@ -847,14 +870,14 @@ class Batch(BatchCore):
         Examples
         --------
         >>> model = (phase - phase.gaussian(wavelength=40000)).fit1d(weight=corr)
-        >>> noise = phase - stack.predict(model, baseline='BPR')
+        >>> noise = phase - phase.predict(model)
         """
         import warnings
         import numpy as np
         import pandas as pd
         import xarray as xr
         import dask.array as da
-        from . import utils_fit1d
+        from . import utils_calendar, utils_fit1d
         from .utils_dask import align_secondary, warn_secondary
 
         # the radar geometry is the Dataset's: a DataArray batch raises here;
@@ -898,7 +921,7 @@ class Batch(BatchCore):
             # the rate time: years about the median acquisition (utils_fit1d.pair_time_origin;
             # t_rep - t_ref needs no origin). The annual runs on calendar years instead
             t0_day, t_ref, t_rep = utils_fit1d.pair_time_origin(rd, pd_)
-            cal_ref, cal_rep = utils_fit1d.calendar_years(rd), utils_fit1d.calendar_years(pd_)
+            cal_ref, cal_rep = utils_calendar.calendar_years(rd), utils_calendar.calendar_years(pd_)
             # the pairs' date indices: the network the coherence is taken over
             pair_dates = utils_fit1d.fit1d_pair_dates(rd, pd_)
             n_pairs_, rank_, n_dates_ = utils_fit1d.fit1d_closed_loops(pair_dates)
@@ -1144,7 +1167,7 @@ class Batch(BatchCore):
         import numpy as np
         import pandas as pd
         import xarray as xr
-        from . import utils_fit1d
+        from . import utils_calendar, utils_fit1d
 
         # radar_wavelength and the radar geometry are the Dataset's
         BatchCore._needs_dataset(self, 'predict', BatchCore._GEOMETRY)
@@ -1167,6 +1190,10 @@ class Batch(BatchCore):
             if not grids:
                 raise TypeError(
                     f"predict() found no (pair|date, y, x) variables in '{key}'.")
+            if len(grids) > 1:
+                raise ValueError(
+                    f"predict() takes ONE polarisation, burst '{key}' carries "
+                    f"{len(grids)}: {grids}. fit1d_network() has the same rule.")
             pol = grids[0]
             da_ = ds[pol]
             per_pair = 'pair' in da_.dims
@@ -1182,21 +1209,11 @@ class Batch(BatchCore):
                 pd_ = (np.asarray(pd.to_datetime(da_.coords['rep'].values).values)
                        .astype('datetime64[D]').astype(np.float64))
                 # a pair needs no origin: the rate is t_rep - t_ref and the annual is calendar time
-                t_ref = utils_fit1d.calendar_years(rd)
-                t_rep = utils_fit1d.calendar_years(pd_)
-                bp = None
-                for src in (da_.coords, ds):
-                    if baseline and baseline in src:
-                        bp = np.asarray(src[baseline].values, dtype=float).ravel()
-                        break
+                t_ref = utils_calendar.calendar_years(rd)
+                t_rep = utils_calendar.calendar_years(pd_)
             else:
                 dday = (np.asarray(da_.coords['date'].values)
                         .astype('datetime64[D]').astype(np.float64))
-                bp = None
-                if baseline and baseline in ds:
-                    bp = np.asarray(ds[baseline].values, dtype=float)
-                    while bp.ndim > 1:
-                        bp = np.nanmean(bp, axis=-1)
                 # THE ORIGIN OF t: the stack's own zero-baseline date, the smallest |BPR| read
                 # from the stack whatever `baseline` says (as BatchComplex.predict and trend2d
                 # do), so predict(model) and predict(model, baseline=None) share one origin;
@@ -1207,33 +1224,12 @@ class Batch(BatchCore):
                     while _bpr.ndim > 1:
                         _bpr = np.nanmean(_bpr, axis=-1)
                 _, _m = utils_fit1d.master_time_origin(dday, _bpr)
-                t_d = utils_fit1d.model_time(dday, float(dday[_m]))
-                t_cal = utils_fit1d.calendar_years(dday)
+                t_d = utils_calendar.model_time(dday, float(dday[_m]))
+                t_cal = utils_calendar.calendar_years(dday)
 
             # ele2phase = B_perp / median(R sin(incidence)), from
             # elevation_phase() = 4 pi / (lambda R sin(inc))
-            #
-            # ABSENT AND None ARE DIFFERENT ANSWERS, as in fit1d(). None asks
-            # for a prediction without the topographic term; a baseline that
-            # went missing -- xarray drops a non-index coordinate the moment two
-            # operands disagree on its value, which is what combining two bands
-            # or two stacks does -- would quietly remove LESS than the caller
-            # believes, and the term left behind shows up only as a
-            # baseline-correlated pattern in the residual.
-            n_obs = da_.sizes['pair' if per_pair else 'date']
-            if baseline and bp is None:
-                _have = sorted(set(da_.coords) | set(ds.data_vars))
-                raise KeyError(
-                    f"predict() found no {baseline!r} for '{key}' to rebuild the "
-                    f"height term; the dataset carries {_have}. Re-attach the one "
-                    f"you mean with .assign_coords({baseline}=('pair', values)), "
-                    f"or pass baseline=None to predict without topography.")
-            if bp is not None and bp.shape != (n_obs,):
-                raise ValueError(
-                    f"predict(): {baseline!r} has {bp.shape[0]} value(s) for "
-                    f"'{key}' but the batch has {n_obs} "
-                    f"{'pair' if per_pair else 'date'}(s). The height term needs "
-                    f"one baseline per observation.")
+            bp = Batch._model_baseline(ds, da_, key, baseline)
             e2p = None
             if bp is not None:
                 if _ep_all is None:
@@ -1291,6 +1287,46 @@ class Batch(BatchCore):
         graph_check('predict', out, self)
         return Batch(out)
 
+    @staticmethod
+    def _model_baseline(ds, da_, key, baseline):
+        """The perpendicular baseline named `baseline` of every pair or date of the phase da_ (burst `key` of predict() and
+        mix(), its Dataset ds), float64 (n,); None for baseline=None."""
+        import numpy as np
+        # ABSENT AND None ARE DIFFERENT ANSWERS, as in fit1d(). None asks
+        # for a prediction without the topographic term; a baseline that
+        # went missing -- xarray drops a non-index coordinate the moment two
+        # operands disagree on its value, which is what combining two bands
+        # or two stacks does -- would quietly remove LESS than the caller
+        # believes, and the term left behind shows up only as a
+        # baseline-correlated pattern in the residual.
+        if not baseline:
+            return None
+        dim = 'pair' if 'pair' in da_.dims else 'date'
+        bp = None
+        for src in (da_.coords, ds) if dim == 'pair' else (ds,):
+            if baseline in src:
+                bp = np.asarray(src[baseline].values, dtype=float)
+                break
+        if bp is None:
+            _have = sorted(set(da_.coords) | set(ds.data_vars))
+            raise KeyError(
+                f"predict() found no {baseline!r} for '{key}' to rebuild the "
+                f"height term; the dataset carries {_have}. Re-attach the one "
+                f"you mean with .assign_coords({baseline}=('pair', values)), "
+                f"or pass baseline=None to predict without topography.")
+        if dim == 'pair':
+            bp = bp.ravel()
+        while bp.ndim > 1:
+            bp = np.nanmean(bp, axis=-1)
+        n_obs = da_.sizes[dim]
+        if bp.shape != (n_obs,):
+            raise ValueError(
+                f"predict(): {baseline!r} has {bp.shape[0]} value(s) for "
+                f"'{key}' but the batch has {n_obs} "
+                f"{dim}(s). The height term needs "
+                f"one baseline per observation.")
+        return bp
+
     def mix(self, model, baseline: str = 'BPR') -> 'Batch':
         """
         Per-pair displacement from a fit1d()/fit1d_network() model MIXED with the raw signal.
@@ -1314,7 +1350,8 @@ class Batch(BatchCore):
         With the residual left unwrapped the whole thing reduces to
         `self - (predict('BPR') - predict(None))` -- the interferograms with the
         fitted topographic phase taken out, and every departure from the model
-        kept at whatever size it really is. That is the useful product here: the
+        kept at whatever size it really is; that is how it is computed, NaN where
+        the model holds no solution. That is the useful product here: the
         complex form has to reconstruct an absolute scale the wrapped data never
         had, while unwrapped pairs already carry theirs.
 
@@ -1332,7 +1369,7 @@ class Batch(BatchCore):
         baseline : str or None
             Per-pair perpendicular baseline carrying the height term. Default
             'BPR'. Pass None when topography is already gone from these pairs,
-            and the returned phase is then the reconstruction of what is here.
+            and the phase is returned as it is, on the pixels the model solved.
 
         Returns
         -------
@@ -1357,31 +1394,37 @@ class Batch(BatchCore):
                     f"by construction -- a per-date complex stack wants "
                     f"BatchComplex.mix(), which removes a per-pixel constant "
                     f"this form has no need of.")
-        # `full` CARRIES THE HEIGHT TERM AND `disp` DOES NOT, and the gap between
-        # them is what leaves the series: with the residual unwrapped this reduces
-        # to self - (full - disp), the observation minus the fitted topography.
-        # Predict both rather than subtracting a topography by hand, so the two
-        # can never disagree about the geometry or the epoch.
-        from . import utils_fit1d
-        full = self.predict(model, baseline=baseline)
-        disp = (full if baseline is None
-                else self.predict(model, baseline=None))
-        out = {}
+        # the rate, the annual and the acceleration are in both predictions and cancel: the phase and the height term are
+        # left (utils_fit1d.mix_pairs()). predict() gives the grid and the coordinates, its planes are not in the graph
+        import numpy as np
+        from . import utils_dask, utils_fit1d
+        disp = self.predict(model, baseline=None)
+        out, moved = {}, []
+        _ep_all = None  # computed on first use, as in predict(): a missing ref_height warns once
         for key in disp.keys():
+            ds, mds = self[key], model[key]
             vars_ = BatchCore._vars_of(disp[key])
             pol = next(iter(vars_))
-            mixed = utils_fit1d.mix_pairs(BatchCore._vars_of(self[key])[pol].data,
-                                          BatchCore._vars_of(full[key])[pol].data,
-                                          vars_[pol].data)
+            da_ = BatchCore._vars_of(ds)[pol]
+            bp = Batch._model_baseline(ds, da_, key, baseline)
+            e2p = None
+            if bp is not None:
+                if _ep_all is None:
+                    _ep_all = Batch._elevation_phase_approximate(self)
+                e2p = utils_fit1d.elevation_to_phase(bp, float(np.asarray(ds['radar_wavelength'].values).ravel()[0]), _ep_all[key])
+            if da_.chunks and mds['velocity'].chunks and mds['velocity'].chunks != da_.chunks[1:]:
+                moved.append('model')
+            mixed = utils_fit1d.mix_pairs(da_.data, mds['velocity'].data, mds['height'].data,
+                                          mds['acceleration'].data if 'acceleration' in mds else None, e2p)
             res = BatchCore._form(disp[key], {pol: vars_[pol].copy(data=mixed)},
                                   attrs=disp[key].attrs)
             # the coordinates the operands carry and the disp does not (BPR, the baselines and
             # the alphas of self), as the operator rule merges them
-            for src in (self[key], full[key]):
-                for c in src.coords:
-                    if c not in res.coords:
-                        res = res.assign_coords({c: src.coords[c]})
+            for c in ds.coords:
+                if c not in res.coords:
+                    res = res.assign_coords({c: ds.coords[c]})
             out[key] = res
+        utils_dask.warn_secondary('mix', moved)
         graph_check('mix', out, self)
         return Batch(out)
 
@@ -1778,15 +1821,17 @@ class Batch(BatchCore):
 
         return Batch(out)
 
-    def _displacement_component(self, transform: 'Batch | Stack', func, suffix: str = '') -> 'Batch':
-        """Internal helper to scale LOS displacement by an incidence-based function (e.g., cos/sin).
+    def _displacement_component(self, transform: 'Batch | Stack', func, suffix: str = '', look: bool = False) -> 'Batch':
+        """Internal helper to scale LOS displacement by a function of the incidence and, with look=True, of the look azimuth
+        (utils_geometry.los_component).
 
-        The incidence is computed ON THE PHASE'S OWN GRID (its y, x and chunks) from the geometry source -- the
-        stack or its transform() view -- with no raster read and nothing reindexed (the constant-height incidence_block).
+        The angles are computed ON THE PHASE'S OWN GRID (its y, x and chunks) from the geometry source -- the
+        stack or its transform() view -- with no raster read and nothing reindexed (the constant-height incidence_block and
+        look_block).
 
         A DATAARRAY WITHOUT (y, x) -- a point's series, an area mean -- is converted PER BURST by the incidence at
         the centre of that source's processed area (_incidence_approximate(), the approximate burst-centre path of
-        the scalar height per fringe): one value per burst, the per-burst sensitivity. A Dataset without any grid
+        the scalar height per fringe) and the look azimuth there: one value per burst, the per-burst sensitivity. A Dataset without any grid
         raises in displacement_los()."""
         import xarray as xr
         from . import utils_geometry as ug
@@ -1812,7 +1857,14 @@ class Batch(BatchCore):
             if key not in transform:
                 raise KeyError(f'Missing incidence for key: {key}')
             if key in centre:
-                comp = ug.los_component(los_ds, centre[key], func)
+                azimuth = None
+                if look:
+                    ds = dict.__getitem__(transform, key)
+                    geo = _stack_geometry(ds, key, f'displacement_{suffix}()',
+                                          f'Pass the stack: x.displacement_{suffix}(stack).', no_range)[0]
+                    middle = (np.array([ds.sizes[dim] // 2]) for dim in ('y', 'x'))
+                    azimuth = float(ug.look_block(*middle, geo=geo, ycoord=ds.y.values, xcoord=ds.x.values)[0, 0])
+                comp = ug.los_component(los_ds, centre[key], func, azimuth)
                 out[key] = BatchCore._form(los_ds, {suffix: comp})
                 continue
             geo = _stack_geometry(dict.__getitem__(transform, key), key, f'displacement_{suffix}()',
@@ -1837,8 +1889,11 @@ class Batch(BatchCore):
                     if data.chunks is not None else ((data.sizes['y'],), (data.sizes['x'],))
                 inc = _geometry_grid(ug.incidence_block, geo, data.y.values, data.x.values, chunks)
                 incidence = xr.DataArray(inc, dims=('y', 'x'), coords={'y': data.y, 'x': data.x})
+                azimuth = None
+                if look:
+                    azimuth = incidence.copy(data=_geometry_grid(ug.look_block, geo, data.y.values, data.x.values, chunks))
 
-                comp = ug.los_component(data, incidence, func)
+                comp = ug.los_component(data, incidence, func, azimuth)
 
                 if n_grids == 1:
                     name = suffix
@@ -1856,7 +1911,8 @@ class Batch(BatchCore):
         return Batch(out)
 
     def displacement_vertical(self, transform: 'Batch | Stack') -> 'Batch':
-        """Compute vertical displacement (meters) from unwrapped phase and incidence.
+        """Compute vertical displacement (meters, up positive) from unwrapped phase: the vertical motion that gives the
+        LOS displacement when there is no horizontal one, LOS / cos(incidence).
 
         Parameters
         ----------
@@ -1878,7 +1934,9 @@ class Batch(BatchCore):
         return self._displacement_component(transform, func=xr.ufuncs.cos, suffix='vertical')
 
     def displacement_eastwest(self, transform: 'Batch | Stack') -> 'Batch':
-        """Compute east-west displacement (meters) from unwrapped phase and incidence.
+        """Compute east-west displacement (meters, east positive) from unwrapped phase: the motion to the east that gives the
+        LOS displacement when there is no other one, LOS / (-sin(incidence) sin(look)), with the look azimuth of look(). The
+        sign holds for every orbit direction and look side.
 
         Parameters
         ----------
@@ -1897,7 +1955,7 @@ class Batch(BatchCore):
         >>> disp_ew = unwrapped.displacement_eastwest(stack.transform())
         """
         import xarray as xr
-        return self._displacement_component(transform, func=xr.ufuncs.sin, suffix='eastwest')
+        return self._displacement_component(transform, func=xr.ufuncs.sin, suffix='eastwest', look=True)
 
     def elevation(self, stack: 'Stack | Batch | None' = None, baseline: float | None = None) -> 'Batch':
         """Compute elevation (meters) from unwrapped phase grids, with the STACK.
@@ -2001,6 +2059,11 @@ class Batch(BatchCore):
         Decomposes time series into trend, seasonal, and residual components.
         The Batch must have a 'date' dimension and ONE (y, x) variable: x['VV']
         or x[['VV']]; several raise (the outputs are named by component alone).
+
+        The series is resampled to regular dates by linear interpolation between the
+        finite dates of each pixel, so a date without data (NaN) is treated as an absent
+        date. The result is NaN before the first and after the last finite date of the
+        pixel, and on all dates when it has fewer than two finite dates.
 
         Parameters
         ----------

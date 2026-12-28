@@ -52,7 +52,7 @@ def network_pairs(dates, bpr, days=None, meters=None, invert=False,
     df = pd.DataFrame(data).sort_values(['ref', 'rep']).reset_index(drop=True)
 
     if max_connections is not None:
-        _dur = (df['rep'] - df['ref']).dt.days
+        _dur = (df['rep'] - df['ref']).dt.days.abs()
         keep = pd.Series(True, index=df.index)
         all_dates = sorted(set(df['ref']) | set(df['rep']))
         for date in all_dates:
@@ -96,7 +96,7 @@ def filter_pairs(ref, rep, bpr, days=None, meters=None, exclude_dates=None, excl
     mask = np.ones(n_pairs, dtype=bool)
 
     if days is not None:
-        duration = (rep - ref).days
+        duration = np.abs((rep - ref).days)
         mask &= duration <= days
 
     if meters is not None:

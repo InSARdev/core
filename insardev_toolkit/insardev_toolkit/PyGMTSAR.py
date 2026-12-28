@@ -39,7 +39,8 @@ their catalog records come from the network, in one ASF catalog search, which
 finds each burst and names its directory as ASF.download does. It auto-detects
 whether each subswath TIFF holds 1 or N bursts and either converts it (1) or
 extracts a strip (N); the XMLs are filtered to the burst as the downloads write
-them (utils_S1.burst_xmls), so both give the files of ASF.download.
+them (utils_S1.burst_xmls), and an IW1 or IW3 burst gets the scene's IW2 annotation, so both
+give the files of ASF.download.
 
 It is also the converter of an InSARdev burst stack in the legacy GeoTIFF layout
 (SAFEDIR/{path:03d}_{burstId}_{IW}/measurement/<burst>.tiff with its annotation,
@@ -84,6 +85,10 @@ class PyGMTSAR:
         its manifest.safe, ESA's processing record of the product (utils_S1.processing_record) is stored in the
         annotation too, as ASF.download stores it; a SAFE without one gives no record.
 
+        A burst of IW1 or IW3 also gets the IW2 annotation of its polarization from the SAFE, as ASF.download stores it:
+        annotation/<name>.xml, where <name> is the burst name with the subswath token changed to IW2. A SAFE without that
+        annotation, such as one of a single burst, gives a WARNING and the burst is stored without the file.
+
         Every requested burst of a SAFE is looked up by its name in the ASF catalog, in one batched search as
         ASF.download does, so this needs the network. The burst directory is the catalog's fullBurstID,
         the directory ASF.download writes; the files keep the requested name. A name the catalog does not
@@ -114,8 +119,9 @@ class PyGMTSAR:
             missing/ambiguous source files. If True, log a warning and continue
             with the next burst. An empty source or target file always raises.
         skip_exist : bool, optional
-            Skip bursts already present in ``datadir`` (the ``.nc`` measurement and
-            the three XMLs exist). Default True.
+            Skip bursts already present in ``datadir`` (the ``.nc`` measurement, the
+            three XMLs and the IW2 annotation that the source holds for an IW1 or IW3
+            burst exist). Default True.
         debug : bool, optional
             Print per-burst progress. Default False.
 
@@ -207,6 +213,7 @@ class PyGMTSAR:
             exists(os.path.join(target_dir, 'measurement', f'{burst}.nc'))
             for sub in ('annotation', 'calibration', 'noise'):
                 exists(os.path.join(target_dir, sub, f'{burst}.xml'))
+            exists(os.path.join(target_dir, 'annotation', f'{PyGMTSAR._iw2_name(burst)}.xml'))
 
     # ---- a legacy GeoTIFF InSARdev stack ----
 
@@ -234,8 +241,7 @@ class PyGMTSAR:
                'subswath': subswath, 'target_dir': target_dir}
         xmls = [os.path.join(sub, f'{burst}.xml') for sub in ('annotation', 'calibration', 'noise')]
         # the IW2 annotation the download stores in an IW1 or IW3 folder for the burst
-        parts = burst.split('_')
-        iw2 = os.path.join('annotation', '_'.join(parts[:2] + ['IW2'] + parts[3:]) + '.xml')
+        iw2 = os.path.join('annotation', f'{cls._iw2_name(burst)}.xml')
         if subswath != 'IW2' and os.path.isfile(os.path.join(source_dir, iw2)):
             xmls.append(iw2)
         tgt_meas = os.path.join(target_dir, 'measurement', f'{burst}.nc')
@@ -326,6 +332,8 @@ class PyGMTSAR:
         mission = os.path.basename(safe).split('_')[0]    # 'S1A'
         prefix_lc = f'{mission.lower()}-{subswath.lower()}-slc-{pol.lower()}'
         src_meas, src_ann, src_cal, src_noise = cls._find_safe_files(safe, prefix_lc)
+        # the IW2 annotation of the same polarization, stored with an IW1 or IW3 burst; None when the SAFE holds none
+        src_iw2 = cls._find_iw2_annotation(safe, mission, pol) if subswath != 'IW2' else None
 
         # Parse annotation, find the burstIndex for the requested datetime.
         with open(src_ann, 'rb') as f:
@@ -343,7 +351,9 @@ class PyGMTSAR:
         tgt_ann   = os.path.join(target_dir, 'annotation',  f'{burst}.xml')
         tgt_cal   = os.path.join(target_dir, 'calibration', f'{burst}.xml')
         tgt_noise = os.path.join(target_dir, 'noise',       f'{burst}.xml')
-        if skip_exist and all(cls._is_present(p) for p in (tgt_meas, tgt_ann, tgt_cal, tgt_noise)):
+        tgt_iw2   = os.path.join(target_dir, 'annotation',  f'{cls._iw2_name(burst)}.xml')
+        targets = [tgt_meas, tgt_ann, tgt_cal, tgt_noise] + ([tgt_iw2] if src_iw2 is not None else [])
+        if skip_exist and all(cls._is_present(p) for p in targets):
             if debug:
                 print(f'  skip {burst} (already present)')
             return {'burst': burst, 'status': 'skipped', 'path': path,
@@ -362,7 +372,7 @@ class PyGMTSAR:
 
         # the XMLs of the burst, as the downloads write them (utils_S1.burst_xmls), built before anything is
         # written; a single-burst SAFE gives the same files again, with the byteOffset of the .nc written below
-        from .utils_S1 import burst_xmls, processing_record, PAIRS_TIFF_OFFSET, write_slc
+        from .utils_S1 import burst_xmls, iw2_annotation_xml, processing_record, PAIRS_TIFF_OFFSET, write_slc
         from .utils_files import write_file
         with open(src_noise, 'rb') as f:
             noise = xmltodict.parse(f.read())['noise']
@@ -377,6 +387,13 @@ class PyGMTSAR:
         xmls = burst_xmls(annotation, noise, calibration, burst_index, PAIRS_TIFF_OFFSET,
                           orbit=cls._orbit_of(burst, mission, datetime_str, safedir, orbits, contents),
                           processing=processing)
+        iw2_xml = None
+        if src_iw2 is not None:
+            with open(src_iw2, 'rb') as f:
+                product = {'polarisation': pol, 'content': xmltodict.parse(f.read())['product']}
+            iw2_xml = iw2_annotation_xml({'product': product}, pol)
+        elif subswath != 'IW2':
+            print(f'WARNING: {burst}: the SAFE holds no IW2 annotation of {pol}: the IW2 annotation is not stored.')
 
         if n_bursts_in_safe == 1:
             with open(src_meas, 'rb') as f:
@@ -388,6 +405,8 @@ class PyGMTSAR:
         # each written through a temporary file renamed when complete
         for tgt, content in zip((tgt_ann, tgt_noise, tgt_cal), xmls):
             write_file(tgt, content)
+        if iw2_xml is not None:
+            write_file(tgt_iw2, iw2_xml)
 
         if debug:
             print(f'  {mode} {burst} -> {target_dir}')
@@ -462,6 +481,56 @@ class PyGMTSAR:
             )
         burst_id_num, subswath, datetime_str, pol, scene_hash = parts
         return burst_id_num, subswath, datetime_str, pol, scene_hash.upper()
+
+    @staticmethod
+    def _iw2_name(burst):
+        """The name of the IW2 annotation stored with an IW1 or IW3 burst: the burst name with its subswath token changed to
+        IW2 (the name of an IW2 burst itself).
+
+        Parameters
+        ----------
+        burst : str
+            The burst name.
+
+        Returns
+        -------
+        str
+
+        Examples
+        --------
+        >>> PyGMTSAR._iw2_name('S1_135523_IW1_20221016T015057_VV_6681-BURST')
+        'S1_135523_IW2_20221016T015057_VV_6681-BURST'
+        """
+        parts = burst.split('_')
+        return '_'.join(parts[:2] + ['IW2'] + parts[3:])
+
+    @staticmethod
+    def _find_iw2_annotation(safe, mission, pol):
+        """The IW2 annotation of a polarization inside a SAFE.
+
+        Parameters
+        ----------
+        safe : str
+            The SAFE directory.
+        mission : str
+            The mission of its name, e.g. 'S1A'.
+        pol : str
+            The polarization, e.g. 'VV'.
+
+        Returns
+        -------
+        str or None
+            The file; None when the SAFE holds none. Several files, or an empty one, raise.
+
+        Examples
+        --------
+        >>> PyGMTSAR._find_iw2_annotation('S1A_IW_SLC__1SDV_20190702T032452.SAFE', 'S1A', 'VV')
+        """
+        prefix_lc = f'{mission.lower()}-iw2-slc-{pol.lower()}'
+        found = glob(os.path.join(safe, 'annotation', f'{prefix_lc}-*.xml'))
+        if len(found) > 1:
+            raise ValueError(f'multiple annotation XML files match {prefix_lc} in {safe}: {found}')
+        return found[0] if found and exists(found[0]) else None
 
     @staticmethod
     def _find_safe_files(safe, prefix_lc):

@@ -149,7 +149,7 @@ def find_component_connections_fast(labeled_array, phase, components,
     conncomp_gap : int or None
         Maximum gap in pixels. None = unlimited.
     max_neighbors : int
-        Maximum connections per component.
+        Links kept per component; one beyond this count stays when the other component has fewer.
     n_neighbors : int
         Window size for phase offset estimation (n_neighbors x n_neighbors).
 
@@ -251,7 +251,7 @@ def find_component_connections_fast(labeled_array, phase, components,
     poly_strtree = STRtree(valid_comp_polys)
 
     # Step 4: For each component, find nearest neighbor components using polygon tree
-    candidate_pairs = set()
+    comp_pairs = set()
 
     for comp_i in range(n_comps):
         if comp_polygons[comp_i] is None:
@@ -272,27 +272,19 @@ def find_component_connections_fast(labeled_array, phase, components,
 
         # Take max_neighbors nearest components
         for comp_j, _ in neighbors_with_dist[:max_neighbors]:
-            # Find nearest boundary pair between comp_i and comp_j
-            if not comp_boundary_lists[comp_i] or not comp_boundary_lists[comp_j]:
-                continue
+            comp_pairs.add((min(comp_i, comp_j), max(comp_i, comp_j)))
 
-            # Use boundary trees to find closest pair
-            best_pair = None
-            best_dist = float('inf')
-
-            for bi in comp_boundary_lists[comp_i]:
-                boundary_i = boundary_list[bi]
-                # Query comp_j's boundary tree for nearest
-                if comp_boundary_trees[comp_j] is not None:
-                    nearest_idx = comp_boundary_trees[comp_j].nearest(boundary_i)
-                    bj = comp_boundary_lists[comp_j][nearest_idx]
-                    d = boundary_i.distance(boundary_list[bj])
-                    if d < best_dist:
-                        best_dist = d
-                        best_pair = (bi, bj)
-
-            if best_pair:
-                candidate_pairs.add((min(best_pair), max(best_pair)))
+    # The nearest boundaries of each pair of components: one query, from the component with fewer boundaries
+    candidate_pairs = []
+    for comp_i, comp_j in sorted(comp_pairs):
+        if len(comp_boundary_lists[comp_i]) > len(comp_boundary_lists[comp_j]):
+            comp_i, comp_j = comp_j, comp_i
+        boundaries_i = [boundary_list[i] for i in comp_boundary_lists[comp_i]]
+        (near_i, near_j), dists = comp_boundary_trees[comp_j].query_nearest(boundaries_i, return_distance=True,
+                                                                            all_matches=False)
+        best = np.argmin(dists)
+        bi, bj = comp_boundary_lists[comp_i][near_i[best]], comp_boundary_lists[comp_j][near_j[best]]
+        candidate_pairs.append((min(bi, bj), max(bi, bj)))
 
     # Step 5: Compute nearest_points and filter by polygon intersection
     valid_pairs = []
@@ -333,7 +325,8 @@ def find_component_connections_fast(labeled_array, phase, components,
         comp_i = boundary_to_comp[i]
         comp_j = boundary_to_comp[j]
 
-        if conn_count[comp_i] >= max_neighbors or conn_count[comp_j] >= max_neighbors:
+        # A link is dropped only when both ends have enough: a large component links to all its small neighbours
+        if conn_count[comp_i] >= max_neighbors and conn_count[comp_j] >= max_neighbors:
             continue
 
         label_i = components[comp_i]['label']
@@ -676,7 +669,7 @@ def connect_components_ilp_fast(unwrapped, labeled_array, components, connection
     from ortools.sat.python import cp_model
 
     n_comps = len(components)
-    if n_comps < 2 or len(connections) == 0:
+    if n_comps < 2:
         return unwrapped.copy()
 
     # Extract edge data from connections (already computed by find_component_connections_fast)
@@ -706,15 +699,16 @@ def connect_components_ilp_fast(unwrapped, labeled_array, components, connection
     # Fix component 0 as reference (largest component)
     model.Add(k_vars[0] == 0)
 
-    # Objective: minimize weighted sum of |(k_i - k_j) - k_offset|
-    # k_offset = round((phase_j - phase_i) / (2π)), so we want k_i - k_j = k_offset
+    # Objective: minimize weighted sum of |(k_j - k_i) - k_offset|
+    # k_offset = round((phase_i - phase_j) / (2π)) and 2π k is added to each component, so the levels
+    # phase_i + 2π k_i and phase_j + 2π k_j agree for k_j - k_i = k_offset
     scale = 1000
     abs_vars = []
 
     for idx, (comp_i, comp_j, k_offset, weight) in enumerate(edge_data):
         diff_var = model.NewIntVar(-200, 200, f'diff_{idx}')
-        # diff = (k_i - k_j) - k_offset, should be 0 for perfect alignment
-        model.Add(diff_var == k_vars[comp_i] - k_vars[comp_j] - k_offset)
+        # diff = (k_j - k_i) - k_offset, should be 0 for perfect alignment
+        model.Add(diff_var == k_vars[comp_j] - k_vars[comp_i] - k_offset)
 
         abs_var = model.NewIntVar(0, 200, f'abs_{idx}')
         model.AddAbsEquality(abs_var, diff_var)
@@ -730,8 +724,8 @@ def connect_components_ilp_fast(unwrapped, labeled_array, components, connection
     status = solver.Solve(model)
 
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        if debug:
-            print(f'  ILP solver failed with status {status}')
+        print(f'WARNING: {n_comps - 1} of {n_comps} components stay unlinked: solver status {solver.StatusName(status)}.',
+              flush=True)
         return unwrapped.copy()
 
     # Extract solution
@@ -769,8 +763,10 @@ def connect_components_ilp_fast(unwrapped, labeled_array, components, connection
         if i not in reachable:
             k_offsets[i] = 0
 
+    n_unreachable = n_comps - len(reachable)
+    if n_unreachable > 0:
+        print(f'WARNING: {n_unreachable} of {n_comps} components stay unlinked.', flush=True)
     if debug:
-        n_unreachable = n_comps - len(reachable)
         print(f'  Reachable from comp 0: {len(reachable)}/{n_comps}')
         if n_unreachable > 0:
             unreachable = [i for i in range(n_comps) if i not in reachable]
@@ -1581,7 +1577,8 @@ def _irls(phi, w, accuracy, max_iter, epsilon, threads, debug):
 def _postprocess(unwrapped, phi, nan_mask, conncomp_size):
     """The 2 pi cycle of the median pixel; then every 4-connected component is shifted by the circular mean of the
     difference input - unwrapped over its valid pixels, arg(sum e^{i(phase - unwrapped)}), so that the component
-    wraps back onto the input; the labels by size (0 invalid, 1 the largest)."""
+    wraps back onto the input; the labels by size (0 invalid, 1 the largest). A component smaller than conncomp_size is
+    invalid: NaN, label 0."""
     import cv2
     unwrapped[nan_mask] = np.nan
     valid = ~nan_mask
@@ -1605,7 +1602,9 @@ def _postprocess(unwrapped, phi, nan_mask, conncomp_size):
         if sizes[old] >= conncomp_size:
             old_to_new[old + 1] = new_label
             new_label += 1
-    return unwrapped, old_to_new[labeled].astype(np.uint16)
+    conncomp = old_to_new[labeled]
+    unwrapped[conncomp == 0] = np.nan
+    return unwrapped, conncomp
 
 
 def old_irls_warning(given, where):
@@ -1641,7 +1640,7 @@ def irls_unwrap_2d(phase, weight=None, accuracy=2e-3, max_iter=100, epsilon=1e-2
     epsilon : float, optional
         The L1 smoothing at the end of the continuation. Default 1e-2.
     conncomp_size : int, optional
-        Components smaller than this many pixels get the label 0. Default 30.
+        Components smaller than this many pixels are invalid: NaN, label 0. Default 30.
     threads : int, optional
         Numba threads; the result is the same for any value. Default: the cores (unwrap_threads(1)).
     debug : bool, optional
@@ -1938,9 +1937,6 @@ def link_components_2d(phase, conncomp=None, conncomp_size=100, conncomp_gap=Non
 
     if debug:
         print(f'    Found {len(connections)} connections')
-
-    if len(connections) == 0:
-        return phase
 
     # Apply ILP to find optimal offsets (using labeled array, memory efficient)
     result = connect_components_ilp_fast(

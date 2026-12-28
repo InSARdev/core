@@ -102,13 +102,18 @@ class Alos2_transform(Stripmap_transform, Alos2_align):
         bbox : list | tuple | None, optional
             Bounding box [lon_min, lat_min, lon_max, lat_max] in WGS84 to crop
             output grid. Useful when input data was downloaded for a subregion.
+            Raises ValueError if it overlaps no scene footprint.
         overwrite : bool, optional
             Overwrite existing results. Default True: a completed target is removed and processed again, with a NOTE;
             overwrite=False keeps the completed target.
         append : bool, optional
             Append new scenes to existing results. Requires overwrite=True: the existing target is kept and extended
-            (the consolidated zarr.json is written again). With overwrite=False an existing target is never modified and
-            the call skips it, with or without append.
+            (the consolidated zarr.json is written again). Every scene, date and polarization of the call that
+            the target lacks is processed and added, the ones it holds are not processed again.
+            Only what has no folder in the target is added, and nothing stored is replaced or compared: ref, bbox, resolution,
+            epsg, DEM and the processing settings can differ between calls. What is added to a stored scene is on the grid of
+            this call, and the scene keeps its transform; without a valid output cell in this call it stays as it is, with a NOTE.
+            With overwrite=False an existing target is never modified and the call skips it, with or without append.
         n_jobs : int, optional
             Number of parallel workers of every internal step: the geocoding tiles, the alignment
             (SAT_llt2rat and xcorr) and the SLC chunks. None or -1 (default): all cores.

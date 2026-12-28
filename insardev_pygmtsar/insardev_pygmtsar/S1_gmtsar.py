@@ -63,7 +63,8 @@ class S1_gmtsar(S1_slc):
             spans.append((burst, prm['SC_clock_start'], prm['SC_clock_stop']))
         check_orbit_file(orbit_file, spans)
 
-    def _make_burst(self, burst: str, mode: int = 0, debug: bool = False):
+    def _make_burst(self, burst: str, mode: int = 0, debug: bool = False, box: tuple | None = None,
+                    offsets: "PRM | None" = None):
         """
         Extract PRM and orbit data (and optionally the deramped SLC) for a burst.
 
@@ -80,6 +81,8 @@ class S1_gmtsar(S1_slc):
             Defaults to 0.
         debug : bool, optional
             Enable debug output. Defaults to False.
+        box, offsets : optional
+            The part of the SLC the output reads (utils_s1.deramped_burst), for mode=2. Defaults to the whole burst.
 
         Returns
         -------
@@ -96,7 +99,7 @@ class S1_gmtsar(S1_slc):
 
         if mode == 2:
             from .utils_s1 import deramped_burst
-            return deramped_burst(xml_file, tiff_file, orbit_file)
+            return deramped_burst(xml_file, tiff_file, orbit_file, box=box, offsets=offsets)
         if mode != 0:
             raise ValueError(f'mode must be 0 or 2, got {mode}')
 

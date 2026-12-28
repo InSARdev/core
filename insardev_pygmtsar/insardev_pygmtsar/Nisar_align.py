@@ -16,6 +16,11 @@ from insardev_toolkit.utils_pool import loky_pool
 XCORR_RECENTRE_PASSES = 3
 # the base xcorr patch spacing per band, in windows: band A every other window, band B touching windows
 XCORR_BASE_SPACING = {'A': 2, 'B': 1}
+# a crop's constant shift: every XCORR_SUBSET_STEP-th patch on each axis is measured first, the other patches only when the shift
+# is not settled: at least XCORR_SETTLED_PATCHES accepted patches and a standard error of at most XCORR_SETTLED_ERROR pixels
+XCORR_SUBSET_STEP = 4
+XCORR_SETTLED_PATCHES = 50
+XCORR_SETTLED_ERROR = 0.01
 # the HDF5 chunk cache of an xcorr worker, per SLC file: the patches are processed in column bands narrow enough for
 # the decoded chunks of one band's patch rows in flight to fit in it
 XCORR_CACHE_BYTES = 64 * 2**20
@@ -267,6 +272,49 @@ def _xcorr_area_error(scene: str, start, patch_size: int, found: str) -> Runtime
                         f'at least {XCORR_MIN_PATCHES} are needed. {options}.')
 
 
+def _xcorr_rest(batch_results: list, fit: dict | None, debug: bool = False) -> list:
+    """
+    The batch tasks a repeat date still needs after its first ones (the tasks of _xcorr_tasks): none when its constant shift is
+    settled by the subset measured first, or when there is no subset; else those of all the other patches (fit['rest']).
+
+    The shift is settled when at least XCORR_SETTLED_PATCHES patches are accepted and its standard error is at most
+    XCORR_SETTLED_ERROR pixels on both axes. The standard error is the standard deviation of the patch offsets over the
+    square root of their number; the fit downweights outliers and this scatter does not, so outliers lead to more patches,
+    never to fewer.
+
+    Parameters
+    ----------
+    batch_results : list of tuple
+        The (results, stops) of every batch of the subset (_xcorr_batch).
+    fit : dict or None
+        The fit arguments of _xcorr_tasks; None without the xcorr refinement.
+    debug : bool, optional
+        Print the accepted count, the standard errors and whether the other patches are measured.
+
+    Returns
+    -------
+    list
+        The joblib.delayed batch tasks to run next; their results follow batch_results in the fit (_xcorr_fit).
+
+    Examples
+    --------
+    >>> _xcorr_rest([], None)
+    []
+    """
+    import numpy as np
+
+    if fit is None or not fit.get('rest'):
+        return []
+    offsets = np.array([(r['dy'], r['dx']) for batch, _ in batch_results for r in batch]).reshape(-1, 2)
+    n = len(offsets)
+    errors = offsets.std(axis=0) / np.sqrt(n) if n else np.full(2, np.inf)
+    settled = n >= XCORR_SETTLED_PATCHES and bool((errors <= XCORR_SETTLED_ERROR).all())
+    if debug:
+        print(f"Xcorr subset: {n} patches accepted, standard error of the shift {errors[0]:.4f} (azimuth) {errors[1]:.4f} (range) "
+              f"px: {'settled, the other patches are not measured' if settled else 'not settled, the other patches are measured'}")
+    return [] if settled else fit['rest']
+
+
 def _xcorr_fit(batch_results: list, fit: dict, debug: bool = False) -> dict:
     """
     The xcorr correction of a repeat date from the results of its batches (the tasks of _xcorr_tasks, NISAR or stripmap).
@@ -399,8 +447,9 @@ def _align_finish(prm_rep: "PRM", prm_ref: "PRM", batch_results: list, fit: dict
 
 def _xcorr_run(tasks: list, fit: dict | None, debug: bool = False) -> list:
     """
-    Run the xcorr batch tasks of one repeat date (align_rep) on a loky pool of its own (loky_pool), its workers started for the
-    xcorr and stopped at its end; inside a task of a loky worker or an outer sequential configuration it changes nothing.
+    Run the xcorr batch tasks of one repeat date (align_rep), then those of its other patches when the shift is not settled
+    (_xcorr_rest), on a loky pool of its own (loky_pool), its workers started for the xcorr and stopped at its end; inside
+    a task of a loky worker or an outer sequential configuration it changes nothing.
     The transform runs the batches of all its repeat dates in one pool instead (Stripmap_transform._align_dates_stripmap).
 
     Parameters
@@ -408,14 +457,14 @@ def _xcorr_run(tasks: list, fit: dict | None, debug: bool = False) -> list:
     tasks : list
         The joblib.delayed batch tasks of _xcorr_tasks (empty without the xcorr refinement).
     fit : dict or None
-        The fit arguments of _xcorr_tasks (the patch count of the debug line).
+        The fit arguments of _xcorr_tasks; None without the xcorr refinement.
     debug : bool, optional
-        Print the time of the batches.
+        Print the decision of _xcorr_rest and the time of the batches.
 
     Returns
     -------
     list of tuple
-        The (results, stops) of every batch, in the order of the tasks.
+        The (results, stops) of every batch run, in the order of the tasks.
 
     Examples
     --------
@@ -424,13 +473,18 @@ def _xcorr_run(tasks: list, fit: dict | None, debug: bool = False) -> list:
     import time
     from joblib import Parallel
 
-    if not tasks:
+    if fit is None:
         return []
+    batch_results = []
     t0 = time.perf_counter()
     with loky_pool():
-        batch_results = Parallel(n_jobs=len(tasks))(tasks)
+        if tasks:
+            batch_results += Parallel(n_jobs=len(tasks))(tasks)
+        rest = _xcorr_rest(batch_results, fit, debug=debug)
+        if rest:
+            batch_results += Parallel(n_jobs=len(rest))(rest)
     if debug:
-        print(f"PROFILE: xcorr Parallel ({len(tasks)} batches, {fit['n_patches']} patches) {time.perf_counter() - t0:.3f}s")
+        print(f"PROFILE: xcorr Parallel ({len(batch_results)} batches) {time.perf_counter() - t0:.3f}s")
     return batch_results
 
 
@@ -510,7 +564,8 @@ class Nisar_align(Nisar_slc):
             touching windows, 2x denser on an axis the file covers at most 1/2 of its full frame and 4x at most
             1/4 (never closer than half the window); each accepted patch is re-centred 3 times, and a patch
             whose re-centring stops early is skipped. The correction is bilinear on a full frame (over 1/2 of the
-            frame on both axes) and a constant shift on a crop.
+            frame on both axes) and a constant shift on a crop; on a crop every 4th patch on each axis is measured
+            first, and the others only when these do not settle the shift.
             When the SLC area is too small for the window (fewer than 8 patches inside both SLCs, or fewer than 8
             accepted), a RuntimeError names the scene, its date and the counts, and asks for input files covering a
             larger area, a smaller xcorr window (xcorr=192 or xcorr=128), or this date left out; Nisar.transform stops
@@ -594,9 +649,9 @@ class Nisar_align(Nisar_slc):
             np.full(len(offset_dat0), 100.0)        # SNR
         ])
 
-        # Get radar coordinates extent
-        rmax = prm_rep.get('num_rng_bins')
-        amax = prm_rep.get('num_lines')
+        # The extent of the reference image: the mask below is applied to the reference coordinates
+        rmax = prm_ref.get('num_rng_bins')
+        amax = prm_ref.get('num_lines')
 
         # Filter to points inside valid radar extent, with a finite offset
         from .utils_satellite import offset_valid_mask
@@ -664,6 +719,11 @@ class Nisar_align(Nisar_slc):
         (with debug=True the skipped counts are printed). The fit is bilinear (rank 3) on a full frame, a file
         covering more than 1/2 of its frame on both axes, and a constant shift (rank 1) on any crop.
 
+        A constant shift needs far fewer patches than the dense grid of a crop where they correlate: the tasks of a crop are
+        those of a regular subset, every XCORR_SUBSET_STEP-th grid row and column, centred on the grid; the tasks of the
+        other patches (fit['rest']) run only when the subset does not settle the shift (_xcorr_rest), so a pair with few
+        accepted patches keeps the whole grid. The fit uses every patch measured.
+
         The workers read the patches of column bands row by row through an HDF5 chunk cache of at most about
         XCORR_CACHE_BYTES per file, so each SLC chunk (512×512) is decoded once per band.
 
@@ -678,7 +738,7 @@ class Nisar_align(Nisar_slc):
         patch_size : int, optional
             Patch size in pixels. Default 256.
         n_jobs : int or None, optional
-            Number of batches: min(n_jobs, patches). None or -1 (default): all cores.
+            Number of batches, of the subset and of the other patches: min(n_jobs, patches). None or -1 (default): all cores.
         min_response : float, optional
             Minimum correlation response threshold. Default 0.2 matches GMTSAR's SNR=20.
         debug : bool, optional
@@ -687,8 +747,9 @@ class Nisar_align(Nisar_slc):
         Returns
         -------
         tuple
-            (tasks, fit): the joblib.delayed _xcorr_batch task of every batch, in patch order, and the fit arguments
-            (_xcorr_fit: scene, start, patch_size, nx, ny, rank, n_patches, min_response).
+            (tasks, fit): the joblib.delayed _xcorr_batch task of every batch to run first, in patch order, and the fit
+            arguments (_xcorr_fit: scene, start, patch_size, nx, ny, rank, n_patches, min_response; _xcorr_rest: rest, the
+            tasks of the other patches, empty on a full frame).
 
         Examples
         --------
@@ -768,7 +829,7 @@ class Nisar_align(Nisar_slc):
                 if cx2 < half or cx2 > nx2 - half:
                     continue
 
-                patches.append({'cy1': cy1, 'cx1': cx1, 'cy2': cy2, 'cx2': cx2,
+                patches.append({'row': row, 'col': col, 'cy1': cy1, 'cx1': cx1, 'cy2': cy2, 'cx2': cx2,
                                'frac_a': frac_a, 'frac_r': frac_r})
 
         if debug:
@@ -804,16 +865,22 @@ class Nisar_align(Nisar_slc):
                      _xcorr_cache((ny2, nx2), chunks2, itemsize2, patch_size, band_width))
         patches.sort(key=lambda p: (min(p['cx1'] * n_bands // nx1, n_bands - 1), p['cy1'], p['cx1']))
 
+        # The patches measured first: all on a full frame, the centred subset on a crop
+        first = [rank == 3 or all(k % XCORR_SUBSET_STEP == (n - 1) % XCORR_SUBSET_STEP // 2
+                                  for k, n in ((p['row'], n_rows), (p['col'], n_cols))) for p in patches]
+
         # Split patches into batches for parallel processing
         # Each worker processes a batch with reused file handles
-        n_batches = min(n_jobs, len(patches))
-        batch_size = (len(patches) + n_batches - 1) // n_batches
-        batches = [patches[i:i+batch_size] for i in range(0, len(patches), batch_size)]
-        if debug:
-            print(f"Xcorr batches: {len(batches)} of {len(patches)} patches in {n_bands} column bands")
+        def batch_tasks(patches):
+            batch_size = max(1, -(-len(patches) // n_jobs))
+            return [delayed(_xcorr_batch)(h5_path1, h5_path2, slc_path, patches[i:i+batch_size], patch_size, min_response, cache)
+                    for i in range(0, len(patches), batch_size)]
 
-        tasks = [delayed(_xcorr_batch)(h5_path1, h5_path2, slc_path, batch, patch_size, min_response, cache)
-                 for batch in batches]
+        tasks = batch_tasks([p for p, f in zip(patches, first) if f])
+        rest = batch_tasks([p for p, f in zip(patches, first) if not f])
+        if debug:
+            print(f"Xcorr batches: {len(tasks)} of {sum(first)} patches, then {len(rest)} of {len(patches) - sum(first)} when the "
+                  f"shift is not settled, in {n_bands} column bands")
         fit = dict(scene=scene_rep, start=start, patch_size=patch_size, nx=nx1, ny=ny1, rank=rank,
-                   n_patches=len(patches), min_response=min_response)
+                   n_patches=len(patches), min_response=min_response, rest=rest)
         return tasks, fit

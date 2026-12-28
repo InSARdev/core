@@ -534,6 +534,48 @@ def nisar_frame_fraction(h5_path: str, frequency: str) -> tuple:
     return abs(t1 - t0) / full_t, abs(r1 - r0) / full_r
 
 
+def nisar_footprint(h5_path: str, frequency: str):
+    """
+    Footprint of the lines and range samples an RSLC file holds, from its geolocation grid.
+
+    A crop keeps the geolocation grid of the whole frame: the longitude and latitude of the grid's first height layer are
+    interpolated bilinearly at the first and last line (swaths/zeroDopplerTime) and the first and last range sample
+    (swaths/frequency<X>/slantRange). The positions are at the height of that layer, not on the terrain.
+
+    Parameters
+    ----------
+    h5_path : str
+        Path to NISAR RSLC HDF5 file
+    frequency : str
+        Frequency band ('A' or 'B')
+
+    Returns
+    -------
+    shapely.geometry.Polygon
+        The four corners, closed, continuous in the canonical frame (-180..180, or 0..360 when it crosses 180).
+
+    Examples
+    --------
+    >>> nisar_footprint('113_079/NSR_113_079_20251212T011331_HH.h5', 'A').bounds
+    """
+    from scipy.interpolate import RegularGridInterpolator
+    from shapely.geometry import Polygon
+    from insardev_toolkit.utils_files import h5open
+    from insardev_toolkit.utils_grid import normalize_geometry, unwrap_lon
+
+    root = 'science/LSAR/RSLC/'
+    with h5open(h5_path) as f:
+        grid = f[f'{root}metadata/geolocationGrid']
+        axes = grid['zeroDopplerTime'][:], grid['slantRange'][:]
+        lon, lat = grid['coordinateX'][0], grid['coordinateY'][0]
+        lines = f[f'{root}swaths/zeroDopplerTime'][:][[0, -1]]
+        samples = f[f'{root}swaths/frequency{frequency}/slantRange'][:][[0, -1]]
+    corners = [(lines[i], samples[j]) for i, j in ((0, 0), (0, 1), (1, 1), (1, 0), (0, 0))]
+    # the grid's longitudes are in -180..180: continuous about its first node for the interpolation across 180
+    x, y = (RegularGridInterpolator(axes, values)(corners) for values in (unwrap_lon(lon, lon[0, 0]), lat))
+    return normalize_geometry(Polygon(zip(x, y)))
+
+
 def nisar_burst(h5_path: str, pol: str = 'HH', frequency: str = 'B') -> tuple:
     """
     Main entry point - extract PRM, orbit, and prepare for geocoding.

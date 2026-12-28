@@ -63,12 +63,14 @@ Sources and access (measured 2026-11-23):
   of 437 Envisat and 445 ERS products were read (1,033 and 1,337
   requests, 2026-11-25..26) with no refusal; their 202 waits had medians of 3-10 min. With ESA(username, password) the downloads sign in to ESA
   directly, as before the proxy.
+- ESA may stop accepting a session during a transfer: it then redirects the product request to its sign-in, whose HTML page
+  requests returns as HTTP 200. A download signs in again and goes on from the bytes already read (_ranged).
 - ESA processes every product requested: ESA.download first reads the scene's precise orbit (ersorbits.insar.dev, no ESA
   request) and skips, with no request, a scene whose orbit is refused or whose footprint in the scene index misses the bbox
   (_precheck). ESA.search itself reads no orbit: it reads the scene index of the same repository, whose footprints the orbits
   gave.
 - No ESA module reads ~/.netrc: the orbit and scene index reads and the downloads go through sessions that never look it up
-  (utils_esa_orbit._NetrcFreeSession); the account of the direct downloads is the one given to ESA(username, password), and the
+  (HTTP._NetrcFreeSession); the account of the direct downloads is the one given to ESA(username, password), and the
   proxy route sends none.
 - CDSE lists ASA_IMS_1P only offline (Online false, no size, no S3 path) and no ERS SLC.
 - ASF took ERS-1 and ERS-2 out of its search and download tools on 2026-10-01; its files still answer a direct URL with an
@@ -86,8 +88,7 @@ Processor versions (2026-11-23):
   them so. The delivery records' 18 s names are not supported and no test uses them. The library does not compare versions;
   the MPH SOFTWARE_VER and PROC_TIME of each stored file name its processor.
 """
-from .progressbar_joblib import progressbar_joblib
-from .utils_esa_orbit import _NetrcFreeSession
+from .HTTP import _NetrcFreeSession
 import re
 
 # the scene index of ESA.search and ESA.download: the folder <MISSION>/scenes/ of the orbit repository (utils_esa_orbit.BASE_URL,
@@ -108,6 +109,8 @@ _BANDS = tuple(range(0, 7200, 180))
 _OADS_URL = 'https://esar-ds.eo.esa.int/oads/data/{}/{}{}'
 _OADS_LOGIN = 'https://esar-ds.eo.esa.int/oads/access/login'
 _OADS_ACCESS = 'https://esar-ds.eo.esa.int/oads/access/'
+# the host of the EO Sign In account form: ESA redirects a request there when it does not accept the session
+_IDP_HOST = 'eoiam-idp.eo.esa.int'
 # the cache proxy of the same products for the downloads without an account (it signs in to ESA with its own): GET
 # <proxy>/<collection>/<productId>/<offset>/<length>.bin, a length of at most 128 MB (the reads of _fetch_scene are at most
 # _BLOCK_BYTES, 64 MiB); 200 with the bytes and ESA's Content-Range in X-Upstream-Range, 202 with Retry-After passed through,
@@ -134,9 +137,11 @@ _RETRY_AFTER = 60
 _RETRY_MIN = 30
 # the parallel scene downloads for n_jobs=None. Measured 2026-11-23 (15 MB Range reads of three processed products):
 # one connection alone 0.22 MB/s, three at once 0.20, 0.20 and 1.19 MB/s each, so the rate per connection does not drop
-# with three (the full products of the same day: 0.44-0.54 MB/s, one at a time); more were not measured. The 202 processing
-# runs on ESA's side, so parallel requests overlap it as well.
+# with three (the full products of the same day: 0.44-0.54 MB/s, one at a time); more were not measured.
 _JOBS = 3
+# the scenes whose headers are asked at once, ahead of their transfers (_headers_ahead): ESA processes a product on its first
+# request and the products asked at the same time in parallel, so the next scenes are ready when a transfer ends
+_AHEAD = 8
 # ESA's sensing window of a product inside a data take, seconds from the row's begin and from its end: [begin - 1.5 s, end +
 # 2.5 s] (ERSorbits README "Footprints"), the span of the precise orbit read before the product is requested (_precheck), for
 # every kind of row
@@ -278,7 +283,7 @@ def _index_get(session, path):
     Parameters
     ----------
     session : requests.Session
-        The session (ESA.search opens a utils_esa_orbit._NetrcFreeSession, which never reads ~/.netrc).
+        The session (ESA.search opens a HTTP._NetrcFreeSession, which never reads ~/.netrc).
     path : str
         The file, relative to the repository root, such as 'ENVISAT/scenes/tiles/N40E010.csv'.
 
@@ -937,6 +942,53 @@ def _complete(path):
     return header
 
 
+def _covers(path, bbox):
+    """
+    Whether a stored crop holds every line of the bbox that its product can hold, from the file alone.
+
+    The product's own lines are known to the crop: the GEOLOCATION GRID, which the crop keeps whole
+    (utils_envisat.crop_header), holds the time of the product's line 1 and its last line, and the first MDS1 record holds
+    its line number in the product. The lines of the bbox are taken on these lines and the embedded precise orbit as a
+    download takes them (utils_envisat.aoi_window), so they end where the product ends; a bbox outside the product, or one
+    that a download refuses, asks for no line.
+
+    Parameters
+    ----------
+    path : str
+        The complete crop file (_complete).
+    bbox : tuple of float
+        (west, south, east, north) in WGS84 degrees (_bbox).
+
+    Returns
+    -------
+    bool
+
+    Examples
+    --------
+    >>> _covers('data/ENV_129_0819_IS2/ENV_129_0819_IS2_20080116_VV.N1', (14.28, 40.32, 14.46, 40.365))
+    True
+    """
+    from . import utils_envisat
+    from .utils_esa_orbit import parse_orbit_ads
+
+    header = _complete(path)
+    main, grid, dsd = header['main'], header['geolocation'], header['dsds'][18]
+    with open(path, 'rb') as f:
+        # the line number of a record, from 1, ends its header
+        f.seek(header['mds1']['offset'])
+        first = int.from_bytes(f.read(utils_envisat.RECORD_HEADER)[13:], 'big') - 1
+        f.seek(dsd['offset'])
+        times, vectors = parse_orbit_ads(f.read(dsd['size']))
+    product = dict(header, main=dict(main, first_time=grid['first_time'][0],
+                                     lines=int((grid['line_num'] + grid['num_lines'] - 1).max())))
+    try:
+        window = utils_envisat.aoi_window(product, bbox, dict(times=times, vectors=vectors), _HEIGHTS)
+    except (ValueError, RuntimeError):
+        # a bbox that reaches beyond the orbit's span or over too many UTM zones: a download refuses it and writes no line
+        return True
+    return window is None or (first <= window[0] and window[1] < first + main['lines'])
+
+
 class _NotServed(Exception):
     """A product that ESA does not serve within _PROCESSING_WAIT (HTTP 202 on every request)."""
 
@@ -947,6 +999,67 @@ class _ProductError(Exception):
 
 class _NotInOrigin(Exception):
     """A request that the origin of ESA.download(origin=...) does not hold: its HTTP 404 (never retried)."""
+
+
+class _SignInRefused(Exception):
+    """A session that ESA does not accept and that a new sign-in does not replace (never retried)."""
+
+
+def _asks_sign_in(response):
+    """
+    Whether the answer to a direct product request is ESA's sign-in: ESA redirects a request of a session it does not accept
+    to the account form (_IDP_HOST), to the service's Shibboleth handler or to its login page (requests follows the
+    redirect, so the URL of the answer tells), or answers an HTML page (HTTP 200, text/html) in place of the product.
+
+    Parameters
+    ----------
+    response : requests.Response
+        The answer, its redirects followed.
+
+    Returns
+    -------
+    bool
+
+    Examples
+    --------
+    >>> response = requests.Response()
+    >>> response.status_code, response.url = 200, _OADS_LOGIN
+    >>> _asks_sign_in(response)
+    True
+    """
+    from urllib.parse import urlsplit
+    url = urlsplit(response.url)
+    return (url.hostname == _IDP_HOST or '/Shibboleth.sso' in url.path or url.path.startswith(urlsplit(_OADS_LOGIN).path)
+            or (response.status_code == 200 and response.headers.get('Content-Type', '').lower().startswith('text/html')))
+
+
+def _described(response, account=None):
+    """
+    An answer that is not the product, for an error text: its Content-Type, its final URL without the query (the sign-in's
+    tokens) and the start of its body, with the values of the account replaced by '***'.
+
+    Parameters
+    ----------
+    response : requests.Response
+        The answer, requested with stream=True, its body not read yet.
+    account : tuple of str, optional
+        The username and the password of the direct downloads. Default None.
+
+    Returns
+    -------
+    str
+
+    Examples
+    --------
+    >>> _described(response, ('user', 'pass'))
+    "Content-Type 'text/plain' from https://esar-ds.eo.esa.int/oads/data/x.N1, body 'Service closed'"
+    """
+    from urllib.parse import urlsplit
+    url = urlsplit(response.url)._replace(query='', fragment='').geturl()
+    body = response.raw.read(4096, decode_content=True).decode('utf-8', 'replace')
+    for value in account or ():
+        body = body.replace(value, '***')
+    return f'Content-Type {response.headers.get("Content-Type")!r} from {url}, body {" ".join(body.split())[:200]!r}'
 
 
 class _Block:
@@ -1009,6 +1122,12 @@ def _ranged(task, start, stop, sink, state):
     (ESA processes the product on the request) is waited for as its Retry-After asks, at least _RETRY_MIN (30 s), up to the
     scene's _PROCESSING_WAIT in all; those waits are not attempts.
 
+    On the direct route, when ESA answers with its sign-in (_asks_sign_in: the session is no longer accepted), a new sign-in
+    with task['account'] replaces task['session'] and the reads go on after the bytes already read; it is not an attempt. A
+    new session refused at its first request, a sign-in that fails or a task without an account raises _SignInRefused, never
+    retried. Any other answer that is not 206 is a failed attempt, its error naming the Content-Type, the final URL and the
+    start of the body (_described).
+
     Through the cache proxy (task['proxy'], no account) each request is the block <url>/<offset>/<length>.bin of the bytes
     still to read, answered 200, with ESA's Content-Range in X-Upstream-Range; its 202 is waited for as above, and its 502
     carrying ESA's HTTP 500 (X-Upstream-Status 500: a product ESA cannot serve) raises _ProductError at once, never retried.
@@ -1040,8 +1159,8 @@ def _ranged(task, start, stop, sink, state):
         The scene's task (_fetch_scene): url (the product's URL, or <proxy>/<collection>/<productId> through the proxy, or
         <origin>/<collection>/<productId> from an origin), proxy (optional, default False), origin (optional, default False),
         store (optional: the folder of an upload, with collection and scene; default None), compress (optional: from an
-        origin without a store the .gz files, with a store the .gz keys; default False), session, retries, timeout_second,
-        wait, debug.
+        origin without a store the .gz files, with a store the .gz keys; default False), session, account (optional: the
+        username and password of the direct route's new sign-in; default None), retries, timeout_second, wait, debug.
     start, stop : int
         The byte range, stop excluded.
     sink : bytearray or _Block
@@ -1068,6 +1187,8 @@ def _ranged(task, start, stop, sink, state):
         Through the proxy: ESA cannot serve the product (the proxy's 502 with ESA's HTTP 500).
     _NotInOrigin
         From an origin: the origin does not hold the request (HTTP 404).
+    _SignInRefused
+        On the direct route: ESA does not accept the session, and no new sign-in replaces it.
     Exception
         A failure a retry cannot change (HTTP.final), or the last failure.
 
@@ -1078,13 +1199,16 @@ def _ranged(task, start, stop, sink, state):
     import os
     import time
     import zlib
-    from .HTTP import Kept, _inflate, attempts, final, iter_body, raise_for_status, reply, returned, send
+    from .HTTP import Kept, _inflate, attempts, final, iter_body, raise_for_status, reply, returned, send, \
+        session_get
 
     session, url, proxy = task['session'], task['url'], task.get('proxy', False)
     origin = task.get('origin', False)
     compress = task.get('compress', False)
     n = attempts(task['retries'])
     attempt, base = 0, len(sink)
+    # a new session that no answer has accepted yet
+    new_session = False
     tick = state.get('tick')
     kept = None
     if task.get('store') is not None:
@@ -1116,7 +1240,7 @@ def _ranged(task, start, stop, sink, state):
                     gz = compress and kept is None
                     target = f'{url}/{start}/{stop - start}.bin{".gz" if gz else ""}'
                     # the plain file asked as gzip (no Range; decoded as it arrives, HTTP.iter_body), the .gz file uncoded
-                    with send(session.get, target, headers={'Accept-Encoding': 'identity' if gz else 'gzip'}, stream=True,
+                    with send(session_get(session), target, headers={'Accept-Encoding': 'identity' if gz else 'gzip'}, stream=True,
                               timeout=(30, 300), check=False) as response:
                         if response.status_code == 404:
                             raise _NotInOrigin(f'{target} is not in the origin (HTTP 404)')
@@ -1182,10 +1306,24 @@ def _ranged(task, start, stop, sink, state):
                     target, headers = f'{url}/{offset}/{stop - offset}.bin', {'Accept-Encoding': 'identity'}
                 else:
                     target, headers = url, {'Range': f'bytes={offset}-{stop - 1}', 'Connection': 'close'}
-                with send(session.get, target, headers=headers, stream=True, timeout=(30, 300), check=False) as response:
+                with send(session_get(session), target, headers=headers, stream=True, timeout=(30, 300), check=False) as response:
                     if proxy and response.status_code == 502 and response.headers.get('X-Upstream-Status') == '500':
                         raise _ProductError(f'ESA cannot serve the product (the cache proxy answered HTTP 502 with ESA\'s HTTP 500: '
                                             f'{reply(response)})')
+                    if not proxy and _asks_sign_in(response):
+                        account = task.get('account')
+                        if new_session or account is None:
+                            raise _SignInRefused(f'ESA does not accept the {"new " if new_session else ""}session: '
+                                                 f'{_described(response, account)}')
+                        if task['debug']:
+                            print(f'ESA asks to sign in again for {url}')
+                        try:
+                            session = _login(*account, retries=task['retries'], timeout_second=task['timeout_second'])
+                        except Exception as e:
+                            raise _SignInRefused(f'the new ESA sign-in failed: {e}') from e
+                        task['session'], new_session = session, True
+                        continue
+                    new_session = False
                     if response.status_code == 202:
                         text = response.headers.get('Retry-After', '')
                         wait = float(text) if text.strip().isdigit() else _RETRY_AFTER
@@ -1209,7 +1347,8 @@ def _ranged(task, start, stop, sink, state):
                                           f'{offset}-{stop - 1}')
                     else:
                         if response.status_code != 206:
-                            raise IOError(f'{url}: HTTP {response.status_code} for a Range request, 206 expected')
+                            raise IOError(f'{url}: HTTP {response.status_code} for a Range request, 206 expected: '
+                                          f'{_described(response, task.get("account"))}')
                         found = re.match(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range', ''))
                         if not found or int(found.group(1)) != offset or int(found.group(2)) > stop - 1:
                             raise IOError(f'{url}: Content-Range {response.headers.get("Content-Range")!r} for bytes {offset}-{stop - 1}')
@@ -1223,7 +1362,7 @@ def _ranged(task, start, stop, sink, state):
                             tick(len(chunk))
                     if len(sink) == before:
                         raise IOError(f'{url}: an empty body for bytes {offset}-{stop - 1}')
-            except (_NotServed, _ProductError, _NotInOrigin):
+            except (_NotServed, _ProductError, _NotInOrigin, _SignInRefused):
                 raise
             except Exception as e:
                 stop_now = final(e)
@@ -1329,8 +1468,8 @@ def _fetch_scene(task):
     """
     Download one scene of ESA.download: its header by Range, the precise orbit of the served scene
     (utils_esa_orbit.orbit_vectors), the line window of the bbox (utils_envisat.aoi_window; the whole product without a
-    bbox), and the crop file (the bytes of utils_envisat.crop) written through the temporary file <file>.tmp
-    (utils_files.write_atomic: renamed when complete, removed when the write fails, a stale one overwritten and never read).
+    bbox), and the crop file (the bytes of utils_envisat.crop) written through a temporary file of its own
+    (utils_files.write_atomic: renamed when complete, removed when the write fails, a stale one never read).
     The crop is written in blocks, never held in memory whole: the records i and j are read first by Range (their times are in
     the rewritten header, utils_envisat.crop_header), the header is written, the MDS1 records i..j are read by one Range
     request per block of whole records of at most _BLOCK_BYTES (resumed within the block after a drop) into one buffer
@@ -1350,6 +1489,9 @@ def _fetch_scene(task):
     by _ranged; no crop file, folder, crop header or orbit dataset is made, the blocks are read and dropped, and the scene
     is 'stored' when every read is stored (file: the folder <store>/<collection>/<productId> of its answers).
 
+    A header asked ahead (_ask_header) is taken from the task, with the counters of its reads, and is not asked again; a scene
+    whose header read failed ahead gets that failure.
+
     Parameters
     ----------
     task : dict
@@ -1358,8 +1500,10 @@ def _fetch_scene(task):
         every range from the origin of ESA.download, url then <origin>/<collection>/<productId>, session a plain one with
         no sign-in; _ranged), store (optional: the folder of ESA.upload, with collection; _ranged), compress (optional:
         from an origin the .gz files, with a store the .gz keys; _ranged; default False), path (the file), bbox (or None),
-        session, retries, timeout_second, wait (seconds of 202 processing accepted), min_pixels (the smallest overlap of the
-        bbox and the served scene stored, lines and range samples: _MIN_CROP_PIXELS), debug, position (optional: the tqdm
+        session, account (optional; _ranged), retries, timeout_second, wait (seconds of 202 processing accepted), head and
+        state (optional: the header bytes and the counters of _ask_header) or refused (its failure: the status and the
+        reason), min_pixels (the smallest overlap of the bbox and the served scene stored, lines and range samples:
+        _MIN_CROP_PIXELS), debug, position (optional: the tqdm
         position of the scene's byte bar, its index modulo the parallel scenes plus 1 in a parallel download; default None).
 
     Returns
@@ -1384,10 +1528,14 @@ def _fetch_scene(task):
 
     t0 = time.monotonic()
     out = dict(scene=task['scene'], status='failed', reason=None, requested=False, served=None, lines=None, file=None)
-    state = dict(gets=0, bytes=0, waited=0.0, total=None)
+    state = task.get('state') or dict(gets=0, bytes=0, waited=0.0, total=None)
     try:
         out['requested'] = True
-        head = bytearray()
+        if 'refused' in task:
+            # the header read failed ahead
+            out['status'], out['reason'] = task['refused']
+            return out
+        head = bytearray(task.get('head', b''))
         size = _HEAD_BYTES
         while True:
             _ranged(task, len(head), size, head, state)
@@ -1506,18 +1654,175 @@ def _fetch_scene(task):
         seconds = time.monotonic() - t0
         tqdm.write(f'ESA scene {task["scene"]}: {os.path.getsize(task["path"]) / 1e6:.1f} MB in {seconds / 60:.1f} min, '
                    f'{state["bytes"] / 1e6 / max(seconds, 1e-9):.2f} MB/s')
-    except _NotServed as e:
-        out.update(status='not_served', reason=str(e))
-    except _NotInOrigin as e:
-        out.update(status='not_in_origin', reason=' '.join(str(e).splitlines()))
     except Exception as e:
-        out.update(status='failed', reason=' '.join(str(e).splitlines()) or type(e).__name__)
+        out['status'], out['reason'] = _failure(e)
     finally:
         out.update(gets=state['gets'], bytes=state['bytes'], seconds=round(time.monotonic() - t0, 1))
     return out
 
 
-class ESA(progressbar_joblib):
+def _failure(error):
+    """
+    The status and the reason of a scene whose reads failed.
+
+    Parameters
+    ----------
+    error : Exception
+        The failure of _ranged or _fetch_scene.
+
+    Returns
+    -------
+    tuple of str
+        The status ('not_served', 'not_in_origin' or 'failed') and the reason, one line.
+
+    Examples
+    --------
+    >>> _failure(_NotServed('ESA did not serve it'))
+    ('not_served', 'ESA did not serve it')
+    """
+    status = 'not_served' if isinstance(error, _NotServed) else 'not_in_origin' if isinstance(error, _NotInOrigin) else 'failed'
+    return status, ' '.join(str(error).splitlines()) or type(error).__name__
+
+
+def _ask_header(task):
+    """
+    Read the first _HEAD_BYTES of a scene's product ahead of its transfer, the wait for ESA's processing included (_ranged).
+
+    Parameters
+    ----------
+    task : dict
+        The scene's task (_fetch_scene).
+
+    Returns
+    -------
+    dict
+        The same task with head (the bytes) and state (the counters of the reads), or with refused (_failure) and state when
+        the read failed.
+
+    Examples
+    --------
+    >>> len(_ask_header(task)['head'])
+    65536
+    """
+    head, state = bytearray(), dict(gets=0, bytes=0, waited=0.0, total=None)
+    try:
+        _ranged(task, 0, _HEAD_BYTES, head, state)
+        task['head'] = bytes(head)
+    except Exception as e:
+        task['refused'] = _failure(e)
+    task['state'] = state
+    return task
+
+
+def _headers_ahead(tasks, limit=None):
+    """
+    The scenes' tasks as they become ready to transfer: their headers are asked in the order of the scenes, _AHEAD at once, by
+    threads of this process (_ask_header), and each task comes when its header is read or has failed. ESA processes a product
+    on its first request, so it prepares the next scenes while the transfers of the ready ones run.
+
+    ESA counts the products of an account per day and collection: with limit, the scenes after the first limit of their
+    collection are not asked ahead; they come last, without a header, and are asked when their transfer starts.
+
+    Closing the generator before its end leaves no thread that polls on: a waiting one ends at its next answer.
+
+    Parameters
+    ----------
+    tasks : list of dict
+        The tasks of the scenes (_fetch_scene).
+    limit : int or None, optional
+        The scenes of a collection asked ahead at most. Default None, all of them.
+
+    Yields
+    ------
+    dict
+        A task of tasks.
+
+    Examples
+    --------
+    >>> [task['scene'] for task in _headers_ahead(tasks)]
+    """
+    from multiprocessing.pool import ThreadPool
+
+    ahead, later, counts = [], [], {}
+    for task in tasks:
+        counts[task['collection']] = counts.get(task['collection'], 0) + 1
+        (ahead if limit is None or counts[task['collection']] <= limit else later).append(task)
+    pool = ThreadPool(min(_AHEAD, len(ahead)))
+    try:
+        yield from pool.imap_unordered(_ask_header, ahead)
+        yield from later
+    except BaseException:
+        # stopped: no more wait for the scenes that ESA still processes
+        for task in ahead:
+            task['wait'] = 0
+        raise
+    finally:
+        pool.terminate()
+
+
+def _transfers(ready, workers, backend, bar):
+    """
+    Download the scenes as they become ready (_fetch_scene), at most workers at once: with one worker in the calling thread,
+    else in processes (loky) or threads. A scene that waits for ESA holds no worker. A failure or an interrupt stops the
+    worker processes.
+
+    Parameters
+    ----------
+    ready : iterable of dict
+        The tasks, as they become ready (_headers_ahead).
+    workers : int
+        The scenes downloaded at once.
+    backend : str
+        'loky' or 'threading'.
+    bar : tqdm
+        The bar of the call, one step per finished scene.
+
+    Returns
+    -------
+    list of dict
+        The results of _fetch_scene, in the order in which the scenes became ready.
+
+    Examples
+    --------
+    >>> _transfers(_headers_ahead(tasks), 3, 'loky', tqdm(total=len(tasks)))
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Semaphore
+    from joblib.externals.loky import get_reusable_executor
+
+    results, futures, counted = [], [], Semaphore(0)
+    if workers == 1:
+        for task in ready:
+            results.append(_fetch_scene(task))
+            bar.update()
+        return results
+
+    def done(future):
+        bar.update()
+        counted.release()
+
+    # the idle processes stay for the next scene, as joblib keeps them
+    pool = get_reusable_executor(max_workers=workers, timeout=300) if backend == 'loky' else ThreadPoolExecutor(workers)
+    try:
+        for k, task in enumerate(ready):
+            # each scene has its own byte bar below the call's bar (position 0), at its index modulo the workers (two scenes
+            # running at once may share a line now and then)
+            task['position'] = k % workers + 1
+            futures.append(pool.submit(_fetch_scene, task))
+            futures[-1].add_done_callback(done)
+        results = [future.result() for future in futures]
+        for _ in futures:
+            # a result may come before its step of the bar
+            counted.acquire()
+    except BaseException:
+        pool.shutdown(**(dict(kill_workers=True) if backend == 'loky' else dict(wait=False, cancel_futures=True)))
+        raise
+    # the idle processes keep their memory: stop them
+    pool.shutdown()
+    return results
+
+
+class ESA:
     """
     Envisat ASAR and ERS-1/ERS-2 SAR single-look complex scenes (ASA_IMS_1P, SAR_IMS_1P) of the ESA (A)SAR Online Dissemination
     service.
@@ -1741,11 +2046,16 @@ class ESA(progressbar_joblib):
         <proxy>/<collection>/<productId>/<offset>/<length>.bin of the same byte range as the direct route, the product's
         size from the proxy's X-Upstream-Range. A product ESA cannot serve (the proxy's HTTP 502 carrying ESA's HTTP 500,
         "ERROR The requested product ...") is not retried: its scene is not stored, with one WARNING line naming it. With
-        ESA(username, password) each product is requested with that account: a browser-like sign-in to the service once per
-        call, unless session is given; the account is never read from ~/.netrc. ESA processes a scene on its first request
+        ESA(username, password) each product is requested with that account: a browser-like sign-in to the service at the
+        start of the call, unless session is given, and again for a scene when ESA no longer accepts its session (the scene
+        goes on from the bytes already read); the account is never read from ~/.netrc. ESA processes a scene on its first request
         (HTTP 202 with Retry-After, 1.7-17 min measured; the ERS extra records 2-3 min; through the proxy the median waits
         were 3-10 min) and keeps it; the scene is asked again after the Retry-After of the answer, at least 30 s later, and
-        the wait is capped at 30 minutes per scene. ESA serves the scene of a 15 s archive record as its 18 s scene, under
+        the wait is capped at 30 minutes per scene. The headers of the next scenes are asked ahead, 8 at once in the order of
+        the scenes, while n_jobs scenes are transferred: ESA prepares the products in parallel, and a scene is transferred
+        when its header is read (_headers_ahead). With an account, at most 20 scenes per collection are asked ahead, ESA's daily
+        limit; the others are asked when their transfer starts. ESA serves the scene of a 15 s archive record as its 18 s
+        scene, under
         another name (the served name is the PRODUCT field of the file): the served product is cropped. Every direct product
         request is a Range request with Connection: close (ESA drops kept-alive connections),
         and every read is resumed from the last byte read when it fails. Given an origin, every product read is the plain
@@ -1757,10 +2067,11 @@ class ESA(progressbar_joblib):
         whole product without a bbox. The records are read and written in blocks of at most 64 MiB (one Range request and one
         write per block, as the ALOS-2 and NISAR downloads): a scene is read by one reader, one block after another, and its
         download holds one block in memory; the scenes are downloaded in parallel (n_jobs). The file is written through
-        <file>.tmp and renamed when complete (a failed write removes it; a stale one is overwritten, never read), so an
-        interrupted scene is read again from its start. The bar of the call counts the scenes done; each scene
-        has its own byte bar (the scene's records, updated as each network read arrives) and, when it is stored, one line with
-        its name, MB, minutes and MB/s. Nothing but the files of the scenes and their .tmp is written into the folder. The
+        a temporary file of its own (<file>.<process>-<random token>.tmp) and renamed when complete (a failed write removes
+        it; a stale one is never read, and removed by a later process), so an interrupted scene is read again from
+        its start. The bar of the call counts the scenes done; each scene has its own byte bar (the scene's records, updated
+        as each network read arrives) and, when it is stored, one line with its name, MB, minutes and MB/s. Nothing but the
+        files of the scenes and their temporary files is written into the folder. The
         header is rewritten for the crop (utils_envisat.crop_header): MPH TOT_SIZE, SPH_SIZE,
         NUM_DSD and NUM_DATA_SETS; SPH FIRST_LINE_TIME and LAST_LINE_TIME; the MAIN PROCESSING PARAMS first and last
         zero-Doppler times, line count and its 5 orbit state vectors, replaced by the precise orbit at their epochs. The
@@ -1798,18 +2109,21 @@ class ESA(progressbar_joblib):
             (west, south, east, north) in WGS84 degrees. A scene whose footprint misses it is not stored. None downloads the
             whole products. Default None.
         session : requests.Session, optional
-            A signed-in session; None signs in with ESA(username, password), or uses the cache proxy without an account.
-            Default None.
+            A signed-in session; None signs in with ESA(username, password), or uses the cache proxy without an account. When
+            ESA no longer accepts it, the account of ESA(username, password), if given, signs in again. Default None.
         n_jobs : int or None, optional
-            Parallel scene downloads, at most two per CPU this process may use (HTTP.download_jobs); negative values follow
+            Scenes transferred at once, at most two per CPU this process may use (HTTP.download_jobs); negative values follow
             joblib. None uses 3 (the count measured without a slower connection). debug=True downloads one after another.
         joblib_backend : str, optional
-            Backend of the parallel downloads. Default 'loky'.
+            'loky' transfers the scenes in worker processes, 'threading' in threads of this process. Default 'loky'.
         skip_exist : bool, optional
             True skips a scene whose file exists complete (its MPH TOT_SIZE equals the file size and its 19th DSD is the
             precise orbit) with no sign-in and no product request: the file named by its code (ESA._existing; given a
             productId, its code is read from the index first; given rows or codes, no request at all). False downloads every
             scene again. Default True.
+            A file is skipped whatever its crop. One WARNING names the files whose lines do not cover the part of the bbox that
+            their product can hold: skip_exist=False rewrites them for this bbox. The files alone tell it, with no request
+            (_covers); a crop that ends where its product ends is not named. Without a bbox the lines are not compared.
         retries : int, optional
             Attempts of each request, the first one included; 0 makes one attempt, as 1 does (HTTP.attempts); for the product
             reads the attempts without a byte. A failure a retry cannot change (HTTP.final) is not retried. The 202 waits are
@@ -1849,7 +2163,8 @@ class ESA(progressbar_joblib):
         ValueError
             Before any request: no scene, a malformed sceneName or code, a row's code of another satellite or date, one scene
             given with two codes, a malformed bbox, an origin with another scheme than http or https or together with a
-            session, or compress=True without origin. Before any product request: a code or productId
+            session, compress=True without origin, or a joblib_backend other than loky and threading. Before any product
+            request: a code or productId
             that no row of the scene index holds (after the index reads); a bbox under 512 x 512 radar pixels on a scene to
             request (after the precise-orbit checks). A refused sign-in (with an account).
 
@@ -1869,12 +2184,12 @@ class ESA(progressbar_joblib):
         >>> # the same rows read from an origin that holds the compressed answers of ESA.upload(..., compress=True)
         >>> esa.download('data', rows, bbox=AOI.bounds, origin='https://esar-cache-r2.insar.dev', compress=True)
         """
+        import contextlib
+        import copy
         import time
-        import joblib
         import pandas as pd
         from tqdm.auto import tqdm
         from .HTTP import attempts, download_jobs
-        from .utils_pool import release_workers
 
         # _store (private, used by ESA.upload): a folder that receives every product answer of the reads below under the
         # path download(origin=...) asks, and no file; every scene is requested (no skip-exist check), through the cache
@@ -1932,6 +2247,8 @@ class ESA(progressbar_joblib):
         if compress and origin is None and _store is None:
             # the compressed answers are the files of an origin (an upload with compress reads plain answers, stores .gz)
             raise ValueError('ESA compress reads .gz files from an origin: give origin.')
+        if joblib_backend not in ('loky', 'threading'):
+            raise ValueError(f'ESA joblib_backend {joblib_backend!r}: use loky or threading.')
         jobs = download_jobs(_JOBS if n_jobs is None else n_jobs)
 
         # the rows of the scenes: as given, or from the scene index; a code whose file exists needs no read
@@ -1966,6 +2283,13 @@ class ESA(progressbar_joblib):
 
         # the complete files, found by their codes with no request
         pending = [scene for scene in order if not (skip_exist and ESA._existing(basedir, rows[scene]['code']) is not None)]
+        if bbox is not None:
+            stored = existing + [rows[scene]['code'] for scene in order if scene not in pending]
+            stored = {code: ESA._path(basedir, code) for code in stored}
+            short = [path for path in stored.values() if not _covers(path, bbox)]
+            if short:
+                print(f'WARNING: the stored lines do not cover the bbox in {len(short)} of {len(stored)} existing ESA files: '
+                      f'{", ".join(short)}. skip_exist=False rewrites them.')
         if not pending:
             return None
         # no account and no session: every product read goes through the cache proxy, with no sign-in (an upload always
@@ -2048,21 +2372,18 @@ class ESA(progressbar_joblib):
                 session = _NetrcFreeSession()
             elif session is None:
                 session = _login(self.username, self.password, retries=retries, timeout_second=timeout_second)
+            # the account of a new sign-in when ESA no longer accepts the session: the direct route only
+            direct = not proxy and origin is None
+            account = (self.username, self.password) if direct and self.username and self.password else None
             for task in tasks:
-                task['session'] = session
+                # a session of its own per scene: the threads and a new sign-in of one scene change no other's cookies
+                task['session'], task['account'] = copy.deepcopy(session), account
             if jobs is None or jobs < 1 or debug:
                 jobs = 1
-            # each scene has its own byte bar below the call's bar (position 0), at its index modulo the workers (two scenes
-            # running at once may share a line now and then)
-            workers = min(jobs, len(tasks))
-            for k, task in enumerate(tasks):
-                task['position'] = k % workers + 1 if workers > 1 else None
-            with self.progressbar_joblib(tqdm(desc='Downloading ESA SLC'.ljust(25), total=len(tasks))):
-                results = joblib.Parallel(n_jobs=workers, backend=joblib_backend)(
-                    joblib.delayed(_fetch_scene)(task) for task in tasks)
-            if joblib_backend == 'loky' and min(jobs, len(tasks)) > 1:
-                # the idle joblib workers keep their memory: stop them
-                release_workers()
+            with tqdm(desc='Downloading ESA SLC'.ljust(25), total=len(tasks)) as bar, \
+                    contextlib.closing(_headers_ahead(tasks, _QUOTA if direct else None)) as ready:
+                found = {result['scene']: result for result in _transfers(ready, min(jobs, len(tasks)), joblib_backend, bar)}
+            results = [found[task['scene']] for task in tasks]
         for task, result in zip(tasks, results):
             if debug:
                 print(f'ESA {task["scene"]}: {result["status"]}, lines {result["lines"]}, {result["gets"]} requests, '

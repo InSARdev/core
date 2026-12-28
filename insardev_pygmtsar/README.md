@@ -13,7 +13,7 @@ Supported missions: **ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel
 - **DEM preparation** — geocoding and coordinate transformations to a common geographic grid
 - **User-defined coordinate system and resolution** — output in any EPSG projection at any resolution, from small large-area overviews to precise local analysis grids
 - **Solid Earth tidal phase correction** — per-date tidal displacement projected onto the radar line-of-sight using IERS 2003 solid Earth tide model and satellite look vectors, computed efficiently via 2×2 radar-grid corner interpolation
-- **Geocoded Zarr output** — stacks stored as Zarr v3 with per-pixel azi, rng, and elevation
+- **Geocoded Zarr output** — stacks stored as Zarr v3 with per-pixel azi, rng, and elevation; the samples are int16 to keep the stacks small, which limits the amplitude of the brightest samples (NISAR first) and never their phase
 
 ## License
 

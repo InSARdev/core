@@ -1084,11 +1084,11 @@ def _zenith_tile(index, name, epochs, row0, col0, lat_b, lon_b, levels, undulati
     multiplied by scale, and mapping (times, ny, nx, 2, 3). The tile's file of each epoch is read by
     utils_epochs.tile_window.
 
-    Parameters: index (utils_epochs.Index); name ('ERA5' or the VMF3 name); epochs (list of pandas.Timestamp, each
-    once); row0, col0 (int, lattice row and column of the tile's first node); lat_b, lon_b (degrees, ny and nx nodes);
-    levels (list of str, ERA5; None for VMF3); undulation ((ny, nx) m, ERA5; None for VMF3); first, second, w0, w1 (as
-    in era5_zenith_tables); h0, step (m); count (int); scale (float, -4 pi / wavelength). Returns: tuple (hydro, wet,
-    mapping), float64.
+    Parameters: index (utils_epochs.Index, whole or cut to the tile and the epochs, Index.cut); name ('ERA5' or the VMF3
+    name); epochs (list of pandas.Timestamp, each once); row0, col0 (int, lattice row and column of the tile's first
+    node); lat_b, lon_b (degrees, ny and nx nodes); levels (list of str, ERA5; None for VMF3); undulation ((ny, nx) m,
+    ERA5; None for VMF3); first, second, w0, w1 (as in era5_zenith_tables); h0, step (m); count (int); scale
+    (float, -4 pi / wavelength). Returns: tuple (hydro, wet, mapping), float64.
     """
     ny, nx = lat_b.size, lon_b.size
     flat = np.arange(ny * nx)
@@ -1114,6 +1114,33 @@ def _zenith_tile(index, name, epochs, row0, col0, lat_b, lon_b, levels, undulati
     return hydro, wet, mapping
 
 
+def _missing(index, plan, corners):
+    """
+    The first bracketing epoch of each time that each tile does not hold: the index lists no file of the tile at that epoch for
+    one of the model's variables. Two tracks in one folder have different epochs, so a tile without an epoch is no error
+    here: the caller that selects its times and tiles checks them (utils_atmosphere.OpenedModel.check_tiles).
+
+    Parameters: index (utils_epochs.Index); plan (list of (e0, e1, w), see _plan); corners (list of (row, column), the first
+    node of each tile). Returns: datetime64[ns] array (times, tiles), NaT where the tile holds the epochs of the time.
+
+    Examples
+    --------
+    >>> _missing(utils_epochs.Index('dem_tiles/ERA5.vrt'), _plan([pd.Timestamp('2016-05-11 08:30')], 1), [(0, 0)])
+    """
+    variables = {v for v, _ in _required(index.model, index)}
+    held = {e: set.intersection(*({(y, x) for _, _, y, x in index.arrays[v]['sources'].get(index.epoch_of(e), [])}
+                                  for v in variables))
+            for e in {e for e0, e1, w in plan for e in (e0, e1) if e is not None}}
+    out = np.full((len(plan), len(corners)), np.datetime64('NaT'), dtype='datetime64[ns]')
+    for k, (e0, e1, w) in enumerate(plan):
+        for t, corner in enumerate(corners):
+            for e in (e0, e1):
+                if e is not None and corner not in held[e]:
+                    out[k, t] = e.to_datetime64()
+                    break
+    return out
+
+
 def zenith_tiles(path, times, wavelength, heights=None):
     """
     The zenith delay tables of a tropospheric model folder per tile, lazily: one dask chunk per tile and time group (the times
@@ -1124,8 +1151,9 @@ def zenith_tiles(path, times, wavelength, heights=None):
     first axis of the result); wavelength (float, metres); heights ((lo, hi) ellipsoidal metres of the caller's range, or None: the
     envelope; the rows of the 10 m table step, _table_rows). Returns: lazy xarray.Dataset: hydro and wet with dims (time,
     tile, ty, tx, height); mapping with dims (time, tile, ty, tx, component, coef); coordinates time, lat and lon
-    (degrees), tile y0 and x0 (lattice row and column of each tile's first node), height (m); attributes h0, step,
-    count, niell, shell_k. Raises: ValueError, one ERROR: line, for a wavelength that is not positive, a folder without
+    (degrees), tile y0 and x0 (lattice row and column of each tile's first node), missing (time, tile: the epoch of the time
+    that the tile does not hold, NaT for none; its tables are NaN, _missing), height (m); attributes h0, step, count, niell,
+    shell_k. Raises: ValueError, one ERROR: line, for a wavelength that is not positive, a folder without
     a tropospheric index, or a missing epoch or tile file.
     """
     import dask
@@ -1167,8 +1195,9 @@ def zenith_tiles(path, times, wavelength, heights=None):
             second = np.array([-1 if e1 is None else position[e1] for e0, e1, w in gplan])
             w0 = np.array([1.0 if e1 is None else 1.0 - w for e0, e1, w in gplan], dtype=float)
             w1 = np.array([0.0 if e1 is None else w for e0, e1, w in gplan], dtype=float)
-            node = dask.delayed(_zenith_tile, nout=3)(index, name, uniq, j0, i0, lat[j0:j0 + n], lon[i0:i0 + n], levels, und,
-                                                      first, second, w0, w1, h0, tstep, count, scale)
+            node = dask.delayed(_zenith_tile, nout=3)(index.cut(uniq, j0, i0), name, uniq, j0, i0, lat[j0:j0 + n],
+                                                      lon[i0:i0 + n], levels, und, first, second, w0, w1, h0, tstep, count,
+                                                      scale)
             size = len(group)
             hydro_g.append(da.from_delayed(node[0], shape=(size, n, n, count), dtype=float))
             wet_g.append(da.from_delayed(node[1], shape=(size, n, n, count), dtype=float))
@@ -1183,6 +1212,7 @@ def zenith_tiles(path, times, wavelength, heights=None):
         coords={'time': pd.DatetimeIndex(stamps), 'lat': lat, 'lon': lon,
                 'tile y0': ('tile', np.array([j for j, i in corners], dtype=np.int64)),
                 'tile x0': ('tile', np.array([i for j, i in corners], dtype=np.int64)),
+                'missing': (('time', 'tile'), _missing(index, plan, corners)),
                 'height': h0 + tstep * np.arange(count),
                 'component': ['hydrostatic', 'wet'], 'coef': ['a', 'b', 'c']},
         attrs={'h0': h0, 'step': tstep, 'count': count, 'niell': [1e-3, *_HT_COEF], 'shell_k': 1.0})

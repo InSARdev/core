@@ -18,7 +18,8 @@ class S1_align(S1_gmtsar):
     import xarray as xr
     import pandas as pd
 
-    def align_ref(self, burst: str, debug: bool = False, return_slc: bool = True) -> tuple:
+    def align_ref(self, burst: str, debug: bool = False, return_slc: bool = True,
+                  box: tuple | None = None) -> tuple:
         """
         Process reference burst - extract PRM, orbit, and optionally deramped SLC.
 
@@ -33,6 +34,9 @@ class S1_align(S1_gmtsar):
         return_slc : bool, optional
             If True, load and return deramped SLC data. If False, only return PRM.
             Default is True.
+        box : tuple, optional
+            The radar coordinates the output reads (utils_satellite.transform_radar_box()): only their window of the
+            SLC is read. Default is the whole burst.
 
         Returns
         -------
@@ -41,7 +45,7 @@ class S1_align(S1_gmtsar):
         """
         if return_slc:
             from .PRM import PRM
-            prm_dict, orbit_df, slc_data, reramp_params = self._make_burst(burst, mode=2)
+            prm_dict, orbit_df, slc_data, reramp_params = self._make_burst(burst, mode=2, box=box)
             prm = PRM()
             prm.set(**prm_dict)
             prm.orbit_df = orbit_df
@@ -55,7 +59,7 @@ class S1_align(S1_gmtsar):
     def align_rep(self, burst_rep: str, burst_ref: str, prm_ref: "PRM",
                   degrees: float = 12.0/3600, debug: bool = False,
                   topo_llt: "np.ndarray | None" = None,
-                  n_jobs: int | None = None) -> tuple:
+                  n_jobs: int | None = None, box: tuple | None = None) -> tuple:
         """
         Process and align secondary burst to reference.
 
@@ -78,15 +82,21 @@ class S1_align(S1_gmtsar):
             Degrees per pixel resolution for the coarse DEM. Default is 12.0/3600.
         debug : bool, optional
             Enable debug mode. Default is False.
+        topo_llt : numpy.ndarray or None, optional
+            Coarse DEM points (lon, lat, z) of the reference burst, to share them between the dates of one reference burst.
+            None (default): they are read from the DEM at the degrees resolution.
         n_jobs : int or None, optional
             Number of parallel workers of the geometry offsets (SAT_llt2rat). None or -1 (default): all cores.
+        box : tuple, optional
+            The reference radar coordinates the output reads (utils_satellite.transform_radar_box()): only their window
+            of the SLC, moved by the alignment offsets, is read. Default is the whole burst.
 
         Returns
         -------
         tuple
             (prm, slc_data, reramp_params) where:
             - prm: PRM object with orbit_df attached, alignment, and Doppler parameters
-            - slc_data: Deramped SLC data as int16 numpy array (no shift, no reramp)
+            - slc_data: Deramped SLC window as complex64 numpy array (no shift, no reramp)
             - reramp_params: dict with parameters for analytical reramp phase computation
 
         Examples
@@ -104,11 +114,8 @@ class S1_align(S1_gmtsar):
         if topo_llt is None:
             topo_llt = self._get_topo_llt(burst_ref, degrees=degrees)
 
-        # Extract PRM, orbit, deramped SLC, and reramp params in one call
-        prm_dict, orbit_df, slc_data, reramp_params = self._make_burst(burst_rep, mode=2)
-        prm_rep = PRM()
-        prm_rep.set(**prm_dict)
-        prm_rep.orbit_df = orbit_df
+        # PRM and orbit; the SLC is read below, when the offsets give its window
+        prm_rep, _ = self._make_burst(burst_rep, mode=0, debug=debug)
 
         # Compute time difference between frames
         t1, prf = prm_rep.get('clock_start', 'PRF')
@@ -140,9 +147,9 @@ class S1_align(S1_gmtsar):
             np.full(len(offset_dat0), 100.0)        # SNR
         ])
 
-        # Get radar coordinates extent
-        rmax = prm_rep.get('num_rng_bins')
-        amax = prm_rep.get('num_lines')
+        # The extent of the reference image: the mask below is applied to the reference coordinates
+        rmax = prm_ref.get('num_rng_bins')
+        amax = prm_ref.get('num_lines')
 
         # Filter to points inside valid radar extent, with a finite offset
         from .utils_satellite import offset_valid_mask
@@ -154,12 +161,16 @@ class S1_align(S1_gmtsar):
         par_tmp[:, 2] += nl
 
         # Apply fitoffset parameters (bilinear offset model stored in PRM)
-        prm_rep.set(PRM.fitoffset(3, 3, par_tmp))
+        offsets = PRM.fitoffset(3, 3, par_tmp)
+        prm_rep.set(offsets)
 
         # Recompute Doppler with earth_radius
         prm_rep.calc_dop_orb(earth_radius, inplace=True, debug=debug)
 
         # the idle joblib workers of the SAT_llt2rat calls keep their memory: stop them
         release_workers()
+
+        # the deramped SLC window of the output and its reramp parameters
+        _, _, slc_data, reramp_params = self._make_burst(burst_rep, mode=2, box=box, offsets=offsets)
 
         return prm_rep, slc_data, reramp_params

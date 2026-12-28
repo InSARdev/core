@@ -12,22 +12,108 @@ The existing files that the downloaders and the preprocessors read, reuse or ski
 
 Such a file is written under a temporary name and renamed when it is complete, so an empty one is never a write in
 progress: a disk failure (a power loss, a full disk) or an older version left it, and it raises. Temporary files
-(*.tmp) are never read: a stale one, from an interrupted write or from a file manager or backup tool, is ignored
-and overwritten.
+(*.tmp) are never read: a stale one, from an interrupted write or from a file manager or backup tool, is ignored.
+Every writer has a temporary file of its own (temporary_name), so that two processes that write the same file never mix
+their bytes: each renames a complete file.
 """
 import contextlib
+import functools
 import os
+import re
+import secrets
 import stat
+import time
+
+# the end of a temporary_name: the process that writes the file and a random token
+_WRITER = re.compile(r'\.(\d+)-[0-9a-f]{8}\.tmp$')
 
 
 class EmptyFileError(OSError):
     """An existing file that must hold data is empty."""
 
 
+def writer(name):
+    """
+    The process that writes a temporary file, from the name temporary_name gave it.
+
+    Parameters
+    ----------
+    name : str
+        The file name, or its path.
+
+    Returns
+    -------
+    int or None
+        The process ID; None for any other file.
+
+    Examples
+    --------
+    >>> writer('scene.nc.4242-0a1b2c3d.tmp')
+    4242
+    >>> writer('scene.nc.tmp') is None
+    True
+    """
+    found = _WRITER.search(name)
+    return int(found[1]) if found else None
+
+
+@functools.lru_cache(maxsize=None)
+def _remove_stale(folder):
+    """
+    Remove the temporary files (temporary_name) in a folder whose process has ended and that were not modified for an
+    hour: a process that is killed cannot remove its own. The process ID tells nothing about a process on another host or
+    in another container that shares the folder, and the time does: a file that is being written is modified all the time.
+    Done once per folder and process, as a folder may hold very many files.
+
+    Parameters
+    ----------
+    folder : str
+        The absolute path of the folder.
+
+    Examples
+    --------
+    >>> _remove_stale(os.path.abspath('data'))
+    """
+    import psutil
+    for name in os.listdir(folder):
+        pid = writer(name)
+        if pid is not None and not psutil.pid_exists(pid):
+            path = os.path.join(folder, name)
+            # another process may remove it at the same time
+            with contextlib.suppress(FileNotFoundError):
+                if time.time() - os.path.getmtime(path) > 3600:
+                    os.remove(path)
+
+
+def temporary_name(path):
+    """
+    A temporary name for one write of `path`, in its folder, which must exist: '<path>.<process>-<random token>.tmp'. No
+    other writer of the same file, in this process or in another, gets the same name. The old temporary files that ended
+    processes left in the folder are removed (_remove_stale).
+
+    Parameters
+    ----------
+    path : str
+        The file to write.
+
+    Returns
+    -------
+    str
+        The path of the temporary file, not created.
+
+    Examples
+    --------
+    >>> tmp = temporary_name('data/scene.nc')
+    """
+    _remove_stale(os.path.dirname(os.path.abspath(path)))
+    return f'{path}.{os.getpid()}-{secrets.token_hex(4)}.tmp'
+
+
 def write_atomic(path, write):
     """
-    Write `path` through the temporary file `path`.tmp, renamed to `path` when complete, so that an interrupted
-    write leaves no file that passes as data; the temporary file is removed when the write fails.
+    Write `path` through a temporary file of this call (temporary_name), renamed to `path` when complete, so that an
+    interrupted write leaves no file that passes as data; the temporary file is removed when the write fails. When two
+    processes write the same file, each renames its own complete file and the last one stays.
 
     Parameters
     ----------
@@ -35,8 +121,12 @@ def write_atomic(path, write):
         The file.
     write : callable
         write(tmp) writes the whole content to the temporary file tmp.
+
+    Examples
+    --------
+    >>> write_atomic('data/scene.nc', lambda tmp: shutil.copyfile('scene.nc', tmp))
     """
-    tmp = path + '.tmp'
+    tmp = temporary_name(path)
     try:
         write(tmp)
         os.replace(tmp, path)

@@ -15,7 +15,7 @@ Copernicus Data Space Ecosystem, with API compatible with the ASF module.
 """
 from .progressbar_joblib import progressbar_joblib
 from .utils_S1 import path_number, S1_PLATFORMS, platform_names
-from .HTTP import send
+from .HTTP import _NetrcFreeSession, http_get, http_post, send
 import requests
 
 # CDSE authentication constants
@@ -28,15 +28,105 @@ _CDSE_PAGE_SIZE = 1000
 # Cloudflare Worker cache proxy for CDSE bursts
 _CDSE_CACHE_PROXY = 'https://s1-cache-cdse.insar.dev'
 
+# the access token this process keeps for each CDSE username: (token, the time.time() of its end)
+_CDSE_TOKENS = {}
+# seconds before its end a token is replaced: the time the request it is sent with may take to be answered
+_CDSE_TOKEN_MARGIN = 30
 
-def _cdse_pages(params):
-    """Follow the @odata.nextLink pages of one catalogue query: the bursts read and the catalogue count of its matches."""
+
+def _cdse_json(name, method, url, retries=30, timeout_second=3, **kwargs):
+    """The parsed JSON answer of one request to the CDSE catalogue or its login, repeated after a temporary failure.
+
+    Parameters
+    ----------
+    name : str
+        What is requested, for the printed lines.
+    method : callable
+        The request function, http_get or http_post.
+    url : str
+        The URL.
+    retries : int, optional
+        Number of attempts, the first one included; 0 makes one attempt (HTTP.attempts). A failure that a retry
+        cannot change (HTTP.final) raises at its first attempt. Default 30.
+    timeout_second : int, optional
+        Seconds to wait between attempts. Default 3.
+    **kwargs
+        The arguments of the request function. They are never printed.
+
+    Returns
+    -------
+    dict
+        The parsed answer.
+
+    Examples
+    --------
+    >>> _cdse_json('catalog search', http_get, _CDSE_CATALOGUE_URL, params={'$top': 1}, timeout=(30, 300))
+    """
+    import time
+    from .HTTP import final, attempts
+    n = attempts(retries)
+    for attempt in range(n):
+        try:
+            return send(method, url, **kwargs).json()
+        except Exception as e:
+            stop = final(e)
+            if stop:
+                print(f'CDSE {name} attempt {attempt+1} failed (not retried): {e}')
+            if stop or attempt + 1 == n:
+                raise
+            print(f'CDSE {name} attempt {attempt+1} failed: {e}, retrying in {timeout_second}s...')
+            time.sleep(timeout_second)
+
+
+def _cdse_token(username, password, refused=None, retries=30, timeout_second=3):
+    """The access token of a CDSE account: the one this process keeps, or a new one when it keeps none, when the kept
+    one is near its end (expires_in of the login's answer) or when it is the refused one.
+
+    Parameters
+    ----------
+    username : str
+        CDSE username (email).
+    password : str
+        CDSE password.
+    refused : str, optional
+        A token the server refused, which is not returned again.
+    retries : int, optional
+        Attempts of the login, passed to _cdse_json. Default 30.
+    timeout_second : int, optional
+        Seconds between the attempts, passed to _cdse_json. Default 3.
+
+    Returns
+    -------
+    tuple
+        (token, new): new is True for the token of a login made by this call.
+
+    Examples
+    --------
+    >>> token, new = _cdse_token('user@email.com', 'password')
+    """
+    import time
+    token, end = _CDSE_TOKENS.get(username, (None, 0))
+    if token is not None and token != refused and time.time() < end - _CDSE_TOKEN_MARGIN:
+        return token, False
+    # the token's life is counted from the request, before the server starts it
+    start = time.time()
+    # (connect, read) timeouts, as the other toolkit requests (HTTP.fetch, the Earthdata token POST of ASF)
+    data = _cdse_json('login', http_post, _CDSE_TOKEN_URL, retries, timeout_second,
+                      data={'client_id': _CDSE_CLIENT_ID, 'username': username, 'password': password,
+                            'grant_type': 'password'},
+                      timeout=(10, 300))
+    _CDSE_TOKENS[username] = data['access_token'], start + data['expires_in']
+    return data['access_token'], True
+
+
+def _cdse_pages(params, retries=30, timeout_second=3):
+    """Follow the @odata.nextLink pages of one catalogue query, each page with its own attempts (_cdse_json): the bursts
+    read and the catalogue count of its matches."""
     values, url, first, count = [], _CDSE_CATALOGUE_URL, True, None
     while url is not None:
         # the next link carries its own query, so pass params for the first request only
-        response = send(requests.get, url, params=dict(params, **{'$count': 'true'}) if first else None,
-                        timeout=(30, 300))
-        data = response.json()
+        data = _cdse_json('catalog search', http_get, url, retries, timeout_second,
+                          params=dict(params, **{'$count': 'true'}) if first else None, timeout=(30, 300))
         if first:
             count, first = data.get('@odata.count'), False
         values += data.get('value', [])
@@ -44,7 +134,7 @@ def _cdse_pages(params):
     return values, count
 
 
-def _cdse_query(params):
+def _cdse_query(params, retries=30, timeout_second=3):
     """Query the CDSE catalogue and return all matching bursts.
 
     The catalogue never returns more than _CDSE_PAGE_SIZE bursts per request and reports the
@@ -58,6 +148,10 @@ def _cdse_query(params):
     ----------
     params : dict
         OData parameters, e.g. {'$filter': '...', '$top': 1000}.
+    retries : int, optional
+        Attempts of each page request, passed to _cdse_json. Default 30.
+    timeout_second : int, optional
+        Seconds between the attempts, passed to _cdse_json. Default 3.
 
     Returns
     -------
@@ -66,7 +160,7 @@ def _cdse_query(params):
     """
     values, ids, query, total = [], set(), params, None
     while True:
-        more, count = _cdse_pages(query)
+        more, count = _cdse_pages(query, retries, timeout_second)
         # the bursts the first query matches, which the continuations have to read in all
         total = count if total is None else total
         new = [v for v in more if v['Id'] not in ids]
@@ -87,55 +181,6 @@ def _cdse_query(params):
         # the bursts at and before the last start time read, which are read again and dropped
         after = f"ContentDate/Start le {more[-1]['ContentDate']['Start']}"
         query = dict(params, **{'$filter': f"({params['$filter']}) and {after}" if params.get('$filter') else after})
-
-
-class _CDSESession(requests.Session):
-    """Authenticated session for CDSE downloads.
-
-    Handles OAuth2 authentication to Copernicus Data Space Ecosystem.
-    """
-
-    def __init__(self):
-        super().__init__()
-        self._authenticated = False
-        self._token = None
-
-    def auth_with_creds(self, username, password):
-        """Authenticate with CDSE credentials.
-
-        Parameters
-        ----------
-        username : str
-            CDSE username (email).
-        password : str
-            CDSE password.
-
-        Returns
-        -------
-        _CDSESession
-            Self, for method chaining.
-        """
-        # (connect, read) timeouts, as the other toolkit requests (HTTP.fetch, the Earthdata token POST of ASF)
-        response = send(
-            self.post,
-            _CDSE_TOKEN_URL,
-            data={
-                "client_id": _CDSE_CLIENT_ID,
-                "username": username,
-                "password": password,
-                "grant_type": "password",
-            },
-            timeout=(10, 300),
-        )
-
-        self._token = response.json()["access_token"]
-        self.headers["Authorization"] = f"Bearer {self._token}"
-        self._authenticated = True
-        return self
-
-    def refresh_token(self, username, password):
-        """Refresh the access token."""
-        return self.auth_with_creds(username, password)
 
 
 def _cdse_search(start=None, end=None, flightDirection=None, intersectsWith=None,
@@ -415,26 +460,12 @@ class CDSE(progressbar_joblib):
         """
         self.username = username
         self.password = password
-        self._session = None
-        self._token_time = None
         if username is None:
             print("NOTE: Using insar.dev Cache API. Free for non-commercial use; license required for funded academic, institutional, or professional use.")
 
     def _get_session(self):
-        """Get authenticated session for CDSE downloads."""
-        import time
-
-        if self.username is None:
-            # Cache proxy handles auth
-            return requests.Session()
-
-        # Check if we need to refresh token (tokens expire after ~10 minutes)
-        if self._session is None or self._token_time is None or \
-           (time.time() - self._token_time) > 540:  # 9 minutes
-            self._session = _CDSESession().auth_with_creds(self.username, self.password)
-            self._token_time = time.time()
-
-        return self._session
+        """The session of the cache proxy requests: no login, the proxy has its own."""
+        return _NetrcFreeSession()
 
     def _get_burst_url(self, burst_uuid):
         """Get download URL for burst, using cache proxy if no credentials."""
@@ -546,13 +577,17 @@ class CDSE(progressbar_joblib):
         return gdf
 
     @staticmethod
-    def search_by_burst_id(burst_ids):
+    def search_by_burst_id(burst_ids, retries=30, timeout_second=3):
         """Search CDSE catalog by ASF-format burst IDs.
 
         Parameters
         ----------
         burst_ids : str or list
             ASF-format burst ID(s).
+        retries : int, optional
+            Attempts of each catalog page request (HTTP.attempts). Default 30.
+        timeout_second : int, optional
+            Seconds between the attempts. Default 3.
 
         Returns
         -------
@@ -600,7 +635,7 @@ class CDSE(progressbar_joblib):
             '$filter': ' and '.join(filters),
         }
 
-        cdse_results = _cdse_query(params)
+        cdse_results = _cdse_query(params, retries, timeout_second)
 
         # Filter to exact matches (swath, date, polarization)
         results = []
@@ -638,6 +673,10 @@ class CDSE(progressbar_joblib):
         (utils_S1.processing_record) is the last element of the annotation, as ASF.download stores it; an archive
         without one gives no record.
 
+        With an account every job signs in on its own, keeps its token for its next bursts and signs in again when the
+        token is near its end or is refused; a token refused straight after its login fails the burst. An account that
+        CDSE refuses raises before the first burst is requested.
+
         Parameters
         ----------
         basedir : str
@@ -647,7 +686,8 @@ class CDSE(progressbar_joblib):
         polarization : str or list, optional
             Polarization(s) to download. An empty list raises a ValueError.
         session : requests.Session, optional
-            Authenticated session.
+            Authenticated session. Without an account its requests go to the cache proxy: a session that sends a user name
+            and password raises a ValueError before any request (HTTP.refuse_password); one with a token passes.
         n_jobs : int, optional
             Parallel download jobs, at most two per CPU this process may use (a larger number is capped, with a
             note). Negative values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises ValueError.
@@ -658,8 +698,9 @@ class CDSE(progressbar_joblib):
             Skip already downloaded (default True). With skip_exist=False every requested burst is downloaded again
             and all its files are written again, its annotation with the newest published orbit.
         retries : int, optional
-            Attempts of each burst, the first one included; 0 makes one attempt, as 1 does (HTTP.attempts). A
-            failure that a retry cannot change (HTTP.final, such as HTTP 404) is not retried. Default 30.
+            Attempts of each burst, catalog page and login, the first one included; 0 makes one attempt, as 1 does
+            (HTTP.attempts). A failure that a retry cannot change (HTTP.final, such as HTTP 404) is not retried.
+            Default 30.
         timeout_second : int, optional
             Seconds between retries (default 3).
         min_rate : str or float, optional
@@ -685,11 +726,14 @@ class CDSE(progressbar_joblib):
         import time
         from .utils_files import EmptyFileError
         from .utils_S1 import polarizations
-        from .HTTP import final, attempts
+        from .HTTP import final, attempts, refuse_password
 
         # a negative retries and an empty polarization list raise before any file is checked or downloaded
         attempts(retries)
         pols = polarizations(polarization)
+        # no user name and password to the cache proxy (without an account every request goes there)
+        if session is not None and self.username is None:
+            refuse_password(session)
 
         # Normalize bursts to list
         if isinstance(bursts, str):
@@ -735,7 +779,7 @@ class CDSE(progressbar_joblib):
 
         # Search for burst UUIDs
         print(f"Searching CDSE catalog for {len(bursts_missed)} bursts...")
-        results = self.search_by_burst_id(bursts_missed)
+        results = self.search_by_burst_id(bursts_missed, retries=retries, timeout_second=timeout_second)
 
         if len(results) != len(bursts_missed):
             print(f"Warning: Found {len(results)} of {len(bursts_missed)} bursts in CDSE")
@@ -791,13 +835,16 @@ class CDSE(progressbar_joblib):
         no_orbit = [requested_name(result) for result, orbit in zip(results, orbits) if orbit is None]
         tasks = [(result, orbit) for result, orbit in zip(results, orbits) if orbit is not None]
 
+        # the account of a direct download without a session of the caller: an argument of the jobs, whose processes
+        # sign in on their own. The login here raises for an account that CDSE refuses, before any burst is requested
+        credentials = None
+        if self.username is not None and session is None:
+            credentials = self.username, self.password
+            _cdse_token(*credentials, retries=retries, timeout_second=timeout_second)
         session = session or self._get_session()
-        use_post = self.username is not None  # CDSE requires POST for authenticated downloads
         get_burst_url = self._get_burst_url  # Capture method for closure
-        # Extract token for pickling (session headers don't survive loky serialization)
-        auth_token = getattr(session, '_token', None) if use_post else None
 
-        def download_burst(result, orbit):
+        def download_burst(result, orbit, credentials):
             """Download and extract single burst with full ASF-compatible XML filtering."""
             import requests
             import xmltodict
@@ -808,7 +855,7 @@ class CDSE(progressbar_joblib):
             from .utils_S1 import measurement_path, slc_shape, write_slc, burst_xmls, PAIRS_TIFF_OFFSET
             from .utils_S1 import processing_record
             from .utils_files import exists, write_file
-            from .HTTP import send, http_error, NotFound, read_body
+            from .HTTP import send, session_get, http_error, NotFound, read_body
 
             props = result.geojson()['properties']
             burst = props['fileID']
@@ -856,26 +903,37 @@ class CDSE(progressbar_joblib):
             # Download burst zip
             url = get_burst_url(cdse_uuid)
 
-            if use_post and auth_token:
-                # Direct CDSE download with manual redirect handling
+            if credentials is not None:
+                # Direct CDSE download, by POST as CDSE requires it, with manual redirect handling
                 # (auth header is lost when following redirect to different domain)
-                headers = {'Authorization': f'Bearer {auth_token}'}
+                def request(token):
+                    headers = {'Authorization': f'Bearer {token}'}
 
-                # Initial request
-                response = send(requests.post, url, headers=headers, allow_redirects=False, timeout=30,
-                                stream=True, check=False)
+                    # Initial request
+                    response = send(http_post, url, headers=headers, allow_redirects=False, timeout=30,
+                                    stream=True, check=False)
 
-                # Handle redirect (CDSE redirects to bursts.dataspace.copernicus.eu)
-                if 300 <= response.status_code < 400:
-                    redirect_url = response.headers.get('Location')
-                    if redirect_url:
-                        response.close()
-                        # Follow redirect with auth header, allow further redirects
-                        response = send(requests.post, redirect_url, what=url, headers=headers,
-                                        timeout=(10, 300), allow_redirects=True, stream=True, check=False)
+                    # Handle redirect (CDSE redirects to bursts.dataspace.copernicus.eu)
+                    if 300 <= response.status_code < 400:
+                        redirect_url = response.headers.get('Location')
+                        if redirect_url:
+                            response.close()
+                            # Follow redirect with auth header, allow further redirects
+                            response = send(http_post, redirect_url, what=url, headers=headers,
+                                            timeout=(10, 300), allow_redirects=True, stream=True, check=False)
+                    return response
+
+                # a login makes one attempt here: a failed one fails this attempt of the burst, which is repeated
+                token, new = _cdse_token(*credentials, retries=1)
+                response = request(token)
+                if response.status_code == 401 and not new:
+                    # the kept token is refused before its end: once more with a new one, whose refusal is final
+                    response.close()
+                    token, new = _cdse_token(*credentials, refused=token, retries=1)
+                    response = request(token)
             else:
                 # Cache proxy - simple GET
-                response = send(session.get, url, timeout=(10, 300), stream=True, check=False)
+                response = send(session_get(session), url, timeout=(10, 300), stream=True, check=False)
 
             with response:
                 if response.status_code != 200:
@@ -1052,14 +1110,14 @@ class CDSE(progressbar_joblib):
 
             return cache_status  # Return cache status (HIT/MISS/etc)
 
-        def download_burst_with_retry(result, orbit, retries, timeout_second):
+        def download_burst_with_retry(result, orbit, credentials, retries, timeout_second):
             # retries=0 makes one attempt (HTTP.attempts); a failure that a retry cannot change (HTTP.final) ends the
             # attempts of the burst at once
             burst_id = result.geojson()['properties']['fileID']
             n = attempts(retries)
             for retry in range(n):
                 try:
-                    return download_burst(result, orbit)  # Returns cache_status or True (for existing)
+                    return download_burst(result, orbit, credentials)  # Returns cache_status or True (for existing)
                 except EmptyFileError:
                     raise
                 except Exception as e:
@@ -1080,7 +1138,7 @@ class CDSE(progressbar_joblib):
             hits, misses = 0, 0
             pbar = tqdm(tasks, desc='Downloading CDSE SLC'.ljust(25))
             for result, orbit in pbar:
-                status = download_burst_with_retry(result, orbit, retries, timeout_second)
+                status = download_burst_with_retry(result, orbit, credentials, retries, timeout_second)
                 statuses.append(status)
                 # Update HIT/MISS counts
                 if status == 'HIT':
@@ -1093,7 +1151,7 @@ class CDSE(progressbar_joblib):
             # Parallel download with joblib
             with self.progressbar_joblib(tqdm(desc='Downloading CDSE SLC'.ljust(25), total=len(tasks))) as progress_bar:
                 statuses = joblib.Parallel(n_jobs=n_jobs, backend=joblib_backend)(
-                    joblib.delayed(download_burst_with_retry)(result, orbit, retries, timeout_second)
+                    joblib.delayed(download_burst_with_retry)(result, orbit, credentials, retries, timeout_second)
                     for result, orbit in tasks
                 )
 

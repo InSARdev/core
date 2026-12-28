@@ -376,6 +376,78 @@ class OpenedModel:
         cols = x0[:, None, None] + np.arange(tx)[None, None, :]
         self._xy = (self.x[rows, cols], self.y[rows, cols])
 
+    def check_tiles(self, times, tiles, areas=None):
+        """Check that the tiles a caller reads hold the model nodes its dates need at their epochs (ERA5, VMF3). The tables of a tile
+        without an epoch are NaN, and only the caller knows where its dates have data: two tracks in one folder have different
+        epochs, so a tile without an epoch is an error only when no other tile holds a corner node of a lattice cell inside the
+        area of the date. The downloads take the tiles of each date from its own footprint, so the area is that footprint inside the
+        area of the call. A node that no tile holds at any epoch lies outside the folder's area and is not an epoch's gap.
+
+        Parameters
+        ----------
+        times : list of str or pandas.Timestamp - The caller's dates, among the opened times, UTC.
+        tiles : list of int - The tiles the caller reads for them, indices of the tile dimension.
+        areas : list of shapely geometry, optional - The area of each date, longitude and latitude in degrees, in any whole turn
+            and continuous (utils_grid.footprint_window). A cell that only touches it is not needed; an empty area needs none.
+            None: the areas are not known, and a date is refused only when none of the tiles holds its epochs.
+
+        Raises
+        ------
+        ValueError: Naming the tile that holds most of the missing nodes and the first epoch it does not hold.
+
+        Examples
+        --------
+        >>> opened.check_tiles(['2016-05-11 08:30'], [0, 1], [shapely.box(10.2, 40.2, 10.8, 40.8)])
+        """
+        import shapely
+        from .utils_epochs import SOURCES, tile_name
+
+        def refuse(tile, epoch):
+            """Raise the error of a tile without an epoch.
+
+            >>> refuse(0, np.datetime64('2016-05-11T09:00'))
+            """
+            name = tile_name(float(lon[x0[tile]]), float(lat[y0[tile]]), SOURCES[self.name]['offset'])
+            raise ValueError(f'ERROR: the {self.name} tile {name} has no epoch {pd.Timestamp(epoch):%Y-%m-%d %H:%M}')
+
+        tiles = np.asarray(tiles, dtype=np.int64)
+        lat, lon, y0, x0 = _node_grid(self.terms)
+        dlat, dlon = lat[1] - lat[0], lon[1] - lon[0]
+        ty, tx = self.terms.sizes['ty'], self.terms.sizes['tx']
+        missing = self.terms['missing'].values[self.times.get_indexer(pd.DatetimeIndex(times))][:, tiles]
+        if areas is None:
+            for gaps in missing:
+                if gaps.size and not np.isnat(gaps).any():
+                    refuse(tiles[0], gaps[0])
+            return
+        checked = set()
+        for gaps, area in zip(missing, areas):
+            lacks = ~np.isnat(gaps)
+            # the dates of one track share their pattern of tiles, often their area too: each pair once
+            key = (lacks.tobytes(), area.wkb)
+            if not lacks.any() or area.is_empty or key in checked:
+                continue
+            checked.add(key)
+            west, south, east, north = area.bounds
+            row, col = np.meshgrid(np.arange(np.floor((south - lat[0]) / dlat), np.ceil((north - lat[0]) / dlat), dtype=np.int64),
+                                   np.arange(np.floor((west - lon[0]) / dlon), np.ceil((east - lon[0]) / dlon), dtype=np.int64),
+                                   indexing='ij')
+            row, col = row.ravel(), col.ravel()
+            cells = shapely.box(lon[0] + col * dlon, lat[0] + row * dlat, lon[0] + (col + 1) * dlon, lat[0] + (row + 1) * dlat)
+            # the cells whose interior meets the interior of a part of the area, then their corner nodes
+            inside = shapely.relate_pattern(shapely.get_parts(area)[:, None], cells, 'T********').any(axis=0)
+            nodes = np.unique([(i + a, j + b) for i, j in zip(row[inside], col[inside]) for a in (0, 1) for b in (0, 1)], axis=0)
+            if not nodes.size:
+                continue
+            # the nodes that each tile holds, (tile, node); a column past an end of the lattice is its node a whole turn away
+            up = nodes[:, 0] - y0[tiles, None]
+            right = (nodes[:, 1] - x0[tiles, None]) % int(round(360.0 / dlon))
+            holds = (up >= 0) & (up < ty) & (right < tx)
+            gap = holds[lacks].any(axis=0) & ~holds[~lacks].any(axis=0)
+            if gap.any():
+                t = int(np.argmax((holds & gap).sum(axis=1)))
+                refuse(tiles[t], gaps[t])
+
     def phase(self):
         """The tables of every opened date as one lazy xarray.Dataset; this call reads and computes nothing.
 

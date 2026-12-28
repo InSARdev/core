@@ -594,7 +594,9 @@ def bbox_extent(orbit, image, sampling_rate, bbox, heights=(-500.0, 9000.0), cli
 def tie_lonlat(header, line):
     """
     The longitudes and latitudes of the GEOLOCATION GRID tie points at a line: linear in the line between the tie lines
-    (the first and the last line of every record), held at the first or last tie line beyond them.
+    (the first and the last line of every record), held at the first or last tie line beyond them. The product's longitudes
+    are in -180..180; they are moved by whole turns to within 180 degrees of the first tie point before the interpolation,
+    so the longitudes of a scene across 180 degrees are continuous and may exceed 180 (or lie below -180).
 
     Parameters
     ----------
@@ -612,10 +614,13 @@ def tie_lonlat(header, line):
     --------
     >>> tie_lonlat(read_header(head), 0)
     """
+    from .utils_grid import unwrap_lon
+
     geo = header['geolocation']
     lines = np.concatenate([geo['line_num'] - 1, geo['line_num'] + geo['num_lines'] - 2]).astype(float)
     order = np.argsort(lines, kind='stable')
     lon = np.concatenate([geo['first_lon'], geo['last_lon']])[order]
+    lon = unwrap_lon(lon, lon[0, 0])
     lat = np.concatenate([geo['first_lat'], geo['last_lat']])[order]
     lines = lines[order]
     return (np.array([np.interp(line, lines, lon[:, k]) for k in range(TIE_POINTS)]),
@@ -739,7 +744,7 @@ def aoi_window(header, bbox, orbit, heights=(-500.0, 9000.0)):
             line_lon, line_lat = tie_lonlat(header, line)
             lon.extend(line_lon)
             lat.extend(line_lat)
-        # the tie-point longitudes (-180..180) in the bbox's frame, continuous over 180
+        # the tie-point longitudes in the bbox's frame, continuous over 180
         lon = unwrap_lon(np.asarray(lon, dtype=float), 0.5 * (bbox[0] + bbox[2]))
         # a longitude every 6 degrees from the west end, and the east end: one in every zone between
         lons = np.r_[np.arange(lon.min(), lon.max(), 6.0), lon.max()]

@@ -210,7 +210,8 @@ class Table:
         Parameters
         ----------
         store : str
-            The path of the store, a folder.
+            The path of the store, a folder. A local store is written beside the old one and replaces it when it is complete;
+            the store of a URL has no rename and is replaced at the start.
         storage_options : dict, optional
             Storage options of a cloud store.
         debug : bool, optional
@@ -225,8 +226,8 @@ class Table:
 
         Examples
         --------
-        >>> table = table.snapshot('fit3d_table')
-        >>> table = Stack().snapshot('fit3d_table')
+        >>> table = table.snapshot('fit1d_table')
+        >>> table = Stack().snapshot('fit1d_table')
         """
         import os
         from . import utils_io
@@ -247,8 +248,8 @@ class Table:
             attrs = utils_io._table_attrs(len(parts), divisions, footprints)
             attrs[utils_io._GEOMETRY_ATTR] = self._geometry
             attrs[utils_io._UNITS_ATTR] = self._units
-            utils_io._save_table_root(store, attrs)
-            utils_io._save_table(parts, meta, store, storage_options)
+            with utils_io._replaced_store(store) as path:
+                utils_io._save_table(parts, meta, attrs, path, storage_options)
         return utils_io.open(store=store, storage_options=storage_options, n_jobs=-1, debug=debug)
 
     @staticmethod
@@ -310,8 +311,14 @@ class Table:
         return np.isfinite(velocity)
 
     @staticmethod
+    def _measured(mask, level):
+        """The solved pixels of a block (`mask`) that have a series of their own: levels 0 and 1. A pixel of level 2 holds the
+        rate of the solved pixel it resembles, for the coverage of a map."""
+        return mask & (level < 2)
+
+    @staticmethod
     def _pick(block, mask):
-        """The series of the solved pixels of one block of the stack, (dates of the block, pixels) in row-major order."""
+        """The series of the pixels of `mask` of one block of the stack, (dates of the block, pixels) in row-major order."""
         return block[:, mask]
 
     @staticmethod
@@ -355,11 +362,45 @@ class Table:
         return out
 
     @staticmethod
+    def _rmse(values, frame):
+        """The scatter of every series of `values` (dates, pixels) around its own line and annual, float32 in their units:
+        sqrt(sum of the squared residuals / (dates - 1)). Around a least-squares fit of a constant, a rate and an annual, the
+        same for every pixel: the acceleration, a step and all the noise of the pixel stay in it. The dates are those the series
+        has; NaN for 4 of them or fewer (the fit is exact). `frame` as in `_series`.
+
+        >>> dt = np.arange(8) / 8
+        >>> f = dict(dt=dt, car=np.exp(2j * np.pi * dt))
+        >>> v = 3 * dt + np.cos(2 * np.pi * dt) + 0.1 * np.array([1, -1, 1, -1, 1, -1, 1, -1])
+        >>> Table._rmse(np.stack([v, v * np.nan], 1), f).round(3).tolist()
+        [0.099, nan]
+        >>> Table._rmse(np.stack([np.where(dt == 0.5, np.nan, 3 * dt)], 1), f).round(3).tolist()
+        [0.0]
+        """
+        dt, car = np.asarray(frame['dt'], np.float64), np.asarray(frame['car'])
+        basis = np.stack([np.ones_like(dt), dt, car.real, car.imag], axis=1)
+        out = np.full(values.shape[1], np.nan, np.float32)
+        step = max(1, int(_DATES_MB * 1024 * 1024 // (8 * len(dt))))
+        for c0 in range(0, values.shape[1], step):
+            v = values[:, c0:c0 + step].astype(np.float64)
+            held = np.isfinite(v)
+            # the pixels of a chunk have the same dates but for rare gaps: one fit for each pattern of dates
+            patterns, which = np.unique(np.packbits(held, axis=0), axis=1, return_inverse=True)
+            for k in range(patterns.shape[1]):
+                at = np.flatnonzero(which.ravel() == k)
+                on = held[:, at[0]]
+                if on.sum() > 4:
+                    r = v[np.ix_(on, at)]
+                    r -= basis[on] @ (np.linalg.pinv(basis[on]) @ r)
+                    out[c0 + at] = np.sqrt((r * r).sum(axis=0) / (on.sum() - 1))
+        return out
+
+    @staticmethod
     def _part(i, key, y, x, crs, mask, planes, dates=None, frame=None, picks=None):
         """Partition `i` of the table: the solved pixels (`mask`) of one chunk of burst `key`, one row each in row-major order,
         as `_meta` describes it, with its row index. `y`, `x` are the chunk's coordinate values, `planes` the model's blocks
         of the chunk ({name: (y, x)}), and for the date columns `dates` their names, `frame` the stack's dates and `picks`
-        the pixels' series (`_series`).
+        the series of the pixels of `_measured` (`_series`): the dates of the others are NaN. With the dates `rmse` is the
+        scatter of the row's own series (`_rmse`) in place of the model's.
 
         >>> pl = dict(velocity=np.array([[1., np.nan], [3., 4.]], np.float32), seasonal=np.array([[3 - 4j, 0], [-2j, 1 - 1e-12j]], np.complex64))
         >>> t = Table._part(2, 'A', np.array([10., 9.]), np.array([5., 6.]), 'EPSG:32633', np.isfinite(pl['velocity']), pl)
@@ -382,7 +423,11 @@ class Table:
             phase[phase == np.float32(2.0 * np.pi)] = 0.0  # an angle just below zero rounds up to float32(2 pi): the same angle as 0, kept inside [0, 2 pi)
             cols.update(seasonal_amplitude=np.abs(sea).astype(np.float32), seasonal_phase=phase)
         if dates is not None:
-            values = Table._series(picks, planes, frame)
+            own = planes['level'] < 2 if 'level' in planes else np.ones(n, bool)
+            values = np.full((len(dates), n), np.nan, np.float32)
+            values[:, own] = Table._series(picks, {name: plane[own] for name, plane in planes.items()}, frame)
+            if 'rmse' in cols:
+                cols['rmse'] = Table._rmse(values, frame)
             cols.update({name: values[d] for d, name in enumerate(dates)})
         part = gpd.GeoDataFrame(pd.DataFrame(cols), geometry=gpd.points_from_xy(px, py), crs=crs)
         # the index is unnamed: a named index would be written to a file as a column
@@ -395,7 +440,7 @@ class Table:
         import dask.array as da
         import geopandas as gpd
         from shapely.geometry import box
-        from . import utils_fit1d
+        from . import utils_calendar, utils_fit1d
         from .BatchComplex import BatchComplex
         from .BatchCore import BatchCore
 
@@ -403,7 +448,7 @@ class Table:
         geometry = Table._stack_geometry(stack, keys)
         data = BatchComplex(stack)
         crs = geometry[keys[0]]['crs']
-        solved, pick, part = (dask.delayed(f, pure=True) for f in (Table._solved, Table._pick, Table._part))
+        solved, measured, pick, part = (dask.delayed(f, pure=True) for f in (Table._solved, Table._measured, Table._pick, Table._part))
         parts, boxes, meta = [], [], None
         for key in keys:
             mds, ds = model[key], data[key]
@@ -421,7 +466,7 @@ class Table:
             if dates:
                 days = np.asarray(ds['date'].values).astype('datetime64[D]')
                 names_dates = [str(d) for d in days]
-                cal = utils_fit1d.calendar_years(days.astype(np.float64))
+                cal = utils_calendar.calendar_years(days.astype(np.float64))
                 baseline = np.asarray(ds['BPR'].values, dtype=np.float64)
                 frame = dict(dt=cal - cal[0], car=np.exp(2j * np.pi * cal),
                              e2p=utils_fit1d.elevation_to_phase(baseline, geometry[key]['values']['radar_wavelength'], geometry[key]['centre']))
@@ -443,7 +488,10 @@ class Table:
             for a, (ya, yb) in enumerate(zip(y1 - chunks[0], y1)):
                 for b, (xa, xb) in enumerate(zip(x1 - chunks[1], x1)):
                     mask = solved(planes['velocity'][a, b])
-                    picks = [pick(blocks[d, a, b], mask) for d in range(blocks.shape[0])] if dates else None
+                    picks = None
+                    if dates:
+                        own = measured(mask, planes['level'][a, b]) if 'level' in planes else mask
+                        picks = [pick(blocks[d, a, b], own) for d in range(blocks.shape[0])]
                     parts.append(part(len(parts), key, yv[ya:yb], xv[xa:xb], crs, mask, {name: planes[name][a, b] for name in names},
                                       names_dates, frame, picks))
                     # the rectangle that covers every pixel of the chunk: each row's point lies inside it

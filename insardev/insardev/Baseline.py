@@ -53,7 +53,7 @@ class Baseline(pd.DataFrame):
         - rep_baseline: Perpendicular baseline at repeat date (meters)
         - pair: String representation of the pair
         - baseline: Baseline difference (rep_baseline - ref_baseline)
-        - duration: Temporal separation in days
+        - duration: Temporal separation rep - ref in days, negative for an inverted pair
         - for a stack whose dates all carry them (Envisat, ERS): ref_doppler, rep_doppler, doppler (rep - ref, Hz) and
           ref_doppler_bandwidth, rep_doppler_bandwidth, doppler_bandwidth (rep - ref, Hz); filter() keeps them
 
@@ -261,14 +261,16 @@ class Baseline(pd.DataFrame):
             ax.set_title(caption)
             return ax
 
-        max_duration = self['duration'].max()
+        # an inverted pair (rep before ref) has a negative duration: the bins are of its length
+        duration = self['duration'].abs()
+        max_duration = duration.max()
         bins = np.arange(interval_days / 2, max_duration + interval_days, interval_days)
         bin_midpoints = (bins[:-1] + bins[1:]) / 2
 
         if column is not None and column in self.columns and ascending is None:
             # Calculate histogram with average column values
-            counts, edges = np.histogram(self['duration'], bins=bins)
-            sums, _ = np.histogram(self['duration'], bins=bins, weights=self[column])
+            counts, edges = np.histogram(duration, bins=bins)
+            sums, _ = np.histogram(duration, bins=bins, weights=self[column])
             averages = sums / np.where(counts > 0, counts, 1)
             averages = np.where(counts > 0, averages, np.nan)
 
@@ -295,7 +297,7 @@ class Baseline(pd.DataFrame):
             colormap = plt.colormaps[cmap]
 
             for i in range(len(bins) - 1):
-                bin_data = self[(self['duration'] >= bins[i]) & (self['duration'] < bins[i + 1])]
+                bin_data = self[(duration >= bins[i]) & (duration < bins[i + 1])]
                 bin_data = bin_data.sort_values(by=column, ascending=ascending)
 
                 bottom = 0
@@ -308,7 +310,7 @@ class Baseline(pd.DataFrame):
             plt.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=colormap), ax=ax, label=f'{column} value')
         else:
             # Simple histogram
-            ax.hist(self['duration'], bins=bins, color='skyblue', edgecolor='black', align='mid', zorder=3)
+            ax.hist(duration, bins=bins, color='skyblue', edgecolor='black', align='mid', zorder=3)
 
         ax.set_xlabel('Duration [days]')
         ax.set_ylabel('Number of Interferograms')
@@ -359,7 +361,7 @@ class Baseline(pd.DataFrame):
         df = self.copy()
 
         if days is not None:
-            df = df[df['duration'] <= days]
+            df = df[np.abs(df['duration']) <= days]
 
         if meters is not None:
             df = df[np.abs(df['baseline']) <= meters]

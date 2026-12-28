@@ -280,7 +280,8 @@ def write_vrt(vrt_path, tile_paths, crs=None, frame=None):
         if abs(t['dlon'] - a) > 1e-9 * a or abs(t['dlat'] - e) > 1e-9 * e:
             raise ValueError(f'ERROR: tiles of different pixel sizes cannot be combined: {os.path.basename(t["path"])} '
                              f'has {t["dlat"] * 3600:.3f}" x {t["dlon"] * 3600:.3f}", the first one '
-                             f'{e * 3600:.3f}" x {a * 3600:.3f}"')
+                             f'{e * 3600:.3f}" x {a * 3600:.3f}". Copernicus DEM tiles above 50 degrees of latitude '
+                             f'have coarser longitude spacing than the tiles below; consider using the SRTM DEM instead.')
     x0 = min(t['lon0'] - a / 2 for t in infos)
     y0 = max(t['lat0'] + (t['nlat'] - 0.5) * e for t in infos)
     body = []

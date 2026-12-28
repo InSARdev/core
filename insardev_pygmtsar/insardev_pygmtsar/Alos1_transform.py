@@ -54,8 +54,8 @@ class Alos1_transform(Stripmap_transform, Alos1_align):
         Transform ALOS-1 PALSAR L1.1 SLC data to geographic coordinates.
 
         The image of a date is focused at its Doppler centroid, not at zero Doppler: each output pixel is mapped into it by the
-        native-Doppler shift of its range (_native_geometry), its phase is turned into the zero-Doppler phase, and the output
-        covers the reference image's own lines. The SLC is demodulated about the date's centroid for the interpolation
+        native-Doppler shifts of its line and range bin (_native_geometry), its phase is turned into the zero-Doppler phase, and
+        the output covers the reference image's own lines. The SLC is demodulated about the date's centroid for the interpolation
         (_doppler_centroid). The polarizations of a date share ONE alignment, defined by HH (geometry, xcorr, tide): HV (and
         VH, VV of a PLR date) is resampled on it, all in one pass over the date's chunks. The closest-approach search of the
         baselines spans the whole duration of the repeat record (a crop does not carry its scene's duration), so
@@ -107,13 +107,18 @@ class Alos1_transform(Stripmap_transform, Alos1_align):
         bbox : list | tuple | None, optional
             Bounding box [lon_min, lat_min, lon_max, lat_max] in WGS84 to crop
             output grid. Useful when input data was downloaded for a subregion.
+            Raises ValueError if it overlaps no scene footprint.
         overwrite : bool, optional
             Overwrite existing results. Default True: a completed target is removed and processed again, with a NOTE;
             overwrite=False keeps the completed target.
         append : bool, optional
             Append new scenes to existing results. Requires overwrite=True: the existing target is kept and extended
-            (the consolidated zarr.json is written again). With overwrite=False an existing target is never modified and
-            the call skips it, with or without append.
+            (the consolidated zarr.json is written again). Every scene, date and polarization of the call that
+            the target lacks is processed and added, the ones it holds are not processed again.
+            Only what has no folder in the target is added, and nothing stored is replaced or compared: ref, bbox, resolution,
+            epsg, DEM and the processing settings can differ between calls. What is added to a stored scene is on the grid of
+            this call, and the scene keeps its transform; without a valid output cell in this call it stays as it is, with a NOTE.
+            With overwrite=False an existing target is never modified and the call skips it, with or without append.
         n_jobs : int, optional
             Number of parallel workers of every internal step: the geocoding tiles, the alignment
             (SAT_llt2rat and xcorr) and the SLC chunks. None or -1 (default): all cores.

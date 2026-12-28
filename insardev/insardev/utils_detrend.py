@@ -1924,6 +1924,8 @@ def _apply_chunk(phase_chunk, coeffs_packed, var_chunks,
     Returns
     -------
     ndarray (n_pairs, cy, cx)
+        NaN where a covariate is not finite (degree >= 1): the trend has no
+        value there. The constant of degree 0 does not depend on them.
     """
     n_pairs = phase_chunk.shape[0]
     cy, cx = phase_chunk.shape[1], phase_chunk.shape[2]
@@ -1931,6 +1933,12 @@ def _apply_chunk(phase_chunk, coeffs_packed, var_chunks,
 
     n_poly = _n_poly_features(len(var_chunks), degree)
     n_feat = n_poly + 1
+
+    # the pixels no trend can be evaluated at: _accumulate_chunk() leaves the same ones out of the fit
+    no_trend = np.zeros((cy, cx), dtype=bool)
+    if degree >= 1:
+        for v in var_chunks:
+            no_trend |= ~np.isfinite(v)
 
     # Flatten variables
     var_flat_list = [np.nan_to_num(v.ravel().astype(np.float64), nan=0.0)
@@ -1988,6 +1996,7 @@ def _apply_chunk(phase_chunk, coeffs_packed, var_chunks,
             trend = trend_flat.reshape(cy, cx).astype(np.complex64)
         else:
             trend = trend_flat.reshape(cy, cx).astype(np.float32)
+        trend[no_trend] = np.nan
 
         if detrend_mode:
             if is_complex:

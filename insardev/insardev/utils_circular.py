@@ -164,11 +164,48 @@ def resultant_length(obj, dim=None, carry=(), **kwargs):
             R = R[[v for v in R.data_vars if v not in carry]]
     return xr.ufuncs.abs(R).clip(min=1e-16, max=1.0)
 
+def _phasor_median_block(z, axis, skipna):
+    """The circular median of one numpy block over the tuple `axis`: the work of phasor_median()."""
+    import warnings
+    if not skipna:
+        total = np.sum(z, axis=axis, keepdims=True)
+        deviation = np.median(np.angle(z * np.conj(total)), axis=axis)
+    else:
+        total = np.nansum(z, axis=axis, keepdims=True)
+        with warnings.catch_warnings():
+            # a cell without any valid sample is NaN, its right value
+            warnings.filterwarnings('ignore', message='All-NaN slice encountered', category=RuntimeWarning)
+            deviation = np.nanmedian(np.angle(z * np.conj(total)), axis=axis)
+    return (np.squeeze(total, axis=axis) * np.exp(1j * deviation)).astype(z.dtype)
+
+def phasor_median(z, axis=None, skipna=None):
+    """
+    The circular median of unit phasors over `axis` (None: every axis), as a phasor whose angle is the median phase.
+
+    Phasors have no order, so the median is taken of real numbers: the circular mean is removed, the wrapped
+    deviations from it are reduced by numpy's nanmedian (median when skipna=False; None skips NaN, as xarray does), and the
+    mean is added back. Lazy on a dask array: one task per output chunk holds all the samples of its cells.
+
+    >>> phase = np.array([3.0, 3.1, -3.1])
+    >>> round(float(np.angle(phasor_median(np.exp(1j * phase)))), 6)
+    3.1
+    """
+    import dask.array
+    axes = range(z.ndim) if axis is None else np.atleast_1d(axis)
+    axes = tuple(int(a) % z.ndim for a in axes)
+    skipna = skipna is None or bool(skipna)
+    if not isinstance(z, dask.array.Array):
+        return _phasor_median_block(z, axes, skipna)
+    kept = tuple(a for a in range(z.ndim) if a not in axes)
+    return dask.array.blockwise(_phasor_median_block, kept, z, tuple(range(z.ndim)), axis=axes, skipna=skipna,
+                                concatenate=True, dtype=z.dtype, meta=np.empty((0,) * len(kept), dtype=z.dtype))
+
 def circular_aggregate(obj, name: str, dim=None, carry=(), **kwargs):
     """
     Aggregate wrapped phase (an xarray object) by `name` in the complex domain, the angle of the result back to phase.
 
     The phase reductions only (mean, sum, median, min, max): the angle is in (-pi, pi] already, so it is not wrapped again.
+    The median is phasor_median(), the others are the reductions of the complex values.
     The spread is not phase: see resultant_length() and BatchWrap.std() / var(). `carry` names the variables that pass
     through unchanged (the metadata), so the reductions leave them out. Returns float32 (BatchWrap._agg).
     """
@@ -181,14 +218,16 @@ def circular_aggregate(obj, name: str, dim=None, carry=(), **kwargs):
     if 'dim' in sig.parameters:
         # intfs.mean('pair').isel(0)
         complex_obj = xr.ufuncs.exp(1j * obj.astype('float32'))
-        fn_complex = getattr(complex_obj, name)
-        agg_result = fn_complex(dim=dim, **kwargs)
+        if name == 'median':
+            agg_result = complex_obj.reduce(phasor_median, dim=dim, **kwargs)
+        else:
+            agg_result = getattr(complex_obj, name)(dim=dim, **kwargs)
         # convert back to wrapped phase
         agg_result = xr.ufuncs.angle(agg_result)
     else:
         # intfs.coarsen({'y':2, 'x':2}, boundary='trim').mean()
         # already in complex domain, see coarsen_phasors()
-        agg_result = fn(**kwargs)
+        agg_result = obj.reduce(phasor_median, **kwargs) if name == 'median' else fn(**kwargs)
         if carry:
             agg_result = agg_result[[v for v in agg_result.data_vars if v not in carry]]
         agg_result = xr.ufuncs.angle(agg_result)

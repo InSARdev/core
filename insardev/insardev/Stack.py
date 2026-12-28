@@ -133,6 +133,111 @@ def _atmosphere_reference(stack, baseline, ref, method):
     return out
 
 
+# the bursts of one path are taken in one pass, seconds to minutes apart: times this close are one day, also across midnight UTC
+_SAME_DAY = np.timedelta64(1, 'h')
+
+
+def _burst_path(burst):
+    """The path of a burst or scene name.
+
+    Parameters
+    ----------
+    burst : str
+        The name: the path number, with the mission prefix and the phase letter of the ESA scenes, comes first. A name of
+        another form is a path of its own.
+
+    Returns
+    -------
+    str
+        The path, with its prefix.
+
+    Examples
+    --------
+    >>> _burst_path('123_262885_IW2')
+    '123'
+    >>> _burst_path('ENV_399_2781_IS2')
+    'ENV_399'
+    >>> _burst_path('ER1_E2117_2777_IS2')
+    'ER1_E2117'
+    """
+    import re
+    found = re.match(r'(?:[A-Z]+\d*_)?[A-Z]?\d+(?=_)', str(burst))
+    return found.group() if found else str(burst)
+
+
+def _date_positions(dates, date, method):
+    """The position of an acquisition date in each burst's own dates. The date is matched to the day in the first burst of a
+    path that holds it, and by the time of that pass in the path's other bursts, so a pass across midnight UTC is one date.
+
+    Parameters
+    ----------
+    dates : dict
+        The dates of each burst, a datetime64 array.
+    date : str or datetime
+        The date, as Batch._ref_index() takes it.
+    method : str
+        The calling method, for the error: a burst without the date raises.
+
+    Returns
+    -------
+    dict
+        The position in each burst.
+
+    Examples
+    --------
+    >>> days = np.array(['2020-01-01', '2020-01-13'], dtype='datetime64[ns]')
+    >>> _date_positions({'123_262885_IW2': days, '123_262886_IW2': days[1:]}, '2020-01-13', 'pairs')
+    {'123_262885_IW2': 1, '123_262886_IW2': 0}
+    """
+    times = {}
+    for burst, own in dates.items():
+        if _burst_path(burst) not in times:
+            try:
+                times[_burst_path(burst)] = own[Batch._ref_index(date, own)]
+            except KeyError:
+                pass
+    out = {}
+    for burst, own in dates.items():
+        time = times.get(_burst_path(burst))
+        near = [] if time is None else np.flatnonzero(np.abs(own - time) <= _SAME_DAY)
+        if not len(near):
+            raise KeyError(f'{method}(): burst {burst} has no date {date}')
+        out[burst] = int(near[0])
+    return out
+
+
+def _check_positions(dates, method, positions=None):
+    """Raise when bursts of one path hold different days at a position. Bursts of different paths are combined by position,
+    whatever their days: they are not compared.
+
+    Parameters
+    ----------
+    dates : dict
+        The dates of each burst, a datetime64 array.
+    method : str
+        The calling method, for the error.
+    positions : iterable of int, optional
+        The positions, negative ones from the end. Default: every one.
+
+    Examples
+    --------
+    >>> days = np.array(['2020-01-01', '2020-01-13'], dtype='datetime64[ns]')
+    >>> _check_positions({'123_262885_IW2': days, '123_262886_IW2': days}, 'pairs', [0, -1])
+    """
+    if positions is None:
+        positions = range(max(len(own) for own in dates.values()))
+    for position in positions:
+        first = {}
+        for burst, own in dates.items():
+            time = own[position] if -len(own) <= position < len(own) else None
+            burst0, time0 = first.setdefault(_burst_path(burst), (burst, time))
+            if time is time0 is None:
+                continue
+            if time is None or time0 is None or abs(time - time0) > _SAME_DAY:
+                day0, day = ('missing' if t is None else str(t)[:10] for t in (time0, time))
+                raise ValueError(f'{method}(): position {position} is {day0} in burst {burst0} and {day} in burst {burst}')
+
+
 
 
 def _data_chunks(ds):
@@ -147,10 +252,10 @@ def _data_chunks(ds):
 
 def _held_table(arrs, chunks):
     """The lazy tables of one model, computed once and held for the stack: arrs (dask arrays) with one rechunk spec each in
-    chunks (one chunk per date and tile, the other dims whole). They are persisted in ONE call, so the reads they share run
-    once; with a distributed client each is kept alive in every graph built from it (hold_persisted). Without one they are
-    computed in ONE call on dask's synchronous scheduler into numpy (never the threaded scheduler). Returns the held arrays
-    in order."""
+    chunks (one chunk per date, or per date and tile read, the other dims whole). They are persisted in ONE call, so the reads
+    they share run once; with a distributed client each is kept alive in every graph built from it (hold_persisted). Without one
+    they are computed in ONE call on dask's synchronous scheduler into numpy (never the threaded scheduler). Returns the held
+    arrays in order."""
     import dask
     import dask.array as da
     from .utils_dask import hold_persisted
@@ -161,22 +266,87 @@ def _held_table(arrs, chunks):
     return [hold_persisted(arr) for arr in dask.persist(*rechunked)]
 
 
-def _held_group(opened, kind):
+def _box_tiles(held, axes, span, const):
+    """The tiles of a tropospheric model that a pixel box of a burst reads: those that hold a node of the box of the model's
+    lattice (cut_block). The box of a whole burst holds the boxes of its chunks, so its tiles hold theirs.
+
+    Parameters
+    ----------
+    held : dict - The lattice of the held group: lat, lon, tiles, ty and tx (_held_group).
+    axes : tuple of float - (y_first, y_step, x_first, x_step) of the burst's grid, map units (phase_block).
+    span : tuple of int - (i0, i1, j0, j1): the pixel rows and columns of the box.
+    const : dict - The burst constants (burst_constants).
+
+    Returns
+    -------
+    list of int - The tile indices, ascending.
+
+    Examples
+    --------
+    >>> tiles = _box_tiles(held, axes, (0, ny, 0, nx), const)
+    """
+    from .utils_atmosphere import cut_block, pixel_axis
+    cut = cut_block(pixel_axis(axes[0], axes[1], span[0], span[1]), pixel_axis(axes[2], axes[3], span[2], span[3]), const,
+                    held['lat'], held['lon'], tables={})
+    return [t for t, (y0, x0) in enumerate(held['tiles'])
+            if y0 < cut.i1 and y0 + held['ty'] > cut.i0 and x0 < cut.j1 and x0 + held['tx'] > cut.j0]
+
+
+def _read_table(arr, read):
+    """The chunks (date, tile) of a lazy tropospheric table that the bursts read, as one lazy array of one row per chunk: the
+    chunks outside read are not in its graph once it is culled, so they are neither computed nor held.
+
+    Parameters
+    ----------
+    arr : dask.array.Array - The table (time, tile, ...).
+    read : list of (int, int) - The date and tile index of each row.
+
+    Returns
+    -------
+    dask.array.Array - (row, 1, ...), one chunk per row.
+
+    Examples
+    --------
+    >>> _read_table(da.zeros((4, 3, 2, 2, 9)), [(0, 1), (2, 1)]).shape
+    (2, 1, 2, 2, 9)
+    """
+    import uuid
+    import dask.array as da
+    from dask._task_spec import Alias
+    from dask.highlevelgraph import HighLevelGraph
+    arr = arr.rechunk({0: 1, 1: 1, **{d: -1 for d in range(2, arr.ndim)}})
+    name = f'held-read-{uuid.uuid4().hex}'
+    rest = (0,) * (arr.ndim - 2)
+    layer = {(name, k, 0) + rest: Alias((name, k, 0) + rest, (arr.name, i, t) + rest) for k, (i, t) in enumerate(read)}
+    graph = HighLevelGraph.from_collections(name, layer, dependencies=[arr])
+    return da.Array(graph, name, chunks=((1,) * len(read), (1,)) + arr.chunks[2:], dtype=arr.dtype, meta=arr._meta)
+
+
+def _held_group(opened, kind, crs, grids):
     """The held tables of one opened model: the model's lattice (lat, lon, degrees), the time labels, the tile first nodes, and
-    the lazy tables computed and held (_held_table): troposphere hydro, wet, mapping (one chunk per date and tile) with the
-    height rows and the height term; ionosphere tec (one chunk per date) with the shell R + H, a number."""
+    the lazy tables computed and held (_held_table): troposphere hydro, wet, mapping (one chunk per date and tile that a burst of
+    grids reads, its row in 'row') with the height rows and the height term; ionosphere tec (one chunk per date) with the shell
+    R + H, a number. grids: (times, axes, shape, centre) of each burst (_atmosphere_phase)."""
     import dask
     import pandas as pd
+    from .utils_atmosphere import burst_constants
     T = opened.phase()
     lat = np.asarray(T['lat'].values, dtype=np.float64)
     lon = np.asarray(T['lon'].values, dtype=np.float64)
-    held = {'times': pd.DatetimeIndex(opened.times), 'lat': lat, 'lon': lon}
+    held = {'times': pd.DatetimeIndex(opened.times), 'lat': lat, 'lon': lon, 'opened': opened}
     if kind == 'tropo':
         held['tiles'] = list(zip(np.asarray(T['tile y0'].values, dtype=int).tolist(),
                                  np.asarray(T['tile x0'].values, dtype=int).tolist()))
         held['ty'], held['tx'] = int(T.sizes['ty']), int(T.sizes['tx'])
+        # a burst reads its own dates on the tiles of its own box only
+        read = set()
+        for times, axes, (ny, nx), centre in grids:
+            tiles = _box_tiles(held, axes, (0, ny, 0, nx), burst_constants(None, crs, (0.0, 0.0), centre=centre))
+            read.update((int(i), t) for i in held['times'].get_indexer(list(times)) for t in tiles)
+        read = sorted(read)
+        held['row'] = {pair: k for k, pair in enumerate(read)}
         held['hydro'], held['wet'], held['mapping'] = _held_table(
-            [T[v].data for v in ('hydro', 'wet', 'mapping')], [{0: 1, 1: 1}] * 3)
+            [_read_table(T[v].data, read) for v in ('hydro', 'wet', 'mapping')], [{0: 1}] * 3)
         held['h_first'] = float(np.asarray(T['height'].values, dtype=np.float64)[0])
         held['hcoef'] = np.asarray(T['height_term'].values, dtype=np.float64)
         held['shell'] = None
@@ -210,28 +380,33 @@ def _held_alive(held):
     return True
 
 
-def _held_for(folder, crs, lam, stamps, span, factor, kind, method):
+def _held_for(folder, crs, lam, stamps, span, factor, kind, method, grids):
     """The held tables of a group of bursts (one folder, crs and wavelength): reused by a second call with the same times,
-    heights, factor and client while the held chunks are alive on the cluster (_HELD, the last _HELD_MAX groups); otherwise the
-    model is opened once and its tables are held. The entries of another client are dropped."""
+    heights, factor, client and, for the troposphere, burst grids (they decide the tiles held) while the folder's index is the
+    same file (a download writes it again) and the held chunks are alive on the cluster (_HELD, the last _HELD_MAX groups);
+    otherwise the model is opened once and its tables are held. The entries of another client are dropped."""
+    import os
+    from insardev_toolkit.utils_epochs import sources
     client = _held_client()
     for k in [k for k in _HELD if k[-1] != client]:
         del _HELD[k]
-    sig = (kind, folder, crs, lam, tuple(sorted(stamps)), tuple(span), factor, client)
+    index = tuple((name, os.stat(os.path.join(folder, f'{name}.vrt')).st_mtime_ns) for name in sources(folder))
+    sig = (kind, folder, index, crs, lam, tuple(sorted(stamps)), tuple(span), factor, tuple(grids) if kind == 'tropo' else None,
+           client)
     if sig in _HELD and not _held_alive(_HELD[sig]):
         del _HELD[sig]
     if sig not in _HELD:
         opened = _atmosphere_open(folder, tuple(sorted(stamps)), crs, lam, factor, kind, method, span)
         if len(_HELD) >= _HELD_MAX:
             _HELD.pop(next(iter(_HELD)))
-        _HELD[sig] = _held_group(opened, kind)
+        _HELD[sig] = _held_group(opened, kind, crs, grids)
     return _HELD[sig]
 
 
-def _table_key(arr, i, t=None):
-    """The dask key of one held chunk: the date index i and, for a table with tiles, the tile t; the other indices are 0."""
-    idx = [i] if t is None else [i, t]
-    return (arr.name,) + tuple(idx + [0] * (arr.ndim - len(idx)))
+def _table_key(arr, i):
+    """The dask key of one held chunk: its row i (the date index or, for a table with tiles, the row of the date and the tile in
+    the held group's 'row'); the other indices are 0."""
+    return (arr.name, i) + (0,) * (arr.ndim - 1)
 
 
 def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=None, ref=None):
@@ -249,7 +424,7 @@ def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=Non
     from dask._task_spec import DataNode, Task, TaskRef
     from dask.highlevelgraph import HighLevelGraph
     from .Batch import _ele_range, _stack_geometry, _warn_no_actual_range
-    from .utils_atmosphere import block_tables, burst_constants, cut_block, phase_block, pixel_axis
+    from .utils_atmosphere import block_tables, burst_constants, phase_block, pixel_axis
     missing = [key for key, ds in stack.items() if kind not in ds.attrs]
     if missing:
         raise ValueError(f"ERROR: {method}() needs the {kind} folder of the bursts: call Stack().load(..., {kind}=folder) first")
@@ -275,10 +450,19 @@ def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=Non
     # a burst without it counts the default range -500..9000 m, and ONE WARNING of this call names those bursts
     union = {}
     spans = {}
+    grids = {}
     nores = []
     for key, ds, folder, lam, times, crs in bursts:
         gkey = (folder, crs, lam)
         union.setdefault(gkey, set()).update(times)
+        # the burst's grid: its dates, its pixel axes (the transform's lattice as (first, step) per axis; a step of a one-pixel axis
+        # is 0.0), its shape and the centre of its whole output grid; each block computes its own coordinates from the axes
+        # (pixel_axis), so no coordinate array is held in a task or a key
+        xs, ys = np.asarray(ds.x.values, dtype=np.float64), np.asarray(ds.y.values, dtype=np.float64)
+        axes = (float(ys[0]), float(ys[1] - ys[0]) if ys.size > 1 else 0.0,
+                float(xs[0]), float(xs[1] - xs[0]) if xs.size > 1 else 0.0)
+        centre = (float(0.5 * (xs.min() + xs.max())), float(0.5 * (ys.min() + ys.max())))
+        grids.setdefault(gkey, {})[key] = (times, axes, (ys.size, xs.size), centre)
         rng = _ele_range(tf[key])
         if rng is None:
             nores.append(str(key))
@@ -290,7 +474,8 @@ def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=Non
     held = {}
     for gkey, stamps in union.items():
         folder, crs, lam = gkey
-        held[gkey] = _held_for(folder, crs, lam, stamps, spans[gkey], factor, kind, method)
+        held[gkey] = _held_for(folder, crs, lam, stamps, spans[gkey], factor, kind, method,
+                               list(grids[gkey].values()))
     uncut = []
     out = {}
     for key, ds, folder, lam, times, crs in bursts:
@@ -308,29 +493,22 @@ def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=Non
         name = f'atm-{kind}-{uid}'
         skey = (f'atm-static-{uid}', 0)
         # the burst's constants, once per burst: the geometry, the shell flags and the longitude of the centre of its whole output grid
-        xs, ys = np.asarray(ds.x.values, dtype=np.float64), np.asarray(ds.y.values, dtype=np.float64)
-        const = burst_constants(geo, crs, rng, shell=hg['shell'], geocentric=bool(geocentric),
-                                centre=(0.5 * (xs.min() + xs.max()), 0.5 * (ys.min() + ys.max())))
+        _, axes, _, centre = grids[gkey][key]
+        const = burst_constants(geo, crs, rng, shell=hg['shell'], geocentric=bool(geocentric), centre=centre)
         static = dict(const=const, node_lat=hg['lat'], node_lon=hg['lon'], h_first=hg['h_first'], hcoef=hg['hcoef'])
         layer = {skey: DataNode(skey, static)}
         tables = [hg[v] for v in ('hydro', 'wet', 'mapping')] if kind == 'tropo' else [hg['tec']]
-        tiles = hg.get('tiles', [])
-        ty, tx = hg.get('ty', 0), hg.get('tx', 0)
+        read = _box_tiles(hg, axes, (0, ds.sizes['y'], 0, ds.sizes['x']), const) if kind == 'tropo' else []
 
         def refs_of(i, sel):
             """The held chunks of date index i for the tiles sel (troposphere: hydro, wet, mapping per tile)."""
             if kind == 'tropo':
-                return [TaskRef(_table_key(hg[v], i, t)) for t in sel for v in ('hydro', 'wet', 'mapping')]
+                return [TaskRef(_table_key(hg[v], hg['row'][(i, t)])) for t in sel for v in ('hydro', 'wet', 'mapping')]
             return [TaskRef(_table_key(hg['tec'], i))]
 
         oy = np.cumsum((0,) + tuple(dchunks[1])).tolist()
         ox = np.cumsum((0,) + tuple(dchunks[2])).tolist()
         od = np.cumsum((0,) + tuple(dchunks[0])).tolist()
-        # the burst's pixel axes: the transform's lattice as (first, step) per axis (a step of a one-pixel axis is 0.0); each block
-        # computes its own coordinates from them (pixel_axis), so no coordinate array is held in a task or a key
-        ystep = float(ys[1] - ys[0]) if ys.size > 1 else 0.0
-        xstep = float(xs[1] - xs[0]) if xs.size > 1 else 0.0
-        axes = (float(ys[0]), ystep, float(xs[0]), xstep)
         # the spatial part of each chunk, once per chunk (no date enters it): the pixel axes, the span, the tiles of the model's
         # lattice the chunk reads and its tables; then one task per date chunk of the spatial chunk
         for iy in range(len(dchunks[1])):
@@ -338,13 +516,8 @@ def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=Non
                 ycoord = pixel_axis(axes[0], axes[1], oy[iy], oy[iy + 1])
                 xcoord = pixel_axis(axes[2], axes[3], ox[ix], ox[ix + 1])
                 span = (oy[iy], oy[iy + 1], ox[ix], ox[ix + 1])
-                sel = []
-                if kind == 'tropo':
-                    # the box of the model's lattice only ({}: the burst's tables are not needed for it)
-                    cut = cut_block(ycoord, xcoord, const, hg['lat'], hg['lon'], tables={})
-                    sel = [t for t, (y0, x0) in enumerate(tiles)
-                           if y0 < cut.i1 and y0 + ty > cut.i0 and x0 < cut.j1 and x0 + tx > cut.j0]
-                tiles_sel = tuple(tiles[t] for t in sel)
+                sel = _box_tiles(hg, axes, span, const) if kind == 'tropo' else []
+                tiles_sel = tuple(hg['tiles'][t] for t in sel)
                 # the chunk's polynomial tables: built here, at the graph build, on the height rows of the burst constants (the
                 # burst's ele actual_range; the rows sit at absolute multiples, so a pixel takes the same rows and values in any
                 # chunk), only what the kind needs, and held as DATA in one key per spatial chunk that the chunk's dates read
@@ -360,6 +533,10 @@ def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=Non
                     bkey = (name, jc, iy, ix)
                     layer[bkey] = Task(bkey, phase_block, kind, TaskRef((ele.name, iy, ix)), axes, span,
                                        TaskRef(skey), TaskRef(tkey), plan, *refs)
+        if kind == 'tropo':
+            # the stack holds one footprint for all dates, not the scan's of each date that the downloads read: a gap in one tile
+            # is NaN there, and only a date that no tile of the burst holds is an error
+            hg['opened'].check_tiles(times, sorted(read))
         graph = HighLevelGraph.from_collections(name, layer, dependencies=[ele] + tables)
         res = da.Array(graph, name, chunks=dchunks, dtype=np.float32, meta=np.empty((0, 0, 0), dtype=np.float32))
         phase = xr.DataArray(res, dims=('date', 'y', 'x'), coords={'date': ds.date, 'y': ds.y, 'x': ds.x},
@@ -633,6 +810,12 @@ class Stack:
         wrapped to (-pi, pi] around the pixel's mean (the residual of mix()). The value is the pixel's alone: nothing of
         its neighbours enters, so a filter is applied to the stack before the call. The stack may be another one than the
         fit's (other dates, another polarisation) on the same grid; it holds one polarisation (stack.drop_vars('VH')).
+        Pixels of level 2 cover a map and have no series: their dates and `rmse` are NaN.
+
+        `rmse` is the model's without dates: the phase noise that the coherence of the pixel's arcs stands for. With dates=True
+        it is measured on the pixel's own series: sqrt(sum r^2 / (dates - 1)), r what a line and an annual fitted to the date
+        columns leave. It says how noisy the series is; a step or an acceleration of the ground is in it too. NaN for 4 dates
+        or fewer.
 
         A partition of the table is one chunk of a burst of this stack; each stack chunk is read once and only its solved
         pixels are kept.
@@ -642,7 +825,7 @@ class Stack:
         model : Batch
             The model: `velocity`, `height` and what else the fit wrote.
         dates : bool, optional
-            Add the date columns. Default False.
+            Add the date columns and make `rmse` the scatter of every pixel's own series. Default False.
 
         Returns
         -------
@@ -910,7 +1093,7 @@ class Stack:
             Smoothing of the L1 norm at the end of its continuation. Default 1e-2.
         conncomp_size : int, optional
             Minimum connected component size in pixels. Components smaller than this
-            are marked invalid (label 0). Default is 30.
+            are invalid: NaN, label 0. Default is 30.
         debug : bool, optional
             If True, print diagnostic information. Default is False.
         **kwargs
@@ -1053,6 +1236,11 @@ class Stack:
         ONE VARIABLE: a Batch of DataArrays, x['VV'], or of Datasets with one
         (y, x) variable, x[['VV']]. The outputs are named by component alone,
         so two variables would collide: several raise.
+
+        The series is resampled to regular dates by linear interpolation between the
+        finite dates of each pixel, so a date without data (NaN) is treated as an absent
+        date. The result is NaN before the first and after the last finite date of the
+        pixel, and on all dates when it has fewer than two finite dates.
 
         Parameters
         ----------
@@ -1234,7 +1422,8 @@ class Stack:
         Returns
         -------
         BatchUnit
-            Per-burst PS function values for use as weight in pairs(...).interferogram(..., weight=psf) (lazy).
+            Per-burst PS function values, one variable per polarisation of the stack, each from its own amplitudes,
+            for use as weight in pairs(...).interferogram(..., weight=psf) (lazy).
 
         Examples
         --------
@@ -1253,30 +1442,31 @@ class Stack:
 
         results = {}
         for key, ds in self.items():
-            # Get complex SLC data variable (usually 'VV' or 'VH')
+            # Get complex SLC data variables, one per polarisation
             complex_vars = [v for v in ds.data_vars if ds[v].dtype.kind == 'c']
             if not complex_vars:
                 raise ValueError(f"No complex data found in burst {key}")
 
-            # Use first complex variable
-            var_name = complex_vars[0]
-            slc_data = ds[var_name]
+            psfs = {}
+            for var_name in complex_vars:
+                slc_data = ds[var_name]
 
-            # Ensure data is chunked for lazy processing (chunk in y,x, not date)
-            if not isinstance(slc_data.data, dask.array.Array):
-                slc_data = slc_data.chunk({'y': 512, 'x': 512})
+                # Ensure data is chunked for lazy processing (chunk in y,x, not date)
+                if not isinstance(slc_data.data, dask.array.Array):
+                    slc_data = slc_data.chunk({'y': 512, 'x': 512})
 
-            if debug:
-                print(f'DEBUG: psfunction for {key}: shape={slc_data.shape}, chunks={slc_data.chunks}')
+                if debug:
+                    print(f'DEBUG: psfunction for {key} {var_name}: shape={slc_data.shape}, chunks={slc_data.chunks}')
 
-            # ONE TASK PER OUTPUT CHUNK (the per-output-chunk rule): the date chunks of a block reach one
-            # task as they are, (date, y, x)
-            slc_dyx = slc_data.transpose('date', 'y', 'x')
-            psf = dask.array.blockwise(psfunction_block, 'yx', slc_dyx.data, 'dyx', concatenate=False,
-                                       dtype=np.float32, meta=np.empty((0, 0), dtype=np.float32))
-            psf_da = xr.DataArray(psf, dims=('y', 'x'), coords=slc_dyx.isel(date=0, drop=True).coords, name=var_name)
+                # ONE TASK PER OUTPUT CHUNK (the per-output-chunk rule): the date chunks of a block reach one
+                # task as they are, (date, y, x)
+                slc_dyx = slc_data.transpose('date', 'y', 'x')
+                psf = dask.array.blockwise(psfunction_block, 'yx', slc_dyx.data, 'dyx', concatenate=False,
+                                           dtype=np.float32, meta=np.empty((0, 0), dtype=np.float32))
+                psfs[var_name] = xr.DataArray(psf, dims=('y', 'x'), coords=slc_dyx.isel(date=0, drop=True).coords,
+                                              name=var_name)
 
-            results[key] = xr.Dataset({var_name: psf_da})
+            results[key] = xr.Dataset(psfs)
 
         graph_check('psfunction', results, self._data)
         return BatchUnit(results)
@@ -1645,8 +1835,8 @@ class Stack:
 
     def troposphere_phase(self, baseline: 'str | None' = 'BPR', ref=None) -> Batch:
         """The tropospheric phase (radians) of each burst on the stack's grid and dates, the phase each date adds to the
-        interferometric phase: corrected phase = phase minus this result. The sign is the library's: -4 pi / wavelength times
-        the one-way delay of the model (a longer path is a negative phase).
+        stack's phase: corrected phase = phase minus this result, per date; a pair takes phase[ref] - phase[rep]. The sign is
+        the stack's: -4 pi / wavelength times the one-way delay of the model (a longer path is a negative phase).
 
         baseline : str or None, default 'BPR': per-date baseline whose |value| picks the reference date; None: absolute phase.
         ref : None, int, str or datetime: the date whose phase is subtracted at each pixel (NaN there gives NaN); None: each burst's own smallest |baseline| date (a burst without the baseline takes its first date), so the bursts may differ; ref= names one date for all bursts (a burst without it raises one ERROR line).
@@ -1674,8 +1864,8 @@ class Stack:
 
     def ionosphere_phase(self, factor: float = 0.78, geocentric: bool = True, baseline: 'str | None' = 'BPR', ref=None) -> Batch:
         """The ionospheric phase (radians) of each burst on the stack's grid and dates, the phase each date adds to the
-        interferometric phase: corrected phase = phase minus this result. The sign is the library's: +4 pi / wavelength
-        times the one-way slant delay, the ionosphere shortens the phase path.
+        stack's phase: corrected phase = phase minus this result, per date; a pair takes phase[ref] - phase[rep]. The sign is
+        the stack's: +4 pi / wavelength times the one-way slant delay, the ionosphere shortens the phase path.
 
         The folder is the iono= of load() (a folder of the CODE IONEX maps). Each pixel takes the TEC at its pierce
         point: the point of the single-layer shell (R + H, 450 km above the earth sphere of the maps) where the line of
@@ -1926,7 +2116,8 @@ class Stack:
 
         With Batch arguments it saves them (a passthrough to Batches.snapshot()). With a store path only it depends on the Stack:
         an EMPTY Stack() opens the existing store; a NON-EMPTY Stack saves ITSELF to the store, replacing what the store holds
-        (unless overwrite=False finds a complete store), and returns it opened. So an existing snapshot is opened with
+        (unless overwrite=False finds a complete store), and returns it opened. A local store is replaced when the new one is
+        complete, so the Stack may be read from the store it is saved to. So an existing snapshot is opened with
         Stack().snapshot(path), never with a loaded stack (the same convention as archive()).
 
         Parameters
@@ -1959,7 +2150,7 @@ class Stack:
         >>> # Save batches
         >>> mintf, mcorr = stack.snapshot(mintf, mcorr, store='mintf_corr')
         >>> # Save a Table
-        >>> table = stack.snapshot(table, store='fit3d_table')
+        >>> table = stack.snapshot(table, store='fit1d_table')
         """
         from .Batches import Batches
         from .Table import Table
@@ -2133,6 +2324,7 @@ class Stack:
         df = stack.to_dataframe()
         """
         import time
+        import dask
         import geopandas as gpd
         from shapely import wkt
         import pandas as pd
@@ -2159,27 +2351,26 @@ class Stack:
                       'beamModeType', 'geometry', 'BPR', attr_start}
         df_added = {'lookdir': ('flightDirection',), 'band': ('mission',), 'frequency': ('band', 'mission')}
 
-        # make attributes dataframe from datas
-        processed_attrs = []
+        # the columns of each burst
+        columns = []
         for ds in datas.values():
-            #print (data.id)
             per_date = [data_var for data_var in ds if ds[data_var].dims==('date',)]
             attrs = [attr for attr in per_date[::-1] if attr in df_columns]
             for attr, after in df_added.items():
                 if attr in per_date:
                     anchor = next((a for a in after if a in attrs), None)
                     attrs.insert(attrs.index(anchor) + 1 if anchor is not None else len(attrs), attr)
-            for date_idx, date in enumerate(ds.date.values):
+            columns.append({attr: ds[attr].data for attr in attrs})
+        # an opened snapshot keeps the per-date variables lazy: those of all bursts are computed in one call
+        columns = dask.compute(columns)[0]
+
+        # make attributes dataframe from datas
+        processed_attrs = []
+        for ds, values in zip(datas.values(), columns):
+            for date_idx in range(ds.sizes['date']):
                 processed_attr = {}
-                for attr in attrs:
-                    # Use isel + values to handle both numpy and dask arrays
-                    value = ds[attr].isel(date=date_idx).values
-                    # Compute if dask array
-                    if hasattr(value, 'compute'):
-                        value = value.compute()
-                    # Extract scalar from 0-d array
-                    if hasattr(value, 'item'):
-                        value = value.item()
+                for attr, column in values.items():
+                    value = np.asarray(column).item(date_idx)
                     # Parse geometry WKT string
                     if attr == 'geometry':
                         processed_attr[attr] = wkt.loads(value)
@@ -2227,6 +2418,36 @@ class Stack:
         return df
 
     @staticmethod
+    def _read_zarr_chunk(fs, path):
+        """
+        The decoded bytes of one chunk file of a zarr array, or None when the store has no such file: zarr writes none for
+        a chunk that is all fill. The whole file is one read, without a request that asks first whether it exists, and every
+        error other than FileNotFoundError is raised: a chunk that cannot be read is not a chunk that is missing.
+
+        Parameters
+        ----------
+        fs : fsspec.AbstractFileSystem
+            The filesystem of the store.
+        path : str
+            The chunk file on it.
+
+        Returns
+        -------
+        bytes or None
+            The decoded chunk.
+
+        Examples
+        --------
+        >>> raw = Stack._read_zarr_chunk(fs, 'gas.zarr/095_202699_IW2/transform/ele/c/0/0')
+        """
+        from numcodecs import Zstd
+        try:
+            raw = fs.cat_file(path)
+        except FileNotFoundError:
+            return None
+        return Zstd().decode(raw)
+
+    @staticmethod
     def _load_zarr_array(zarr_path, group_path, name, storage_options=None):
         """
         Load a single zarr array as numpy with direct file reading.
@@ -2260,7 +2481,6 @@ class Stack:
         """
         import numpy as np
         import json
-        from numcodecs import Zstd
         import fsspec
 
         fs, root = fsspec.core.url_to_fs(zarr_path, **(storage_options or {}))
@@ -2280,11 +2500,9 @@ class Stack:
         chunk_suffix = '/'.join(['0'] * len(shape))
         chunk_path = f"{base_path}/{name}/c/{chunk_suffix}"
         # zarr writes no file for a chunk that is all fill: read it as the fill, NaN (as _load_zarr_array_chunk does)
-        if not fs.exists(chunk_path):
+        raw = Stack._read_zarr_chunk(fs, chunk_path)
+        if raw is None:
             return np.full(shape, np.nan, dtype=np.float32)
-        codec = Zstd()
-        with fs.open(chunk_path, 'rb') as f:
-            raw = codec.decode(f.read())
         arr_int = np.frombuffer(raw, dtype=dtype).reshape(shape)
 
         arr_f32 = np.empty(shape, dtype=np.float32)
@@ -2298,7 +2516,6 @@ class Stack:
                                 disk_chunk_shape, scale_factor, fill_value, dtype, storage_options=None):
         """Load ONE chunk of a zarr array. Returns NaN array if chunk file doesn't exist."""
         import numpy as np
-        from numcodecs import Zstd
         import fsspec
 
         fs, root = fsspec.core.url_to_fs(zarr_path, **(storage_options or {}))
@@ -2307,13 +2524,10 @@ class Stack:
         iy, ix = chunk_idx
         chunk_path = f"{base_path}/{name}/c/{iy}/{ix}"
 
-        # Check if chunk exists - return NaN array if not (like native zarr)
-        if not fs.exists(chunk_path):
+        # a missing chunk is all fill: NaN (like native zarr)
+        raw = Stack._read_zarr_chunk(fs, chunk_path)
+        if raw is None:
             return np.full(chunk_shape, np.nan, dtype=np.float32)
-
-        codec = Zstd()
-        with fs.open(chunk_path, 'rb') as f:
-            raw = codec.decode(f.read())
         # Zarr pads edge chunks to full disk_chunk_shape
         arr_full = np.frombuffer(raw, dtype=dtype).reshape(disk_chunk_shape)
         arr_chunk = arr_full[:chunk_shape[0], :chunk_shape[1]].copy()
@@ -2350,31 +2564,29 @@ class Stack:
     @staticmethod
     def _load_zarr_complex_chunk(zarr_path, group_path, chunk_idx, chunk_shape,
                                   disk_chunk_shape, scale, fill_value, storage_options=None,
-                                  re_dtype='int16'):
+                                  re_dtype='int16', amplitude=False):
         """
-        Load ONE zarr chunk of complex64 data. Returns NaN array if chunk files don't exist.
+        Load ONE zarr chunk of complex64 data. Returns NaN array if a chunk file doesn't exist.
 
         Called separately for each chunk - one reader call per chunk.
         Handles edge chunks where disk_chunk_shape > chunk_shape (zarr pads edges).
+        amplitude: the group stores no im array (the caller reads it from the metadata), re is the amplitude and im 0.
+
+        Integer parts at the limit of int16 are not damaged pixels: insardev_pygmtsar scales a sample brighter than the int16
+        range down as a whole complex number, by design, so its amplitude is limited and its phase is right.
         """
         import numpy as np
-        from numcodecs import Zstd
         import fsspec
 
         fs, root = fsspec.core.url_to_fs(zarr_path, **(storage_options or {}))
         base_path = f"{root}/{group_path}".rstrip('/')
-        codec = Zstd()
         iy, ix = chunk_idx
 
-        re_path = f"{base_path}/re/c/{iy}/{ix}"
-
-        # Check if chunk exists - return NaN array if not (like native zarr)
-        if not fs.exists(re_path):
+        # Read the parts (disk has full chunk size, slice to logical size); a missing chunk is all fill: NaN (like native zarr)
+        raw = Stack._read_zarr_chunk(fs, f"{base_path}/re/c/{iy}/{ix}")
+        raw_im = None if amplitude or raw is None else Stack._read_zarr_chunk(fs, f"{base_path}/im/c/{iy}/{ix}")
+        if raw is None or (raw_im is None and not amplitude):
             return np.full(chunk_shape, np.nan + 0j, dtype=np.complex64)
-
-        # Read real part (disk has full chunk size, slice to logical size)
-        with fs.open(re_path, 'rb') as f:
-            raw = codec.decode(f.read())
 
         data = np.empty(chunk_shape, dtype=np.complex64)
 
@@ -2382,10 +2594,8 @@ class Stack:
             re_full = np.frombuffer(raw, dtype=np.float32).reshape(disk_chunk_shape)
             re_arr = re_full[:chunk_shape[0], :chunk_shape[1]]
             del re_full
-            im_path = f"{base_path}/im/c/{iy}/{ix}"
-            if fs.exists(im_path):
-                with fs.open(im_path, 'rb') as f:
-                    im_full = np.frombuffer(codec.decode(f.read()), dtype=np.float32).reshape(disk_chunk_shape)
+            if not amplitude:
+                im_full = np.frombuffer(raw_im, dtype=np.float32).reshape(disk_chunk_shape)
                 im_arr = im_full[:chunk_shape[0], :chunk_shape[1]]
                 del im_full
                 data.real[:] = re_arr
@@ -2403,9 +2613,8 @@ class Stack:
             re_int = re_full[:chunk_shape[0], :chunk_shape[1]]
             del re_full
 
-            im_path = f"{base_path}/im/c/{iy}/{ix}"
-            # Amplitude-only mode: im doesn't exist → load re as amplitude, im=0
-            if not fs.exists(im_path):
+            # Amplitude-only mode: no im array → load re as amplitude, im=0
+            if amplitude:
                 if fill_value is not None:
                     mask = (re_int == fill_value)
                 else:
@@ -2415,8 +2624,7 @@ class Stack:
                 del re_int
             else:
                 # Complex mode: load both re and im
-                with fs.open(im_path, 'rb') as f:
-                    im_full = np.frombuffer(codec.decode(f.read()), dtype=int_dtype).reshape(disk_chunk_shape)
+                im_full = np.frombuffer(raw_im, dtype=int_dtype).reshape(disk_chunk_shape)
                 im_int = im_full[:chunk_shape[0], :chunk_shape[1]]
                 del im_full
                 if fill_value is not None:
@@ -2434,14 +2642,14 @@ class Stack:
         return data
 
     @staticmethod
-    def _load_zarr_complex(zarr_path, group_path, storage_options=None):
+    def _load_zarr_complex(zarr_path, group_path, storage_options=None, amplitude=False):
         """
         Load complex64 array from zarr - single chunk case only (S1 format).
         For multi-chunk NISAR, use _load_zarr_complex_chunk per chunk instead.
+        amplitude: the group stores no im array (the caller reads it from the metadata), re is the amplitude and im 0.
         """
         import numpy as np
         import json
-        from numcodecs import Zstd
         import fsspec
 
         fs, root = fsspec.core.url_to_fs(zarr_path, **(storage_options or {}))
@@ -2457,22 +2665,17 @@ class Stack:
 
         # zarr writes no file for a chunk that is all fill (a date with no data in the store's box): read it as the fill, NaN
         # (as _load_zarr_complex_chunk does)
-        re_path = f"{base_path}/re/c/0/0"
-        if not fs.exists(re_path):
+        raw = Stack._read_zarr_chunk(fs, f"{base_path}/re/c/0/0")
+        raw_im = None if amplitude or raw is None else Stack._read_zarr_chunk(fs, f"{base_path}/im/c/0/0")
+        if raw is None or (raw_im is None and not amplitude):
             return np.full(shape, np.nan + 0j, dtype=np.complex64)
 
-        codec = Zstd()
         data = np.empty(shape, dtype=np.complex64)
-
-        with fs.open(re_path, 'rb') as f:
-            raw = codec.decode(f.read())
 
         if re_dtype == 'float32':
             re_arr = np.frombuffer(raw, dtype=np.float32).reshape(shape)
-            im_path = f"{base_path}/im/c/0/0"
-            if fs.exists(im_path):
-                with fs.open(im_path, 'rb') as f:
-                    im_arr = np.frombuffer(codec.decode(f.read()), dtype=np.float32).reshape(shape)
+            if not amplitude:
+                im_arr = np.frombuffer(raw_im, dtype=np.float32).reshape(shape)
                 data.real[:] = re_arr
                 data.imag[:] = im_arr
                 del re_arr, im_arr
@@ -2492,11 +2695,9 @@ class Stack:
             np.multiply(re_int, scale, out=data.real, casting='unsafe')
             del re_int
 
-            # Amplitude-only mode: no 'im' directory → im=0
-            im_path = f"{base_path}/im/c/0/0"
-            if fs.exists(im_path):
-                with fs.open(im_path, 'rb') as f:
-                    im_int = np.frombuffer(codec.decode(f.read()), dtype=int_dtype).reshape(shape)
+            # Amplitude-only mode: no im array → im=0
+            if not amplitude:
+                im_int = np.frombuffer(raw_im, dtype=int_dtype).reshape(shape)
                 if fill_value is not None:
                     mask |= (im_int == fill_value)
                 np.multiply(im_int, scale, out=data.imag, casting='unsafe')
@@ -2546,20 +2747,23 @@ class Stack:
         return shape, chunks, scale, fill_value, dtype
 
     @staticmethod
-    def _zarr_complex_source(zarr_path, group_path, meta, storage_options=None):
+    def _zarr_complex_source(zarr_path, group_path, meta, storage_options=None, amplitude=False):
         """A burst's complex64 re/im for _zarr_dask(): (reader of disk chunk (iy, ix, chunk_shape), disk chunks).
-        meta: (shape, chunks, scale, fill_value, dtype) of its re array, read by the caller."""
+        meta: (shape, chunks, scale, fill_value, dtype) of its re array, read by the caller; amplitude: the metadata of the
+        group holds no im array."""
         import dask.array as da
         shape, zarr_chunks, scale, fill_value, re_dtype = meta
         disk = da.core.normalize_chunks(zarr_chunks, shape)
         if len(disk[0]) == 1 and len(disk[1]) == 1:
             # Single chunk: one reader for entire array
-            return (lambda iy, ix, chunk_shape: (Stack._load_zarr_complex, (zarr_path, group_path, storage_options), {}),
+            return (lambda iy, ix, chunk_shape: (Stack._load_zarr_complex, (zarr_path, group_path, storage_options),
+                                                 {'amplitude': amplitude}),
                     disk)
         # Multi-chunk: one reader call per chunk
         return (lambda iy, ix, chunk_shape: (Stack._load_zarr_complex_chunk,
                                              (zarr_path, group_path, (iy, ix), chunk_shape, zarr_chunks,
-                                              scale, fill_value, storage_options), {'re_dtype': re_dtype}),
+                                              scale, fill_value, storage_options),
+                                             {'re_dtype': re_dtype, 'amplitude': amplitude}),
                 disk)
 
     @staticmethod
@@ -2837,14 +3041,14 @@ class Stack:
             'mission',             # reader: BatchCore.to_dataframe (name list)
             'beamModeType',        # reader: BatchCore.to_dataframe (name list)
             'fullBurstID',         # reader: BatchCore.to_dataframe (name list)
-            'geometry',            # reader: Batch._fit3d_select_ps (subscript)
+            'geometry',            # reader: Batch._fit1d_select_ps (subscript)
             'lookdir',             # reader: utils_geometry.burst_geometry (subscript)
             'band',                # display: the columns of Stack.to_dataframe (a fixed set of names)
             'frequency',           # display: the columns of Stack.to_dataframe; tells the two NISAR bands apart
             'doppler',             # reader: Stack.baseline (the per-date column; Envisat, ERS)
             'doppler_bandwidth',   # reader: Stack.baseline (the per-date column; Envisat, ERS)
             # Radar parameters for incidence, elevation, LOS calculations
-            'radar_wavelength',    # reader: Batch.BatchComplex._fit3d_setup (subscript)
+            'radar_wavelength',    # reader: Batch.BatchComplex._fit1d_setup (subscript)
             'near_range',          # reader: Batch._centre_geometry_approximate (string)
             'SC_height_start',     # reader: Batch._centre_geometry_approximate (string)
             'SC_height_end',       # reader: Batch._centre_geometry_approximate (string)
@@ -2948,6 +3152,7 @@ class Stack:
                     'burst_name': burst_name.replace(polarization, 'XX'),
                     'shape': shape,
                     'meta': meta,
+                    'amplitude': 'im' not in ds,
                     'date': date,
                     'y': ds.y.values,
                     'x': ds.x.values,
@@ -2966,7 +3171,7 @@ class Stack:
                 )
                 # one reader task per zarr disk chunk of each date
                 pol_sources[polarization] = (pol_infos, [Stack._zarr_complex_source(zarr_path, info['burst_path'],
-                                                                                   info['meta'], storage_options)
+                                                                                   info['meta'], storage_options, info['amplitude'])
                                                          for info in pol_infos])
             # the dask chunks of every grid: chunk2d logic on the disk chunks of the first polarization's data
             chunks = Stack._load_chunks(pol_sources[polarizations[0]][1][0][1], _load_target_mb, floors)
@@ -3079,7 +3284,8 @@ class Stack:
             urls = _local_abspath(urls)
             zarr_path = urls  # Store for delayed loading
             # one read of the root's consolidated metadata: every group is taken from this tree in memory
-            tree = xr.open_datatree(urls, engine='zarr', consolidated=True, zarr_format=3, chunks=None)
+            tree = xr.open_datatree(urls, engine='zarr', consolidated=True, zarr_format=3, chunks=None,
+                                    backend_kwargs={'storage_options': storage_options})
             groups = list(tree.children)
             dss = [store_open_group_delayed(zarr_path, tree, group)
                    for group in tqdm(groups, desc='Loading Dataset...'.ljust(25))]
@@ -3146,6 +3352,7 @@ class Stack:
                     burst_infos.append({
                         'url': burst_url,
                         'polarization': polarization,
+                        'amplitude': 'im' not in bds,
                         'burst_name': burst_name.replace(polarization, 'XX'),
                         'shape': shape,
                         'date': date,
@@ -3165,7 +3372,8 @@ class Stack:
                         key=lambda x: x['date']
                     )
                     pol_sources[polarization] = (pol_infos, [Stack._zarr_complex_source(
-                        info['url'], '', Stack._get_zarr_slc_meta(info['url'], '', storage_options), storage_options)
+                        info['url'], '', Stack._get_zarr_slc_meta(info['url'], '', storage_options), storage_options,
+                        info['amplitude'])
                                                              for info in pol_infos])
                 # the dask chunks of every grid: chunk2d logic on the disk chunks of the first polarization's data
                 chunks = Stack._load_chunks(pol_sources[polarizations[0]][1][0][1], _load_target_mb, floors)
@@ -3281,9 +3489,9 @@ class Stack:
         (it defines the coregistration geometry).
 
         An offset that is not above the noise level is not applied: an overlap
-        whose double-difference coherence |sum dd| / sum |dd| is at or below
-        trend2d's noise level at degree 0 (M = 1; the effective count of the
-        magnitude-weighted sum is (sum |dd|)^2 / sum |dd|^2) contributes nothing
+        whose double-difference coherence |sum dd / |dd|| / n (unit phasors of
+        its n valid pixels, so that a few bright pixels do not decide it) is at
+        or below trend2d's noise level at degree 0 (M = 1) contributes nothing
         to the solve, and a burst left without a significant overlap gets
         offset 0 (the angle of a noise sum is not an offset).
         The residual of a date is taken over its significant overlaps; a date
@@ -3298,7 +3506,7 @@ class Stack:
         ----------
         ref : int or str, optional
             Reference date: a position in the dates (negative counts from the end) or a date string,
-            matched to the day as in predict(). Default is 0 (first date).
+            matched to the day in every burst's own dates. Default is 0 (first date).
             The reference date gets zero correction.
         polarization : str, optional
             Polarization to use for offset estimation. Auto-detected if
@@ -3316,6 +3524,13 @@ class Stack:
                 Phase-corrected Stack, each burst with the 'residual' variable (date,).
             If return_residuals is True:
                 (corrected_stack, residuals) where residuals is list[float].
+
+        Raises
+        ------
+        KeyError
+            A burst does not hold the date ref.
+        ValueError
+            Bursts of one path hold different dates, or ref is at different positions in the paths.
 
         Examples
         --------
@@ -3348,8 +3563,19 @@ class Stack:
         n_dates = sample_da.sizes['date']
         dates = sample_da.coords['date'].values
 
-        # Resolve reference date index: a date is matched to the day (the dates carry the time of day)
-        ref_idx = Batch._ref_index(ref, dates)
+        # the dates are aligned by position: the bursts of one path must hold the same days
+        burst_dates = {bid: self[bid].coords['date'].values for bid in ids}
+        _check_positions(burst_dates, 'align')
+
+        # Resolve reference date index: a date is matched to the day in every burst, and is one position in all of them
+        if isinstance(ref, (int, np.integer)):
+            ref_idx = Batch._ref_index(ref, dates)
+        else:
+            refs = _date_positions(burst_dates, ref, 'align')
+            ref_idx = refs[ids[0]]
+            other = next((bid for bid in ids if refs[bid] != ref_idx), None)
+            if other is not None:
+                raise ValueError(f'align(): {ref} is position {ref_idx} in burst {ids[0]} and {refs[other]} in burst {other}')
 
         def with_residual(stack, residuals):
             """Every burst with the per-date 'residual' variable (rad, float32); the grids untouched."""
@@ -3407,32 +3633,37 @@ class Stack:
         if debug:
             print(f'Computing {n_total_dds} double differences...', flush=True)
 
-        # Build lazy dask graphs that reduce each overlap DD to two scalars (complex sum
-        # and valid count). dask.compute() schedules them in parallel across workers;
-        # each worker materializes only one overlap region at a time, and only the
-        # scalar results are returned — full DD arrays are never collected to the client.
-        dd_keys = []    # (d_rep, k) for result indexing
-        dd_sums = []    # lazy scalar: nansum of DD complex values
-        dd_counts = []  # lazy scalar: count of finite pixels
-        dd_abs = []     # lazy scalar: nansum of |DD|
-        dd_abs2 = []    # lazy scalar: nansum of |DD|^2 (both for the significance gate)
-        for d_rep in rep_dates:
-            for k, (id1, id2) in enumerate(overlap_pairs):
-                y_sl, x_sl = overlap_slices[(id1, id2)]
-                da1_ov = self[id1][polarization].sel(y=y_sl, x=x_sl)
-                da2_ov = self[id2][polarization].sel(y=y_sl, x=x_sl)
-                dd_sum, dd_count, dd_a, dd_a2 = utils_align.double_difference_sums(da1_ov.isel(date=ref_idx), da1_ov.isel(date=d_rep),
-                                                                      da2_ov.isel(date=ref_idx), da2_ov.isel(date=d_rep))
-                dd_sums.append(dd_sum)
-                dd_counts.append(dd_count)
-                dd_abs.append(dd_a)
-                dd_abs2.append(dd_a2)
-                dd_keys.append((d_rep, k))
+        # One task per overlap and repeat date reduces the double difference to two scalars (utils_align.double_difference_sums):
+        # it reads the overlap strips of its two bursts at the reference and at the repeat date. Only the scalars are returned,
+        # the DD arrays are never collected to the client.
+        import uuid
+        from dask._task_spec import Task
+        from dask.delayed import Delayed
+        from dask.highlevelgraph import HighLevelGraph
+        from .utils_dask import window_blocks
+        name = f'align-{uuid.uuid4().hex}'
+        layer, strips = {}, []
+        each_date = [(d, d + 1) for d in range(n_dates)]
+        for k, (id1, id2) in enumerate(overlap_pairs):
+            y_sl, x_sl = overlap_slices[(id1, id2)]
+            # both strips on the common coordinates; the dates of two bursts differ and are combined by position
+            pair = xr.align(*[self[bid][polarization].sel(y=y_sl, x=x_sl).transpose('date', 'y', 'x') for bid in (id1, id2)],
+                            join='inner', exclude=['date'])
+            arrays = [da.data if da.chunks else dask.array.from_array(da.data, chunks=da.shape) for da in pair]
+            strips += arrays
+            windows1, windows2 = [window_blocks(arr, each_date, (0, arr.shape[1]), (0, arr.shape[2])) for arr in arrays]
+            for d_rep in rep_dates:
+                parts = [windows1[ref_idx], windows1[d_rep], windows2[ref_idx], windows2[d_rep]]
+                key = (name, d_rep, k)
+                layer[key] = Task(key, utils_align.double_difference_sums, [plan for _, plan in parts],
+                                  *[ref for refs, _ in parts for ref in refs])
+        graph = HighLevelGraph.from_collections(name, layer, dependencies=strips)
 
         # ONE OVERLAP PAIR PER DASK WORKER in each dask.compute(), its double differences of every repeat date, returning
         # only scalars: a pair needs the overlap strips of its two bursts. One call for all pairs held most of the stack in
         # the workers at once, and one call per pair left all the workers but one idle (Türkiye 2023, 76 bursts: 2.2 s
         # against 15.5 s). Batches of the worker count, whatever the sizes of the overlaps; without a Client, one pair at a time.
+        # A batch reads each of its bursts once, so the pairs that share a burst go into the same batch (overlap_batches).
         print('WARNING: Stack.align() is not lazy: it computes the burst overlaps of the stack now; '
               'later changes to the input stack do not reach its corrections.', flush=True)
         from distributed import get_client
@@ -3441,20 +3672,11 @@ class Stack:
         except ValueError:
             print('WARNING: Stack.align(): no dask Client, the overlap pairs are computed one at a time.', flush=True)
             n_workers = 1
-        n = len(dd_keys)
-        sums, counts, abss, abs2s = [None] * n, [None] * n, [None] * n, [None] * n
-        for first in range(0, len(overlap_pairs), n_workers):
-            batch = set(range(first, min(first + n_workers, len(overlap_pairs))))
-            idx = [i for i, (_, kk) in enumerate(dd_keys) if kk in batch]
-            values = dask.compute(*[dd_sums[i] for i in idx], *[dd_counts[i] for i in idx],
-                                  *[dd_abs[i] for i in idx], *[dd_abs2[i] for i in idx])
-            m = len(idx)
-            for j, i in enumerate(idx):
-                sums[i], counts[i], abss[i], abs2s[i] = values[j], values[m + j], values[2 * m + j], values[3 * m + j]
-
         dd_stats = {}
-        for i, key in enumerate(dd_keys):
-            dd_stats[key] = utils_align.double_difference(sums[i], counts[i], abss[i], abs2s[i])
+        for batch in utils_align.overlap_batches(overlap_pairs, n_workers):
+            keys = [(d_rep, k) for k in batch for d_rep in rep_dates]
+            for key, sums in zip(keys, dask.compute(*[Delayed((name,) + key, graph, layer=name) for key in keys])):
+                dd_stats[key] = utils_align.double_difference(*sums)
 
         # Solve per-date global least-squares
         corrections = np.zeros((n_bursts, n_dates))
@@ -3559,7 +3781,10 @@ class Stack:
         pairs : list, np.ndarray, or pd.DataFrame
             Pairs of dates as [(ref1, rep1), (ref2, rep2), ...].
             Dates can be indices (int) or dates (string, datetime64,
-            Timestamp), matched to the day. [] pairs every date of each
+            Timestamp), matched to the day in each burst's own dates. An
+            index is the same position in every burst: bursts of one path
+            must hold the same day there, bursts of different paths are
+            combined by position. [] pairs every date of each
             burst with its reference (the reference with itself included);
             a None inside a pair is the burst's reference date.
         baseline : str or None, default 'BPR'
@@ -3577,6 +3802,13 @@ class Stack:
             coordinates BPR (rep - ref) and, when the store has them, the
             baseline triples baseline_start/center/end (m) and
             alpha_start/center/end (deg): the baseline vector rep - ref.
+
+        Raises
+        ------
+        KeyError
+            A burst does not hold a date of the pairs.
+        ValueError
+            Bursts of one path hold different days at an index of the pairs.
 
         Examples
         --------
@@ -3597,15 +3829,19 @@ class Stack:
 
         keys = list(self.keys())
         bursts = {k: self[k] for k in keys}
-        dates0 = np.asarray(bursts[keys[0]].coords['date'].values)
+        dates = {k: np.asarray(bursts[k].coords['date'].values) for k in keys}
 
-        # a date is its position in the first burst's dates, matched to the day; an index goes to isel() as given
+        # a date is its position in each burst's own dates, looked up once for all bursts; an index goes to isel() as given
         # (converting the whole array first turned dates into a string or datetime64 array, which isel() rejects)
-        def _index(d, row):
-            try:
-                return Batch._ref_index(d, dates0)
-            except (KeyError, TypeError) as e:
-                raise type(e)(f'pairs(): {d!r} in pair {list(row)}: {e.args[0]}') from e
+        found = {}
+
+        def _index(k, d, row):
+            if str(d) not in found:
+                try:
+                    found[str(d)] = _date_positions(dates, d, 'pairs')
+                except TypeError as e:
+                    raise TypeError(f'pairs(): {d!r} in pair {list(row)}: {e.args[0]}') from e
+            return found[str(d)][k]
 
         # THE REFERENCE of each burst for a None and for []: _atmosphere_reference, the rule of the atmosphere phases.
         # ref given: that date in every burst (checked here); else each burst's smallest |baseline|, computed only when a
@@ -3619,8 +3855,12 @@ class Stack:
             return 0 if refs is None else refs[k]
 
         # EACH BURST its own index pairs: a None or [] names the burst's own reference
-        idx = {k: utils_baseline.pair_indices(pairs, bursts[k].sizes['date'], lambda k=k: reference(k), _index)
+        idx = {k: utils_baseline.pair_indices(pairs, bursts[k].sizes['date'], lambda k=k: reference(k),
+                                              lambda d, row, k=k: _index(k, d, row))
                for k in keys}
+        # the entries given as positions name one day per path
+        _check_positions(dates, 'pairs', sorted({d for row in pairs for d in (row if isinstance(row, (list, tuple, np.ndarray)) else [row])
+                                                 if isinstance(d, (int, np.integer))}))
 
         # Check for duplicate pairs
         for k in keys:
@@ -3801,8 +4041,8 @@ class Stack:
                 f'phase must be Batch (unwrapped phase), got {type(phase).__name__}.'
             )
 
-    def _displacement_component(self, phase: Batch, transform: Batch = None, func=None, suffix: str = '') -> Batch:
-        """Internal helper to scale LOS displacement by an incidence-based function (e.g., cos/sin).
+    def _displacement_component(self, phase: Batch, transform: Batch = None, func=None, suffix: str = '', look: bool = False) -> Batch:
+        """Internal helper to scale LOS displacement by a function of the incidence and, with look=True, of the look azimuth.
 
         Delegates like displacement_los(): ONE conversion, Batch._displacement_component(transform, func), which converts the
         grids, passes every other variable through and takes a Batch of DataArrays directly, so
@@ -3813,17 +4053,17 @@ class Stack:
         # incidence on the phase's own grid, reading no raster
         if transform is None:
             transform = self
-        return phase._displacement_component(transform, func=func, suffix=suffix)
+        return phase._displacement_component(transform, func=func, suffix=suffix, look=look)
 
     def displacement_vertical(self, phase: Batch, transform: Batch = None) -> Batch:
-        """Compute vertical displacement (meters) from unwrapped phase and incidence."""
+        """Compute vertical displacement (meters, up positive) from unwrapped phase, as Batch.displacement_vertical()."""
         import xarray as xr
         return self._displacement_component(phase, transform, func=xr.ufuncs.cos, suffix='vertical')
 
     def displacement_eastwest(self, phase: Batch, transform: Batch = None) -> Batch:
-        """Compute east-west displacement (meters) from unwrapped phase and incidence."""
+        """Compute east-west displacement (meters, east positive) from unwrapped phase, as Batch.displacement_eastwest()."""
         import xarray as xr
-        return self._displacement_component(phase, transform, func=xr.ufuncs.sin, suffix='eastwest')
+        return self._displacement_component(phase, transform, func=xr.ufuncs.sin, suffix='eastwest', look=True)
 
     def align_elevation(self, **kwargs) -> "Stack":
         """Deprecated: elevation is now consistent across bursts at transform time.
@@ -3893,7 +4133,12 @@ class Stack:
             ref_doppler, rep_doppler, doppler (the Doppler centroid difference rep - ref, Hz) and
             ref_doppler_bandwidth, rep_doppler_bandwidth, doppler_bandwidth (the processed azimuth
             bandwidth of the two dates and their difference, Hz). ``filter()`` keeps them. Has custom
-            plot() and hist() methods.
+            plot() and hist() methods. The dates and baselines are the first burst's.
+
+        Raises
+        ------
+        ValueError
+            Bursts of one path hold different dates.
 
         Examples
         --------
@@ -3907,7 +4152,8 @@ class Stack:
         from .Baseline import Baseline
 
         # Get baseline table: date -> BPR
-        # Extract BPR per date from first burst (all bursts have same dates)
+        # Extract BPR per date from first burst: the bursts of its path hold the same days (checked below), those of another
+        # path are combined with it by position
         if not self:
             return Baseline()
 
@@ -3916,6 +4162,7 @@ class Stack:
 
         if 'date' not in first_ds.dims:
             raise ValueError("Stack must have 'date' dimension to compute baselines")
+        _check_positions({k: self[k].coords['date'].values for k in self.keys()}, 'baseline')
 
         # Normalize to date only (no time component)
         dates = pd.DatetimeIndex(first_ds.coords['date'].values).normalize()

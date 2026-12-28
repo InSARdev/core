@@ -50,18 +50,22 @@ def _subtract_date_from_pair(first, second):
     # dim0 chunks (63,63,...,31) while first has merged (1165,) chunks.
     # Without this, the multiply triggers an implicit rechunk of first
     # that re-reads the full upstream graph 19× per spatial tile.
-    ref_var = next(v for v in first[key0].data_vars if first[key0][v].ndim >= 3)
-    ref_chunks = first[key0][ref_var].data.chunks
+    # Each burst has its own grid and chunks. The product joins by the pair label, and
+    # pairs() numbers the screens from 0: they take the labels of the data, which keep
+    # their original ones after a selection of pairs.
     for batch in (screen_ref, screen_rep):
         for key in batch:
-            ds = batch[key]
+            if key not in first:
+                continue
+            ref_var = next(v for v in first[key].data_vars if first[key][v].ndim >= 3)
+            ref_chunks = first[key][ref_var].data.chunks
+            ds = batch[key].assign_coords(pair=first[key].pair.values)
             rechunked = {}
             for v in ds.data_vars:
                 da_xr = ds[v]
                 if da_xr.ndim >= 3 and hasattr(da_xr.data, 'chunks') and da_xr.data.chunks != ref_chunks:
                     rechunked[v] = da_xr.chunk(dict(zip(da_xr.dims, ref_chunks)))
-            if rechunked:
-                batch[key] = ds.assign(rechunked)
+            batch[key] = ds.assign(rechunked)
     return utils_complex.screens(first, screen_ref, screen_rep)
 
 
@@ -992,7 +996,7 @@ class Batches(tuple):
             If False (default), link disconnected components using ILP.
             If True, keep components separate and return conncomp labels.
         conncomp_size : int
-            Minimum pixels for a connected component. Default 1000.
+            Minimum pixels for a connected component: a smaller one is NaN. Default 1000.
         conncomp_gap : int or None
             Maximum pixel distance between connectable components.
         conncomp_linksize : int
@@ -1268,6 +1272,11 @@ class Batches(tuple):
         Perform Seasonal-Trend decomposition using LOESS (STL).
 
         Expects Batches with [Batch (time series data)]. No weight parameter needed.
+
+        The series is resampled to regular dates by linear interpolation between the
+        finite dates of each pixel, so a date without data (NaN) is treated as an absent
+        date. The result is NaN before the first and after the last finite date of the
+        pixel, and on all dates when it has fewer than two finite dates.
 
         Parameters
         ----------

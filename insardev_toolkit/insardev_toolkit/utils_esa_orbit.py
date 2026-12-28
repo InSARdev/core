@@ -43,7 +43,7 @@ refused (``check_no_orbit``). A window cut at the end of its set, a jump or a jo
 stays within 5 mm).
 
 The functions are pure (no file access) except ``orbit_vectors``, which reads the repository over HTTP through a session that
-never reads ~/.netrc (``_NetrcFreeSession``).
+never reads ~/.netrc (``HTTP._NetrcFreeSession``).
 
 Facts for a future switch of orbit source (2026-11-23):
 - The repository: https://ersorbits.insar.dev/, one set per satellite and UTC day; a scene takes the set of its first line's
@@ -64,6 +64,8 @@ import zipfile
 
 import numpy as np
 import requests
+
+from .HTTP import _NetrcFreeSession
 
 # the repository and its satellite folders
 BASE_URL = 'https://ersorbits.insar.dev/'
@@ -765,79 +767,6 @@ def window(satellite, start, stop):
     first = int(np.floor((_seconds(start, epoch) - MARGIN) / step))
     last = int(np.ceil((_seconds(stop, epoch) + MARGIN) / step))
     return epoch + np.arange(first, last + 1, dtype=np.int64) * step * np.timedelta64(1_000_000_000, 'ns')
-
-
-class _NoAuth(requests.auth.AuthBase):
-    """
-    The authentication of a _NetrcFreeSession: none, the request passes unchanged. A session with an auth never looks up
-    ~/.netrc for a request (requests reads it only for a session and a request without one), and the environment's
-    proxies still apply.
-    """
-
-    def __call__(self, request):
-        """
-        The request, unchanged.
-
-        Parameters
-        ----------
-        request : requests.PreparedRequest
-            The request.
-
-        Returns
-        -------
-        requests.PreparedRequest
-
-        Examples
-        --------
-        >>> _NoAuth()(requests.Request('GET', 'https://ersorbits.insar.dev/').prepare()).url
-        'https://ersorbits.insar.dev/'
-        """
-        return request
-
-
-class _NetrcFreeSession(requests.Session):
-    """
-    The HTTP session of every ESA module (the orbit reads here, ESA's catalogue queries and downloads): it never reads
-    ~/.netrc. Its auth (_NoAuth) skips the netrc lookup of every request, and rebuild_auth that of every redirect (requests
-    reads the netrc entry of the redirect's host there whatever the session's auth). The environment's proxies and CA bundle
-    apply as usual.
-    """
-
-    def __init__(self):
-        """
-        A new session with no credentials.
-
-        Examples
-        --------
-        >>> _NetrcFreeSession().auth is not None
-        True
-        """
-        super().__init__()
-        self.auth = _NoAuth()
-
-    def rebuild_auth(self, prepared_request, response):
-        """
-        On a redirect, drop the Authorization header when the host changes, as requests does, and never add one from
-        ~/.netrc.
-
-        Parameters
-        ----------
-        prepared_request : requests.PreparedRequest
-            The redirected request.
-        response : requests.Response
-            The redirect answer.
-
-        Returns
-        -------
-        None
-
-        Examples
-        --------
-        >>> _NetrcFreeSession().rebuild_auth(prepared_request, response)
-        """
-        headers = prepared_request.headers
-        if 'Authorization' in headers and self.should_strip_auth(response.request.url, prepared_request.url):
-            del headers['Authorization']
 
 
 def _fetch(session, url, limit, retries=10, wait=3.0, timeout=(10, 120)):

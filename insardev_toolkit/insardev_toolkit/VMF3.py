@@ -15,7 +15,7 @@ from .utils_atmosphere import AtmosphereModel
 class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
     """Download the VMF3 grids of TU Wien as 1-degree tiles, one NetCDF4 file per tile and 6-hour epoch, with a VRT index.
 
-    Only the lines of the requested nodes are fetched, by byte range; a grid file whose layout check fails is fetched whole, with a warning.
+    Only the lines of the requested nodes are fetched, by byte range, and the node heights once per download; a grid file whose layout check fails is fetched whole, with a warning.
     """
 
     url = 'https://vmf.geo.tuwien.ac.at/trop_products/GRID/1x1/VMF3/VMF3_{product}/{year}/VMF3_{yyyymmdd}.H{hh}'
@@ -122,7 +122,7 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
         import math
         import requests
         import time
-        from .HTTP import send, fetch, raise_for_status, NotFound, final, attempts, returned
+        from .HTTP import send, _session, fetch, raise_for_status, NotFound, final, attempts, returned
 
         def part(start, stop):
             """The bytes [start, stop) of the grid file, read by one range request.
@@ -150,11 +150,11 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
             index[(lat, lon)] = r * self.width + c
 
         def head_answer():
-            """The HEAD answer of the file, retried as fetch() retries a GET; HTTP 404 and 410 raise NotFound at once."""
+            """The HEAD answer of the file, over the keep-alive session of fetch() and retried as fetch() retries a GET; HTTP 404 and 410 raise NotFound at once."""
             n = attempts(retries)
             for attempt in range(n):
                 try:
-                    answer = send(requests.head, url, allow_redirects=True, timeout=(10, 30), check=False)
+                    answer = send(_session().head, url, allow_redirects=True, timeout=(10, 30), check=False)
                     if answer.status_code in (404, 410):
                         raise NotFound(f'{url}: HTTP {answer.status_code}')
                     raise_for_status(answer, url)
@@ -242,7 +242,7 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
         import math
         import requests
         import time
-        from .HTTP import send, fetch, raise_for_status, NotFound, final, attempts, returned
+        from .HTTP import send, _session, fetch, raise_for_status, NotFound, final, attempts, returned
 
         def part(start, stop):
             """The bytes [start, stop) of the orography file, read by one range request.
@@ -270,11 +270,11 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
             index[(lat, lon)] = r * self.width + c
 
         def head_answer():
-            """The HEAD answer of the file, retried as fetch() retries a GET; HTTP 404 and 410 raise NotFound at once."""
+            """The HEAD answer of the file, over the keep-alive session of fetch() and retried as fetch() retries a GET; HTTP 404 and 410 raise NotFound at once."""
             n = attempts(retries)
             for attempt in range(n):
                 try:
-                    answer = send(requests.head, self.orography_url, allow_redirects=True, timeout=(10, 30), check=False)
+                    answer = send(_session().head, self.orography_url, allow_redirects=True, timeout=(10, 30), check=False)
                     if answer.status_code in (404, 410):
                         raise NotFound(f'{self.orography_url}: HTTP {answer.status_code}')
                     raise_for_status(answer, self.orography_url)
@@ -332,14 +332,14 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
                  timeout_second=3, min_rate='100KB', min_rate_window=60):
         """Download the VMF3 grids that the scenes need, cut to their 1-degree tiles, and index them in basedir/VMF3_<product>.vrt.
 
-        Each scene takes its two bracketing 6-hour epochs, and a tile file that exists is kept. A VRT that lists every item means all done: None at once.
+        Each scene takes the 6-hour epochs that bracket its start and its stop time (stopTime of its row, else the start plus 60 seconds), and a tile file that exists is kept. A VRT that lists every item means all done: None at once.
 
         A scene footprint (the geometry of a DataFrame or .df row) is read in the window, -180..180 or 0..360, in which it does not wrap (utils_grid.footprint_window): a catalogue footprint across 180, its vertices on both sides of 180, is one footprint across 180; the rows are not changed. The geometry= given with scene names is the user's area, an AOI, read by utils_grid.normalize_geometry alone: in -180..180 as given, so an area across 180 is written with continuous longitudes (179.6..180.4) or as a MultiPolygon split at 180. The extent is taken in its canonical frame, so a scene across 180 gives the tiles on both sides of 180, never the whole width. A footprint or an area with a pole inside or wider than 180 degrees raises ValueError.
 
         Parameters
         ----------
         basedir : str - The download folder.
-        scenes : pandas.DataFrame or object or list of str - A DataFrame with startTime and geometry columns, an object with such a DataFrame as .df, or Sentinel-1 scene names (the start time is taken from the name; geometry is then required).
+        scenes : pandas.DataFrame or object or list of str - A DataFrame with startTime and geometry columns and optionally stopTime (a row without it stops 60 seconds after its start), an object with such a DataFrame as .df, or Sentinel-1 scene names (the start time is taken from the name; geometry is then required).
         product : str, optional - 'OP', 'EI' or 'FC'. Default 'OP'.
         geometry : shapely geometry, optional - The area of the scenes when scenes is a list of names.
         n_jobs : int, optional - The number of concurrent download jobs, at most two per CPU. Negative values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises ValueError. Default is 8.
@@ -358,47 +358,14 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
         >>> v = VMF3()
         >>> v.download('VMF3', scenes, product='OP')  # tiles in VMF3/VMF3_OP/, index VMF3/VMF3_OP.vrt
         """
-        import re
-        import pandas as pd
+        import os
         import numpy as np
         from .HTTP import NotFound
-        from .utils_epochs import bracket, tile_cells, store
-        from .utils_grid import footprint_window, normalize_geometry
+        from .utils_epochs import scene_items, store, _items, _lists_all
 
         if product not in self.products:
             raise ValueError(f'ERROR: VMF3 product must be one of {", ".join(self.products)}, got {product!r}')
-        # scene footprints (DataFrame or .df rows), or the user's area given with scene names
-        footprints = isinstance(scenes, pd.DataFrame) or hasattr(scenes, 'df')
-        if footprints:
-            df = scenes if isinstance(scenes, pd.DataFrame) else scenes.df
-            if not {'startTime', 'geometry'} <= set(df.columns):
-                raise ValueError('ERROR: the scenes need startTime and geometry columns')
-            pairs = list(zip(df['startTime'], df['geometry']))
-        elif isinstance(scenes, (list, tuple)) and scenes and all(isinstance(s, str) for s in scenes):
-            if geometry is None:
-                raise ValueError('ERROR: scene names need geometry= for the area of the scenes')
-            pairs = []
-            for name in scenes:
-                m = re.search(r'(\d{8}T\d{6})', name)
-                if m is None:
-                    raise ValueError(f'ERROR: no start time in the scene name {name}')
-                pairs.append((pd.to_datetime(m.group(1), format='%Y%m%dT%H%M%S'), geometry))
-        else:
-            raise ValueError('ERROR: scenes must be a DataFrame with startTime and geometry, an object with .df, '
-                             'or a list of scene names')
-        if not pairs:
-            raise ValueError('ERROR: no scenes')
-        rows = set()
-        for start, geom in pairs:
-            if getattr(geom, 'bounds', None) is None:
-                raise ValueError('ERROR: a scene has no geometry')
-            # a footprint in its no-wrap window, then the extent in the canonical frame: a scene across 180 spans
-            # 179.6 .. 180.4, not -179.6 .. 179.6
-            west, south, east, north = normalize_geometry(footprint_window(geom) if footprints else geom).bounds
-            tiles = tile_cells(west, south, east, north, origin=0.5)
-            for epoch in bracket(start, 6):
-                rows.update((epoch, lon0, lat0) for lon0, lat0 in tiles)
-        items = pd.DataFrame(sorted(rows), columns=['epoch', 'lon', 'lat'])
+        items = scene_items(scenes, 'VMF3', geometry=geometry)
 
         def fetch(epoch, lon0, lat0):
             """The values of one tile at one epoch: ah, aw, zhd and zwd of its 2 x 2 nodes, and the node heights as the variable orography.
@@ -418,7 +385,6 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
                 grid = self._read_nodes(url, nodes, retries, timeout_second, min_rate, min_rate_window)
             except NotFound:
                 raise ValueError(f'ERROR: no VMF3 {product} grid for epoch {epoch:%Y-%m-%d %H:%M:%S}: {url}') from None
-            height = self._orography(nodes, retries, timeout_second, min_rate, min_rate_window)
             served = {k: {'surface': np.array([[grid[(la, lo)][k] for lo in (lon0, lon0 + 1)]
                                                 for la in (lat0, lat0 + 1)], dtype=np.float64)}
                       for k in self.keys}
@@ -427,4 +393,16 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
             return served
 
         self.bytes_requested = 0
-        return store(basedir, f'VMF3_{product}', items, fetch, n_jobs=n_jobs, joblib_backend=joblib_backend)
+        source = f'VMF3_{product}'
+        # the orography is constant: its nodes of all tiles without a file are read here, once for all epochs; a call with
+        # nothing to fetch makes no request
+        _, _, vrt, wanted, paths = _items(basedir, source, items)
+        corners = set() if _lists_all(vrt, paths) else {key[1:] for key, path in zip(wanted, paths) if not os.path.isfile(path)}
+        height = {}
+        if corners:
+            nodes = sorted({(lat0 + i, lon0 + j) for lon0, lat0 in corners for i in (0, 1) for j in (0, 1)})
+            try:
+                height = self._orography(nodes, retries, timeout_second, min_rate, min_rate_window)
+            except NotFound:
+                raise ValueError(f'ERROR: no VMF3 orography file: {self.orography_url}') from None
+        return store(basedir, source, items, fetch, n_jobs=n_jobs, joblib_backend=joblib_backend)

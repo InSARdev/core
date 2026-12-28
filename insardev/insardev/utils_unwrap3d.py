@@ -18,6 +18,8 @@ construction and no network inversion follows.
 import numpy as np
 import numba as nb
 from .utils_circular import wrap_phase, wrap_phase_scalar
+from .utils_dask import get_dask_chunk_size_mb
+from .utils_fit1d import _block_series, _blocks_of, fit1d_adjacency
 
 
 def wrap(data_pairs):
@@ -31,9 +33,70 @@ def wrap(data_pairs):
 
 
 
-@nb.njit(cache=True)
-def _unwrap3d_dates_kernel(phi, ok, i1, i2, wgt, tyr, max_iter, search,
-                           short_yr, n_short, min_disagree, min_dates, n_trend):
+@nb.njit(nogil=True, cache=True)
+def _unwrap3d_rate(tyr, series, ok, duration_yr, quantile):
+    """The rate of an unwrapped series with one constant per group of dates.
+
+    A group ends where the next valid date is more than `duration_yr` later. Each
+    group is centred on its own mean, so the unknown cycles between the groups do
+    not enter the rate.
+
+    Parameters
+    ----------
+    tyr : np.ndarray
+        (n_dates,) float64 increasing times in years.
+    series : np.ndarray
+        (n_dates,) float64 phases in radians, unwrapped inside each group.
+    ok : np.ndarray
+        (n_dates,) bool, the dates used.
+    duration_yr : float
+        The longest interval inside a group, in years.
+    quantile : np.ndarray
+        (n_dates + 1,) float64, the number of standard errors in the margin by the
+        degrees of freedom of the fit.
+
+    Returns
+    -------
+    tuple
+        The rate and its margin of error in radians per year. The rate is NaN when
+        no group has two dates; the margin is infinite when the fit has no degree
+        of freedom (the dates less the rate and one constant per group).
+
+    Examples
+    --------
+    >>> t = np.array([0., .1, .2, 1., 1.1, 1.2])
+    >>> _unwrap3d_rate(t, 5 * t + 9 * (t > .5), np.ones(6, np.bool_), 0.25, np.full(7, 3.))
+    """
+    sxx = 0.0; sxy = 0.0; syy = 0.0
+    tm = 0.0; ym = 0.0; n = 0
+    dof = -1
+    prev = -1
+    for d in range(tyr.shape[0]):
+        if not ok[d]:
+            continue
+        if prev < 0 or tyr[d] - tyr[prev] > duration_yr:
+            tm = 0.0; ym = 0.0; n = 0
+        else:
+            dof += 1
+        n += 1
+        dt = tyr[d] - tm; dy = series[d] - ym
+        tm += dt / n; ym += dy / n
+        sxx += dt * (tyr[d] - tm)
+        sxy += dt * (series[d] - ym)
+        syy += dy * (series[d] - ym)
+        prev = d
+    if sxx <= 1e-12:
+        return np.nan, np.inf
+    rate = sxy / sxx
+    if dof < 1:
+        return rate, np.inf
+    return rate, quantile[dof] * np.sqrt(max(syy - rate * sxy, 0.0) / dof / sxx)
+
+
+@nb.njit(nogil=True, cache=True)
+def _unwrap3d_dates_kernel(phi, ok, i1, i2, wgt, aptr, apair, tyr, max_iter,
+                           search, duration_yr, quantile, short_yr, n_short,
+                           min_disagree, min_dates, n_trend):
     """Temporal unwrapping on the DATES: one integer per date, not per pair.
 
     Single-look pair phase is exactly phi_i - phi_j, so the pair ambiguities
@@ -49,9 +112,14 @@ def _unwrap3d_dates_kernel(phi, ok, i1, i2, wgt, tyr, max_iter, search,
     A date that cannot be reconciled with its neighbours is DROPPED (left NaN)
     and the chain bridges it with the longer interval to the next good date,
     instead of carrying its error into every later date.
+
+    Dates further apart than `duration` share no pair. The trend fit gives each
+    such group of dates its own constant, and the cycle across the gap comes from
+    the fitted rate; the dates after a gap are NaN when the rate is not known
+    well enough to tell the cycle.
     """
     n_dates, n_pix = phi.shape
-    out = np.full((n_dates, n_pix), np.nan, dtype=np.float64)
+    out = np.full((n_dates, n_pix), np.nan, dtype=np.float32)
     n_pairs = i1.shape[0]
     # Serial on purpose: dask parallelises across blocks, and every other numba
     # kernel here is serial for the same reason. A parallel=True kernel called
@@ -124,6 +192,8 @@ def _unwrap3d_dates_kernel(phi, ok, i1, i2, wgt, tyr, max_iter, search,
                     if rate[b] < rate[a]:
                         tmpv = rate[a]; rate[a] = rate[b]; rate[b] = tmpv
             vhat = rate[nd1 // 2]
+        dv = 0.0
+        margin = np.inf
         for _tr in range(n_trend):
             for d in range(n_dates):
                 phid[d] = phi[d, px] - vhat * tyr[d]
@@ -156,13 +226,16 @@ def _unwrap3d_dates_kernel(phi, ok, i1, i2, wgt, tyr, max_iter, search,
                             continue
                         best = 1e300
                         bn = nn[d]
-                        for c in range(-search, search + 1):
+                        # the present integer first, then +-1, +-2: a date
+                        # moves only to a strictly lower cost, so one without
+                        # a partner (every candidate costs 0) keeps its integer
+                        for ic in range(2 * search + 1):
+                            c = (ic + 1) // 2 if ic % 2 else -(ic // 2)
                             cand = nn[d] + c
                             acc = 0.0
-                            for p in range(n_pairs):
+                            for k in range(aptr[d], aptr[d + 1]):
+                                p = apair[k]
                                 a = i1[p]; b = i2[p]
-                                if a != d and b != d:
-                                    continue
                                 if not (okp[a] and okp[b]):
                                     continue
                                 na = cand if a == d else nn[a]
@@ -224,23 +297,38 @@ def _unwrap3d_dates_kernel(phi, ok, i1, i2, wgt, tyr, max_iter, search,
             # The seed rate is a median over lag-1 increments only, so it carries
             # the noise of a single 12-day difference; once the series is
             # unwrapped the slope can be fit over the whole span, which is far
-            # tighter. Converges in 2-3 passes. vhat is only overwritten when
+            # tighter. Converges in 2-3 passes. No pair joins two groups of
+            # dates further apart than `duration`, so the cycle between them is
+            # not known yet: each group has its own constant in the fit, and a
+            # wrong cycle cannot tilt the rate. vhat is only overwritten when
             # another pass follows, so the emitted phid/nn/vhat always agree.
-            if _tr == n_trend - 1:
+            dv, margin = _unwrap3d_rate(tyr, Phi, okp, duration_yr, quantile)
+            if _tr == n_trend - 1 or not np.abs(dv) >= 1e-3:
                 break
-            sN = 0.0; sx = 0.0; sy = 0.0; sxx = 0.0; sxy = 0.0
-            for d in range(n_dates):
-                if okp[d]:
-                    yv = phid[d] + 2 * np.pi * nn[d] + vhat * tyr[d]
-                    sN += 1.0; sx += tyr[d]; sy += yv
-                    sxx += tyr[d] * tyr[d]; sxy += tyr[d] * yv
-            den = sN * sxx - sx * sx
-            if den <= 1e-12:
-                break
-            vnew = (sN * sxy - sx * sy) / den
-            if np.abs(vnew - vhat) < 1e-3:
-                break
-            vhat = vnew
+            vhat += dv
+        # The cycle across a gap no pair crosses comes from the fitted rate: the
+        # one that brings the step between the two dates beside the gap nearest
+        # to rate * gap. It is known only while the rate error over the gap is
+        # well under half a cycle (`margin` holds three standard errors); else
+        # the dates after the gap are NaN.
+        shift = 0.0
+        prev = -1
+        for d in range(n_dates):
+            if not okp[d]:
+                continue
+            if prev >= 0 and tyr[d] - tyr[prev] > duration_yr:
+                gap = tyr[d] - tyr[prev]
+                if margin * gap >= np.pi:
+                    for q in range(d, n_dates):
+                        if okp[q]:
+                            okp[q] = False
+                            nok -= 1
+                    break
+                shift += np.rint((Phi[d] - Phi[prev] - dv * gap) / (2 * np.pi))
+            nn[d] -= shift
+            prev = d
+        if nok < min_dates:
+            continue
         # Reject rather than alias. Wrapped phase constrains the rate only
         # modulo 2*pi/dt_min, so every solution has siblings at +-that spacing
         # that fit the observations EXACTLY -- no residual, closure or coherence
@@ -298,11 +386,11 @@ def unwrap3d_dates_array(scenes, date_values, duration=90.0, max_iter=40,
     is 3 -- there is no statistical sample-size argument for a larger floor. Requires closure-exact input (single-look scenes with per-date
     corrections only), which is what fit1d_network() + predict() produce.
     """
-    if isinstance(scenes, list):
-        scenes = np.asarray(scenes[0]) if len(scenes) == 1 else np.concatenate(
-            [np.asarray(c) for c in scenes], axis=0)
-    scenes = np.ascontiguousarray(scenes, dtype=np.complex64)
-    n_dates, ny, nx = scenes.shape
+    blocks = _blocks_of(scenes)
+    n_dates = sum(b.shape[0] for b in blocks)
+    ny, nx = blocks[0].shape[1:]
+
+    from scipy.special import ndtr, stdtrit
 
     def _as_ns(v):
         v = np.asarray(v)
@@ -316,15 +404,29 @@ def unwrap3d_dates_array(scenes, date_values, duration=90.0, max_iter=40,
     i1, i2 = np.ascontiguousarray(i1[band]), np.ascontiguousarray(i2[band])
     wgt = 1.0 / np.maximum(tyr[i2] - tyr[i1], 1e-6)
 
-    flat = scenes.reshape(n_dates, ny * nx)
-    amp = np.abs(flat)
-    okf = np.ascontiguousarray(amp > 0)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        phif = np.ascontiguousarray(
-            np.where(okf, np.angle(flat), 0.0).astype(np.float64))
-    out = _unwrap3d_dates_kernel(phif, okf, i1, i2, wgt, tyr, int(max_iter),
-                                 int(search),
-                                 float(short_days) / 365.25, int(n_short),
-                                 int(min_disagree), int(min_dates), int(n_trend))
-    return out.reshape(n_dates, ny, nx).astype(np.float32)
+    # the later date of a pair goes first: the pairs of a date then come in the
+    # order of the pair list
+    aptr, apair = fit1d_adjacency(np.stack([i2, i1], axis=1), n_dates)
 
+    # three standard errors, by the degrees of freedom of the trend fit: the error
+    # of a fit to few dates is itself uncertain (Student's distribution)
+    quantile = stdtrit(np.maximum(np.arange(n_dates + 1), 1), ndtr(3.0))
+
+    # The pixels are independent and go in batches of a quarter of the chunk
+    # size (8 bytes per date and pixel, complex64), each taken from the date
+    # blocks where they lie: the task holds its input, the float32 result and
+    # the arrays of one batch.
+    n_pix = ny * nx
+    out = np.empty((n_dates, n_pix), dtype=np.float32)
+    step = max(1, int(get_dask_chunk_size_mb() * 2**20 // 4 // (n_dates * 8)))
+    for start in range(0, n_pix, step):
+        cols = slice(start, min(start + step, n_pix))
+        series = _block_series(blocks, cols, dtype=np.complex64)
+        ok = np.abs(series) > 0
+        with np.errstate(invalid='ignore', divide='ignore'):
+            phi = np.where(ok, np.angle(series), 0.0).astype(np.float64)
+        out[:, cols] = _unwrap3d_dates_kernel(
+            phi, ok, i1, i2, wgt, aptr, apair, tyr, int(max_iter), int(search),
+            float(duration) / 365.25, quantile, float(short_days) / 365.25, int(n_short), int(min_disagree),
+            int(min_dates), int(n_trend))
+    return out.reshape(n_dates, ny, nx)

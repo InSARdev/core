@@ -14,6 +14,7 @@ import re
 # Minimal asf_search replacement (replaces ~9000 lines with ~150 lines)
 # ============================================================================
 import requests
+from .HTTP import _NetrcFreeSession
 
 # ASF/Earthdata authentication constants
 _EDL_HOST = 'urs.earthdata.nasa.gov'
@@ -123,7 +124,7 @@ def _redacted(error):
     return error
 
 
-class _ASFSession(requests.Session):
+class _ASFSession(_NetrcFreeSession):
     """Authenticated session for ASF/Earthdata downloads.
 
     Handles the NASA Earthdata Login (EDL) of an account as the asf_search library does (ASFSession.auth_with_creds).
@@ -235,12 +236,12 @@ def _asf_query(params, retries=30, timeout_second=3):
         Parsed GeoJSON response.
     """
     import time
-    from .HTTP import final, attempts, send
+    from .HTTP import final, attempts, http_post, send
     n = attempts(retries)
     for attempt in range(n):
         try:
             # (connect, read) timeouts: the catalog is slow for large granule lists
-            response = send(requests.post, _ASF_SEARCH_URL, data=params, timeout=(30, 300))
+            response = send(http_post, _ASF_SEARCH_URL, data=params, timeout=(30, 300))
             return response.json()
         except Exception as e:
             stop = final(e)
@@ -411,7 +412,7 @@ def _asf_search_split(params, retries=30, timeout_second=3):
 
 def _s1raw_aoi(geometry, km=S1RAW_AOI_KM):
     """
-    An AOI widened on the ground by km, for the Sentinel-1 RAW scene request of ASF.search.
+    An AOI widened on the ground by km, for the Sentinel-1 RAW scene request and the request groups of ASF.search.
 
     Each part of the AOI (a polygon, line or point of a multi-part geometry) is densified to 0.1 degree per edge,
     projected into a local azimuthal equidistant projection (WGS84) centred on the part, buffered there by km and
@@ -468,6 +469,54 @@ def _s1raw_aoi(geometry, km=S1RAW_AOI_KM):
     if widened.bounds[0] < -180.0:
         widened = affinity.translate(widened, xoff=360.0)
     return widened
+
+
+def _aoi_groups(geometry, km=50.0):
+    """
+    The parts of an AOI grouped by their distance, one catalog request per group (ASF.search).
+
+    The catalog joins the disjoint parts of one request into their convex hull, so an AOI of separate sites sent as one
+    MULTIPOLYGON also lists the products between the sites. Each part is widened on the ground by half of km
+    (_s1raw_aoi), and the parts whose widened areas join, directly or through other parts, are one group: parts nearer
+    than km stay in one request, so many small sites close together do not make as many requests.
+
+    Parameters
+    ----------
+    geometry : shapely geometry
+        The AOI in longitude and latitude (degrees), in its canonical frame (utils_grid.normalize_geometry).
+    km : float, optional
+        The distance on the ground in km below which two parts are joined. Default 50.
+
+    Returns
+    -------
+    list of shapely geometry
+        The groups, each a single part (a polygon counterclockwise, as the catalog reads it) or a multi-part geometry of
+        the AOI's type, in the AOI's frame. The AOI itself, as it is, when it is one part or one group.
+
+    Examples
+    --------
+    >>> import shapely
+    >>> sites = [shapely.geometry.box(33.0, 35.0, 33.2, 35.2), shapely.geometry.box(40.0, 38.0, 40.2, 38.2)]
+    >>> [group.bounds for group in _aoi_groups(shapely.geometry.MultiPolygon(sites))]
+    [(33.0, 35.0, 33.2, 35.2), (40.0, 38.0, 40.2, 38.2)]
+    """
+    import numpy as np
+    import shapely
+    from shapely import affinity
+
+    parts = shapely.get_parts(geometry)
+    if len(parts) < 2:
+        return [geometry]
+    widened = _s1raw_aoi(geometry, km / 2)
+    if widened.bounds[0] > geometry.bounds[0]:
+        # the widened AOI passed -180 and was moved past 180: back into the AOI's frame
+        widened = affinity.translate(widened, xoff=-360.0)
+    areas = shapely.get_parts(widened)
+    if len(areas) < 2:
+        return [geometry]
+    parts = np.array([shapely.geometry.polygon.orient(p, sign=1.0) if p.geom_type == 'Polygon' else p for p in parts])
+    groups = [parts[shapely.intersects(parts, area)] for area in areas]
+    return [group[0] if len(group) == 1 else type(geometry)(list(group)) for group in groups]
 
 
 # Module-like namespace for compatibility with: import asf_search; asf_search.search()
@@ -754,6 +803,10 @@ _ALOS2_LINE_BLOCK = 512
 _MIN_CROP_PIXELS = 512
 # The largest block of ALOS-2 image records read and written at once (64 MiB), below the proxy's 128 MB per range
 _ALOS2_BLOCK_BYTES = 64 * 1024 * 1024
+# The largest piece of decompressed data of a deflate-compressed ZIP member (8 MiB, ASF._inflate) and block of its image
+# records (ASF._download_alos1): a block is copied several times on its way to the file, so a small one keeps the copies small.
+# The compressed data is read in blocks of _ALOS2_BLOCK_BYTES, which name the requests of the proxy and the caches
+_INFLATE_BLOCK_BYTES = 8 * 1024 * 1024
 # The default n_jobs of every ASF download (n_jobs=None), capped at two per CPU by HTTP.download_jobs
 _ASF_JOBS = 8
 # The ALOS-2 ScanSAR subswath footprints in the catalog polygon of a scene (ASF.search: the catalog holds one polygon per
@@ -1199,11 +1252,11 @@ class ASF(progressbar_joblib):
     def _get_asf_session(self):
         """Get authenticated session for ASF downloads.
 
-        Returns plain requests.Session if no credentials (uses cache proxy).
+        Returns a session with no login if no credentials (uses cache proxy).
         """
         if self.username is None:
             # Cache proxy handles auth - just need a plain session
-            return requests.Session()
+            return _NetrcFreeSession()
         return asf_search.ASFSession().auth_with_creds(self.username, self.password)
 
     def _get_burst_url(self, original_url):
@@ -1356,7 +1409,7 @@ class ASF(progressbar_joblib):
         return exists(ASF._nisar_path(basedir, granule_id, polarization))
 
     @staticmethod
-    def _nisar_complete(basedir, granule_id, polarizations):
+    def _nisar_complete(basedir, granule_id, polarizations, frequency):
         """Whether every file of a NISAR granule already exists, for skip_exist=True.
 
         Parameters
@@ -1370,6 +1423,9 @@ class ASF(progressbar_joblib):
             of the granule that exists: the attribute granulePolarizations of the listOfPolarizations of each frequency it
             holds (the dataset's values are the file's own polarization), or, in a file written before that attribute,
             the dataset's values (then the granule's list).
+        frequency : str or list
+            The requested frequencies: 'A', 'B' or ['A', 'B']. An existing file without one that the product has raises
+            (utils_nisar.check_bands).
 
         Returns
         -------
@@ -1378,10 +1434,14 @@ class ASF(progressbar_joblib):
             An empty file raises.
         """
         from .utils_files import h5open
+        from .utils_nisar import check_bands
 
         def present(pols):
-            # every file is checked, so that an empty one raises
-            return [ASF._nisar_exists(basedir, granule_id, p) for p in pols]
+            # every file is checked, so that an empty one, or one without a requested frequency, raises
+            found = [ASF._nisar_exists(basedir, granule_id, p) for p in pols]
+            for p in (p for p, held in zip(pols, found) if held):
+                check_bands(ASF._nisar_path(basedir, granule_id, p), granule_id, p, frequency, 'science/LSAR/RSLC/swaths')
+            return found
 
         linear = ['HH', 'HV', 'VH', 'VV']
         if polarizations is None:
@@ -1416,6 +1476,48 @@ class ASF(progressbar_joblib):
         if missing:
             print(f'WARNING: Polarizations {missing} not available in {granule_id}')
         return [p for p in polarizations if p in available]
+
+    @staticmethod
+    def _nisar_band_pols(polarizations, bands, frequency, granule_id):
+        """The polarizations of a NISAR RSLC granule to download at the requested frequencies.
+
+        A granule can hold other polarizations in frequencyB than in frequencyA (such as HH and HV beside a quad-pol
+        frequencyA). A polarization that no requested frequency holds has no raster to write: it is dropped, with one
+        WARNING naming all of them (ASF._nisar_pols).
+
+        Parameters
+        ----------
+        polarizations : list or None
+            The requested polarizations; None: every one of frequencyA.
+        bands : dict
+            {frequency letter: the list of polarizations of that frequency in the granule}; 'A' is always given.
+        frequency : str or list
+            The requested frequency letters: 'A', 'B' or a list of them.
+        granule_id : str
+            The granule ID, in the texts.
+
+        Returns
+        -------
+        list of str
+            The polarizations with a raster in at least one requested frequency, never empty.
+
+        Raises
+        ------
+        ValueError
+            When no requested polarization is left.
+
+        Examples
+        --------
+        >>> ASF._nisar_band_pols(['HH'], {'A': ['HH', 'HV', 'VH', 'VV'], 'B': ['HH', 'HV']}, 'B', 'GRANULE')
+        ['HH']
+        """
+        letters = [frequency] if isinstance(frequency, str) else list(frequency)
+        where = f"frequency{'+'.join(letters)} of {granule_id}"
+        available = [p for p in bands['A'] if any(p in bands.get(letter, ()) for letter in letters)]
+        pols = ASF._nisar_pols(bands['A'] if polarizations is None else polarizations, available, where)
+        if not pols:
+            raise ValueError(f'No requested polarization in {where}')
+        return pols
 
     @staticmethod
     def _alos2_parse(granule):
@@ -1735,6 +1837,83 @@ class ASF(progressbar_joblib):
         return [p for p in polarizations if p in available]
 
     @staticmethod
+    def _stored_lines(paths, lines, record_length):
+        """
+        The lines of the source image that the first existing one of some cropped ALOS image files holds.
+
+        Parameters
+        ----------
+        paths : list of str
+            The image files of the other polarizations of the product.
+        lines : int
+            The number of lines of the source image.
+        record_length : int
+            The record length of the source image.
+
+        Returns
+        -------
+        tuple or None
+            (path, start, end): the file and its 0-based lines of the source image, end exclusive
+            (utils_alos2_ceos.crop_lines). None when no file exists.
+
+        Raises
+        ------
+        ValueError
+            When the file holds lines beyond the source image.
+
+        Examples
+        --------
+        >>> ASF._stored_lines(['118_6360_343/AL1_118_6360_343_20070205_HH.img'], 18432, 37788)
+        """
+        import os
+        from .utils_files import exists
+        from .utils_alos2_ceos import crop_lines, DESCRIPTOR
+        for path in paths:
+            if exists(path):
+                with open(path, 'rb') as f:
+                    start, end = crop_lines(f.read(DESCRIPTOR + 16), record_length)
+                if end > lines:
+                    raise ValueError(f"{os.path.basename(path)} holds lines {start}..{end}, beyond the {lines} lines of "
+                                     f"the product")
+                return path, start, end
+        return None
+
+    @staticmethod
+    def _added_window(window, stored):
+        """
+        The line window of a polarization added to a stored one: the stored lines, as the polarizations of a date are read by
+        the same lines.
+
+        Parameters
+        ----------
+        window : tuple of int
+            (start, end), the lines the request needs.
+        stored : tuple
+            (path, start, end) of the stored image (ASF._stored_lines).
+
+        Returns
+        -------
+        tuple of int
+            (start, end) of the stored image.
+
+        Raises
+        ------
+        ValueError
+            When the stored lines do not hold the window.
+
+        Examples
+        --------
+        >>> ASF._added_window((1024, 2048), ('118_6360_343/AL1_118_6360_343_20070205_HH.img', 512, 2560))
+        (512, 2560)
+        """
+        import os
+        path, start, end = stored
+        if window[0] < start or window[1] > end:
+            raise ValueError(f"lines {window[0]}..{window[1]} are needed and {os.path.basename(path)} holds {start}..{end}: "
+                             f"download all polarizations in one call with skip_exist=False")
+        return start, end
+
+    @staticmethod
     def _alos1_complete(basedir, info, polarizations):
         """
         Whether every file of an ALOS-1 product already exists, for skip_exist=True, without network.
@@ -2010,6 +2189,8 @@ class ASF(progressbar_joblib):
             - 'A': frequencyA (20MHz bandwidth, ~7m range resolution, ~10GB per scene)
             - 'B': frequencyB (5MHz bandwidth, ~25m range resolution, ~1.5GB per scene)
             - ['A', 'B']: Both frequencies in same file (~14GB per scene)
+            An RSLC polarization that no requested band of the granule holds (such as VH and VV of a quad-pol frequencyA
+            beside a dual-pol frequencyB, with 'B') gets a WARNING and is skipped; with none left, ValueError.
         bbox : tuple or None, optional (NISAR only)
             Bounding box in WGS84 coordinates: (west, south, east, north). A bbox across 180 degrees is taken in
             any spelling (-180..180, 0..360, a west edge below -180, or wrapped with west > east) and normalized
@@ -2036,6 +2217,9 @@ class ASF(progressbar_joblib):
             512 lines or 512 range samples of the bbox (the part of the bbox inside the image on the orbit of the
             leader file, utils_envisat.bbox_extent; ESA.download's minimum) is not stored either, with one WARNING
             naming both counts: a smaller block is practically an empty crop. The same 20 km minimum and checks apply.
+            A polarization added to a stored one of the same product takes the stored lines, as all polarizations of a
+            date hold the same lines; when they do not hold the bbox, it is not stored and the WARNING names both line
+            ranges: download all polarizations in one call with skip_exist=False.
             ALOS-1: the same as ALOS-2, for the whole product image (the part of the bbox it holds at the image's
             Doppler centroid). An ALOS-1 raw (L1.0) frame keeps the lines that
             hold every echo of the transform's grid: its beam-centre lines widened on each side by half the synthetic
@@ -2047,7 +2231,9 @@ class ASF(progressbar_joblib):
             not intersect scene'), and one whose pulses lie in RRSD granules that do not join raises too. The same 20 km
             minimum and checks apply.
         session : asf_search.ASFSession, optional
-            Authenticated session. Created automatically if None.
+            Authenticated session. Created automatically if None. Without an account its requests go to the cache proxy:
+            a session that sends a user name and password raises a ValueError before any request (HTTP.refuse_password);
+            one with a token passes.
         n_jobs : int or None, optional
             Parallel download jobs, at most two per CPU this process may use (a larger number is capped, with a
             note). Negative values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises ValueError.
@@ -2061,7 +2247,10 @@ class ASF(progressbar_joblib):
             are written again, its annotation with the newest published orbit. The files of a NISAR granule are those of the requested polarizations, or with
             polarization=None those the product has, read from the metadata of a file of the granule that exists
             (with none, every file is missing). Only the missing files are downloaded, and a granule whose files
-            all exist is skipped without network access. The NISAR bbox checks apply to every download that will
+            all exist is skipped without network access. A NISAR file (RSLC or RRSD) holds the frequencies it was downloaded with:
+            an existing one without a requested frequency that the product has raises a ValueError before any download, as
+            a call for the other frequency would replace the stored one; frequency=['A', 'B'] with skip_exist=False stores
+            both. The NISAR bbox checks apply to every download that will
             happen, and to nothing else. The files of an ALOS-2 subswath are its .led and the .img of every
             polarization to download, known from the ID alone: a subswath whose files all exist is skipped without
             network access and without an account. The files of an ALOS-1 product are its .led and the .img (.raw for
@@ -2137,7 +2326,8 @@ class ASF(progressbar_joblib):
         ValueError
             compress=True without origin ('ASF compress reads .gz files from an origin: give origin.'), before any request;
             and the refusals named above (an ID, a polarization, the NISAR frequency, the bbox, origin with a session),
-            before any request.
+            before any request; a NISAR RSLC granule with no requested polarization in the requested bands, once its
+            metadata is read.
 
         Examples
         --------
@@ -2236,6 +2426,9 @@ class ASF(progressbar_joblib):
             if session is not None and _store is None:
                 raise ValueError('ASF origin and session cannot be given together.')
             origin = text
+        elif session is not None and self.username is None and _store is None:
+            from .HTTP import refuse_password
+            refuse_password(session)
         if _store is not None:
             # upload: the cache route or the origin, never an ASF session
             if session is not None:
@@ -2286,10 +2479,10 @@ class ASF(progressbar_joblib):
             s1raw_needed = [b for b in dict.fromkeys(s1raw_ids) if not raw_exists(basedir, b)]
             # Filter NISAR granules that need download: a granule with a missing file; the downloaders then skip its
             # files that exist, so only the missing ones are downloaded
-            nisar_needed = [g for g in nisar_granules if not self._nisar_complete(basedir, g, pols)]
+            nisar_needed = [g for g in nisar_granules if not self._nisar_complete(basedir, g, pols, frequency)]
             # NISAR raw (RRSD) frames with a missing file (utils_nisar.raw_complete: the files of its RSLC fileID)
             nisarraw_needed = [i for i in dict.fromkeys(nisarraw_ids)
-                               if not utils_nisar.raw_complete(basedir, i[:-len('-RRSD')], pols)]
+                               if not utils_nisar.raw_complete(basedir, i[:-len('-RRSD')], pols, frequency)]
             # ALOS-2 subswaths with a missing file (the polarizations of a product follow from its mode)
             alos2_needed = [i for i, p in alos2_pols.items()
                             if p and not self._alos2_complete(basedir, alos2_info[i], p)]
@@ -2337,7 +2530,7 @@ class ASF(progressbar_joblib):
         if session is None and origin is None and _store is None:
             session = self._get_asf_session()
         elif session is None and s1_needed:
-            session = requests.Session()
+            session = _NetrcFreeSession()
 
         results = []
 
@@ -2479,7 +2672,7 @@ class ASF(progressbar_joblib):
             If None, use polarization from burst name.
             If list, replace polarization in burst name with each requested pol.
         session : asf_search.ASFSession or requests.Session
-            Session that every burst request is sent through (send(session.get, ...)), created by download().
+            Session that every burst request is sent through (HTTP.session_get), created by download().
         n_jobs : int or None
             Parallel burst downloads (joblib), at most two per CPU this process may use (a larger number is capped,
             with a note). Negative values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises ValueError.
@@ -2547,8 +2740,8 @@ class ASF(progressbar_joblib):
         from tifffile import TiffFile
         from .utils_S1 import measurement_path, slc_shape, tiff_data_offset, write_slc, burst_xmls, iw2_annotation_xml, PAIRS_TIFF_OFFSET
         from .utils_S1 import processing_record
-        from .utils_files import exists, EmptyFileError, write_file
-        from .HTTP import final, attempts, send, read_body, iter_body, _inflate
+        from .utils_files import exists, EmptyFileError, temporary_name, write_file
+        from .HTTP import final, attempts, send, session_get, read_body, iter_body, _inflate
         import xmltodict
         import zlib
         from xml.etree import ElementTree
@@ -2659,12 +2852,12 @@ class ASF(progressbar_joblib):
             # slower than min_rate is cut (HTTP.read_body, HTTP.iter_body) and retried
             if not compress or store is not None:
                 if origin is not None:
-                    with send(session.get, url, stream=True, timeout=(10, 300),
+                    with send(session_get(session), url, stream=True, timeout=(10, 300),
                               headers={'Accept-Encoding': 'gzip'}) as response:
                         return read_body(response, min_rate, min_rate_window), response
-                with send(session.get, url, stream=True, timeout=(10, 300)) as response:
+                with send(session_get(session), url, stream=True, timeout=(10, 300)) as response:
                     return read_body(response, min_rate, min_rate_window), response
-            with send(session.get, url + '.gz', stream=True, timeout=(10, 300),
+            with send(session_get(session), url + '.gz', stream=True, timeout=(10, 300),
                       headers={'Accept-Encoding': 'identity'}) as response:
                 return inflated(iter_body(response, min_rate, min_rate_window), f'download of {url}.gz'), response
 
@@ -2678,21 +2871,24 @@ class ASF(progressbar_joblib):
             else:
                 extra = {'headers': {'Accept-Encoding': 'identity'}}
                 asked, gz = url + '.gz', f'download of {url}.gz'
-            with send(session.get, asked, stream=True, timeout=(10, 300), **extra) as response, open(part, 'wb') as f:
+            with send(session_get(session), asked, stream=True, timeout=(10, 300), **extra) as response, open(part, 'wb') as f:
                 body = iter_body(response, min_rate, min_rate_window)
                 for piece in (body if gz is None else decoded(body, gz)):
                     f.write(piece)
             return response
 
         def tiff_part(properties):
-            # the temporary file of a burst's TIFF while it is downloaded, checked and stored: <burst>.tiff.part in the
-            # burst's measurement folder, or <key>.part beside the stored answer of an upload
+            # the temporary file of a burst's TIFF while it is downloaded, checked and stored, in the burst's measurement
+            # folder, or beside the stored answer of an upload. Its name is new at every call (temporary_name), so that
+            # two calls for one burst, also in two processes, never write into one file
             if store is not None:
-                return store_path(properties['url']) + '.part'
-            return os.path.join(basedir, properties['burst']['fullBurstID'], 'measurement',
-                                f"{properties['fileID']}.tiff.part")
+                path = store_path(properties['url'])
+            else:
+                path = os.path.join(basedir, properties['burst']['fullBurstID'], 'measurement', f"{properties['fileID']}.tiff")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            return temporary_name(path)
 
-        def download_burst(result, basedir, session, orbit):
+        def download_burst(result, basedir, session, orbit, part):
             properties = result.geojson()['properties']
             #print ('result properties', properties)
             burst = properties['fileID']
@@ -2875,8 +3071,8 @@ class ASF(progressbar_joblib):
                     return
 
             # download tif if needed
-            part = None
-            if store is None and measurement_exists():
+            tif_exist = store is None and measurement_exists()
+            if tif_exist:
                 # validate existing file dimensions
                 actual_lines, actual_samples = slc_shape(tif_file)
                 if actual_lines != lines_per_burst or actual_samples != samples_per_burst:
@@ -2887,8 +3083,6 @@ class ASF(progressbar_joblib):
                 # Download the TIFF to its temporary file as it arrives (fetched()) and validate it there before
                 # anything is stored; the file is removed when the burst ends (download_burst_with_retry), a transfer
                 # slower than min_rate is cut (HTTP.iter_body) and retried
-                part = tiff_part(properties)
-                os.makedirs(os.path.dirname(part), exist_ok=True)
                 tiff_url = get_burst_url(properties['url'])
                 response = fetched(session, tiff_url, part)
                 tiff_size = os.path.getsize(part)
@@ -2953,7 +3147,7 @@ class ASF(progressbar_joblib):
                 # the XMLs of the burst, as every source writes them (utils_S1.burst_xmls); the byteOffset is that of
                 # the measurement stored: the .nc written below, or the existing one. An XML that exists is kept as it is.
                 # The annotation holds the orbit of the burst (utils_eof.set_orbit).
-                byte_offset = PAIRS_TIFF_OFFSET if part is not None else tiff_data_offset(tif_file)
+                byte_offset = tiff_data_offset(tif_file) if tif_exist else PAIRS_TIFF_OFFSET
                 parts = side_items()
                 # ESA's processing record of the product, from its SAFE manifest (the <xfdu:XFDU> element in
                 # <burst><manifest>) of the parse above, re-serialised; none when the burst manifest holds none
@@ -2973,7 +3167,7 @@ class ASF(progressbar_joblib):
 
             # All validations passed - write to temp files then atomic rename.
             # This guarantees no partial files on disk if interrupted mid-write.
-            if part is not None:
+            if not tif_exist:
                 # the burst is stored as compressed NetCDF4, converted from its TIFF file and verified
                 write_slc(part, nc_file)
 
@@ -3035,13 +3229,16 @@ class ASF(progressbar_joblib):
         def download_burst_with_retry(result, basedir, session, orbit, retries, timeout_second):
             # retries=0 makes one attempt (HTTP.attempts); a failure that a retry cannot change (HTTP.final) ends the
             # attempts of the burst at once
-            # the temporary TIFF file of the burst is removed when each attempt ends, after a failure too
+            # the temporary TIFF file of the burst, one name for all its attempts, is removed when each attempt ends, after
+            # a failure too
             burst_id = result.geojson()['properties']['fileID']
-            part = tiff_part(result.geojson()['properties'])
+            part = None
             n = attempts(retries)
             for retry in range(n):
                 try:
-                    download_burst(result, basedir, session, orbit)
+                    if part is None:
+                        part = tiff_part(result.geojson()['properties'])
+                    download_burst(result, basedir, session, orbit, part)
                     return True
                 except EmptyFileError:
                     raise
@@ -3054,7 +3251,7 @@ class ASF(progressbar_joblib):
                         print(f'WARNING: {burst_id} is not stored: {error}.')
                         return False
                 finally:
-                    if os.path.isfile(part):
+                    if part is not None and os.path.isfile(part):
                         os.remove(part)
                 time.sleep(timeout_second)
 
@@ -3097,7 +3294,7 @@ class ASF(progressbar_joblib):
         If pbar is provided, updates it instead of creating a new one.
         If http_session is provided, reuses the connection.
         If signed_session is provided, every request to the signed URL goes over it, so the reads of one reader share
-        its kept connection; else each such request is a bare requests.get (a new connection each).
+        its kept connection; else each such request is a bare http_get (a new connection each).
 
         Every request is 'Range: bytes=<start + done>-<end - 1>' for the bytes from done on (0 at the first attempt),
         answered 206 with a Content-Range from start + done (a 200 only for a range from byte 0: HTTP.range_served), each
@@ -3147,7 +3344,7 @@ class ASF(progressbar_joblib):
             A plain session (no Earthdata auth: CloudFront refuses a second auth mechanism) of the requests to the
             signed URL, kept by the caller for all the reads of one reader, so they go over one kept connection (a
             response read to its end returns it to the session's pool; one closed on a failure drops it, and the next
-            request opens a new one). Never http_session. None: each request to the signed URL is a bare requests.get,
+            request opens a new one). Never http_session. None: each request to the signed URL is a bare http_get,
             a new connection. Default None.
         signed_url : str or None
             Signed URL the request goes to directly, without the OAuth redirect. None: the request goes to url, and
@@ -3179,7 +3376,7 @@ class ASF(progressbar_joblib):
         import re
         import time
         import requests
-        from .HTTP import send, answer, range_served, resumed, attempts, final, returned, _announced
+        from .HTTP import send, http_get, answer, range_served, resumed, attempts, final, returned, _announced
 
         signed = [signed_url]
         # the open-ended read (end None): the last byte is fixed by the first answer
@@ -3195,7 +3392,7 @@ class ASF(progressbar_joblib):
             if signed[0]:
                 # Use signed URL directly (much faster - no OAuth redirects); an error names the file URL; over the
                 # caller's kept plain session when given (one connection for its reads), never the login session
-                get = requests.get if signed_session is None else signed_session.get
+                get = http_get if signed_session is None else signed_session.get
                 try:
                     r = send(get, signed[0], what=url, headers=headers, stream=True, timeout=(10, 300))
                 except (requests.HTTPError, requests.exceptions.ProxyError) as e:
@@ -3214,7 +3411,7 @@ class ASF(progressbar_joblib):
                 if 'cloudfront.net' in r.url:
                     signed[0] = r.url
             else:
-                r = send(requests.get, url, headers=headers, auth=auth_tuple, stream=True, timeout=(10, 300))
+                r = send(http_get, url, headers=headers, auth=auth_tuple, stream=True, timeout=(10, 300))
             try:
                 if last[0] is None:
                     # the open-ended answer: the file's size from its Content-Range (a 200 from byte 0: its length)
@@ -3503,7 +3700,7 @@ class ASF(progressbar_joblib):
 
         if length != -1 and not length >= 1:
             raise ValueError(f'length {length}: -1 (from offset to the end of the file) or at least 1 bytes')
-        sess = session or requests.Session()
+        sess = session or _NetrcFreeSession()
         hits = []
         # the origin's gzip file of the answer (a store reads plain and keeps the gzip file)
         gz = compress and plain and store is None
@@ -3697,7 +3894,7 @@ class ASF(progressbar_joblib):
         from .HTTP import send, served, resumed, range_served
 
         total = sum(n for _, n in pieces)
-        sess = session or requests.Session()
+        sess = session or _NetrcFreeSession()
         hits = []
         # the origin's gzip file of the answer (a store reads plain and keeps the gzip file)
         gz = compress and plain and store is None
@@ -4239,18 +4436,19 @@ class ASF(progressbar_joblib):
         """Internal: Download NISAR RSLC granules with per-polarization output.
 
         With an account (the direct route) each granule is read through HTTP Range requests, the first following the
-        login redirect on the login session and the next ones going to its signed URL over one kept connection
+        login redirect on the login session and the next ones going to its signed URL over kept connections
         (utils_nisar.direct_reader):
         1. Its size (HEAD) and its metadata, read by h5py through _NisarRemoteFile wherever the granule stores it (no
            128 MB limit): a 64 MiB head (_NISAR_HEAD_BYTES), 16 MiB pages (_NISAR_PAGE_BYTES) on demand for the rest
            of the structure (the chunk byte offsets, the geolocation grid), and the values of the copied metadata
-           datasets in one batch of ranges, merged into regions of at most _NISAR_BLOCK_BYTES (gaps up to 16 MB read
-           through), one Range request each. The copy omits metadata/RFI (see _read_nisar_metadata_direct). The
-           metadata progress bar counts the bytes fetched.
+           datasets in one batch of ranges, merged into regions of at most _NISAR_BLOCK_BYTES (gaps up to 16 MiB read
+           through), one Range request each, sent side by side in the threads of n_jobs. The copy omits metadata/RFI
+           (see _read_nisar_metadata_direct). The metadata progress bar counts the bytes fetched.
         2. Its data in blocks of at most _NISAR_BLOCK_BYTES (64 MiB): the chunks (all of them, or those the bbox
-           reaches) merged into chunk-aligned regions (ASF._nisar_merge_chunks_to_regions, gaps up to 16 MB read
-           through), one Range request each; the chunks of a block are written to the output at once
-           (ASF._nisar_stream_writer) and its bytes released before the next block is read.
+           reaches) merged into chunk-aligned regions (ASF._nisar_merge_chunks_to_regions, gaps up to 2 MiB read
+           through), one Range request each, sent side by side in the threads of n_jobs (utils_nisar.in_order). The
+           blocks are written to the output in their order (ASF._nisar_stream_writer), the bytes of each released
+           after it, at most 2 * n_jobs of them read or being read and not yet written.
         Every network operation of a granule is a read retried on its own (the session does not raise:
         _ASFSession.auth_with_creds falls back to basic auth), so there is no granule-level retry, which would only
         repeat a read that has used its attempts. A byte range (the metadata regions, the data blocks) is resumed
@@ -4268,6 +4466,8 @@ class ASF(progressbar_joblib):
         polarizations : list or None
             If None, download all available polarizations.
             If list, download only specified polarizations.
+            A polarization that no requested frequency of a granule holds is dropped with a WARNING; ValueError when
+            none is left (_nisar_band_pols).
         frequency : str
             'A' for frequencyA (20 MHz, high resolution).
             'B' for frequencyB (5 MHz, 4x less data, for quick look).
@@ -4281,13 +4481,13 @@ class ASF(progressbar_joblib):
             Not used by the NISAR download: each granule opens its own session with the ASF login (_get_asf_session).
             Kept for the signature shared with the Sentinel-1 download.
         n_jobs : int or None
-            Without a username (the cache-proxy path) the number of threads of this process that download the blocks and
-            small chunks, at most two per CPU (HTTP.download_jobs; negative values follow joblib: -1 all CPUs); 1 or debug
-            downloads them sequentially. With a username the granules are downloaded one after another whatever the
-            value. None uses 8 for every mission, capped at two per CPU.
+            The number of threads of this process that send the metadata requests and download the blocks (and, on the
+            cache-proxy path, the small chunks), at most two per CPU (HTTP.download_jobs; negative values follow joblib:
+            -1 all CPUs); 1 or debug sends them one after another. The granules are downloaded one after another whatever
+            the value. None uses 8 for every mission, capped at two per CPU.
         joblib_backend : str
-            Not read by the NISAR download: the cache-proxy path downloads in threads of this process (or sequentially
-            for n_jobs 1 or debug), and the credential path starts no joblib pool. Kept for the signature shared with the
+            Not read by the NISAR download, which downloads in threads of this process (or sequentially for n_jobs 1 or
+            debug) and starts no joblib pool. Kept for the signature shared with the
             Sentinel-1 download.
         skip_exist : bool
             True skips the polarization files that exist (ASF._nisar_exists), and a granule whose files all exist is
@@ -4308,7 +4508,7 @@ class ASF(progressbar_joblib):
         min_rate_window : float
             Seconds over which the rate is averaged.
         debug : bool
-            Print debug information of the granules; with True the granules are downloaded one after another.
+            Print debug information of the granules; with True their requests are sent one after another.
         origin : str or None
             The base URL of ASF.download(origin=...): the cache route's requests read from it in place of the cache
             proxy (_download_nisar_via_cache), with or without an account; None: ASF with an account, else the cache
@@ -4325,6 +4525,8 @@ class ASF(progressbar_joblib):
             n_jobs = _ASF_JOBS
 
         from .utils_files import h5open
+        import contextlib
+        import functools
         import fsspec
         import aiohttp
         import requests
@@ -4336,8 +4538,8 @@ class ASF(progressbar_joblib):
         import time
         import threading
         from .utils_files import EmptyFileError
-        from .HTTP import final, attempts, send
-        from .utils_nisar import direct_reader
+        from .HTTP import final, attempts, send, download_jobs
+        from .utils_nisar import direct_reader, in_order
 
         # Use cache proxy when no credentials provided, or its requests from an origin, or an upload (store)
         if self.username is None or origin is not None or store is not None:
@@ -4398,6 +4600,9 @@ class ASF(progressbar_joblib):
         # Use shared helper for granule ID parsing
         parse_nisar_granule_id = ASF._nisar_parse_granule_id
 
+        # the threads of the metadata requests and the data blocks (inline, one after another, for n_jobs 1 or debug)
+        jobs = None if n_jobs == 1 or debug else download_jobs(n_jobs)
+
         def download_nisar_granule(granule_id, basedir, polarizations, skip_exist, debug, position=None):
             """Download single NISAR granule, split by polarization.
 
@@ -4452,7 +4657,7 @@ class ASF(progressbar_joblib):
 
             # the metadata reads and the data blocks over one signed URL (direct_reader)
             read_ranges, read_block = direct_reader(url, auth_tuple, http_session, min_rate, min_rate_window, retries,
-                                                    timeout_second, granule_id, lambda: meta_bar[0])
+                                                    timeout_second, granule_id, lambda: meta_bar[0], jobs)
 
             # the metadata through a file object over the granule: its 64 MiB head, then pages on demand
             with metadata_bar():
@@ -4498,8 +4703,9 @@ class ASF(progressbar_joblib):
                 else:
                     freq_b_pols = []
 
-            # Determine which pols to download
-            pols_to_download = ASF._nisar_pols(polarizations, available_pols, granule_id)
+            # Determine which pols to download: those a requested frequency holds
+            pols_to_download = ASF._nisar_band_pols(polarizations, {'A': available_pols, 'B': freq_b_pols}, frequency,
+                                                    granule_id)
             # the files that exist are not downloaded again
             if skip_exist:
                 pols_to_download = [p for p in pols_to_download if not ASF._nisar_exists(basedir, granule_id, p)]
@@ -4544,7 +4750,7 @@ class ASF(progressbar_joblib):
 
             def blocks(chunk_info, freq):
                 """The blocks read of one frequency: the chunks (those the bbox reaches with a bbox) merged into
-                chunk-aligned regions of at most _NISAR_BLOCK_BYTES, gaps up to 16 MB read through."""
+                chunk-aligned regions of at most _NISAR_BLOCK_BYTES, gaps up to 2 MiB read through."""
                 if bbox_info is not None:
                     chunks = ASF._nisar_filter_chunks_by_pixel_range(
                         chunk_info, bbox_info['az_start'], bbox_info['az_end'],
@@ -4552,7 +4758,7 @@ class ASF(progressbar_joblib):
                     )
                 else:
                     chunks = chunk_info['chunks']
-                return ASF._nisar_merge_chunks_to_regions(chunks, 16 * 1024 * 1024, max_size=_NISAR_BLOCK_BYTES)
+                return ASF._nisar_merge_chunks_to_regions(chunks, 2 * 1024 * 1024, max_size=_NISAR_BLOCK_BYTES)
 
             # Calculate total SLC size: the bytes of the blocks read
             total_slc_size = 0
@@ -4561,13 +4767,9 @@ class ASF(progressbar_joblib):
                     if chunk_info:
                         total_slc_size += sum(r[1] for r in blocks(chunk_info, freq))
 
-            # Check for empty SLC data (incompatible format)
+            # the rasters of the requested frequencies hold no stored bytes
             if total_slc_size == 0:
-                raise ValueError(
-                    f"No SLC data found in {granule_id}. "
-                    f"Requested polarizations: {pols_to_download}. "
-                    f"This may be an older simulated scene with incompatible structure."
-                )
+                raise ValueError(f"No SLC data stored for {pols_to_download} in {granule_id}")
 
             if debug and position is None:
                 for pol, (chunk_info_a, chunk_info_b) in all_chunk_info.items():
@@ -4629,22 +4831,24 @@ class ASF(progressbar_joblib):
                         n_chunks_total = sum(len(ci['chunks']) for ci in (chunk_info_a, chunk_info_b) if ci is not None)
                         print(f"    Writing {n_chunks_total} chunks...")
 
-                    # frequencyA, then frequencyB: each block read (its own attempts) and its chunks written at once
+                    # frequencyA, then frequencyB: the blocks read side by side, each with its own attempts
+                    # (direct_reader: ASF._byte_range), and written in their order (the output's chunk addresses follow
+                    # the order of the writes)
+                    regions = [region for freq, chunk_info in (('A', chunk_info_a), ('B', chunk_info_b))
+                               if chunk_info is not None for region in blocks(chunk_info, freq)]
+                    tasks = (functools.partial(read_block, start, start + length, pbar,
+                                               f'downloading {granule_id} bytes {start}..{start + length}')
+                             for start, length, _ in regions)
+                    regions_read = iter(regions)
                     with self._nisar_stream_writer(out_path, pol, chunk_info_a, chunk_info_b, read_metadata,
-                                                   bbox_info) as write:
-                        for freq, chunk_info in (('A', chunk_info_a), ('B', chunk_info_b)):
-                            if chunk_info is None:
-                                continue
-                            for start, length, chunks in blocks(chunk_info, freq):
-                                end = start + length
-
-                                # the block resumed (direct_reader: ASF._byte_range, its own attempts); the signed
-                                # URL of a read is the one the next read uses
-                                data = read_block(start, end, pbar, f'downloading {granule_id} bytes {start}..{end}')
-                                write((c['offset'], data[c['offset'] - start:c['offset'] - start + c['size']])
-                                      for c in chunks)
-                                # the block's bytes are released before the next block is read
-                                del data
+                                                   bbox_info) as write, \
+                            contextlib.closing(in_order(tasks, jobs)) as results:
+                        for data in results:
+                            start, _, chunks = next(regions_read)
+                            write((c['offset'], data[c['offset'] - start:c['offset'] - start + c['size']])
+                                  for c in chunks)
+                            # the block's bytes are released before the next result is taken
+                            del data
 
                     if write_debug:
                         print(f"    Done: {os.path.getsize(out_path) / (1024**3):.2f} GB written")
@@ -4698,7 +4902,8 @@ class ASF(progressbar_joblib):
         granules : list
             List of NISAR granule IDs.
         polarizations : list or None
-            If None, download all available polarizations.
+            If None, download all available polarizations. A polarization that no requested frequency of a granule holds
+            is dropped with a WARNING; ValueError when none is left (_nisar_band_pols).
         frequency : str or None
             If None, download both frequencyA and frequencyB.
             If 'A', download only frequencyA. If 'B', download only frequencyB.
@@ -4706,11 +4911,11 @@ class ASF(progressbar_joblib):
             Bounding box (west, south, east, north) in WGS84.
             If provided, only download blocks covering this area.
         n_jobs : int or None
-            Number of threads of this process that download the blocks and the single chunks of a polarization, at most
-            two per CPU this process may use (a larger number is capped, with a note). Negative values follow joblib: -1
-            all CPUs, -2 all but one, and so on; 0 raises ValueError. None uses 8 for every mission, capped at two per
-            CPU. The blocks are written in their order as they are answered, at most 2 * n_jobs of them submitted and
-            not yet written.
+            Number of threads of this process that send the metadata requests of a granule and that download the blocks
+            and the single chunks of a polarization, at most two per CPU this process may use (a larger number is capped,
+            with a note). Negative values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises ValueError. None
+            uses 8 for every mission, capped at two per CPU. The blocks are written in their order as they are answered, at
+            most 2 * n_jobs of them submitted and not yet written.
         skip_exist : bool
             Skip the polarizations whose files already exist in basedir.
         retries : int
@@ -4885,11 +5090,11 @@ class ASF(progressbar_joblib):
 
         print(f"Downloading {len(granule_ids)} NISAR granule(s) via cache proxy (aligned blocks)...")
 
-        # The block downloads run in threads of this process (inline, one after another, for n_jobs 1 or debug)
+        # The metadata requests and the block downloads run in threads of this process (inline, one after another, for
+        # n_jobs 1 or debug)
         import functools
         from .HTTP import download_jobs
-        sequential = n_jobs == 1 or debug
-        effective_n_jobs = 1 if sequential else download_jobs(n_jobs)
+        jobs = None if n_jobs == 1 or debug else download_jobs(n_jobs)
 
         all_downloaded = []
 
@@ -4899,7 +5104,7 @@ class ASF(progressbar_joblib):
             if debug:
                 print(f"Fetching metadata for {gid}...")
             read_ranges, read_block, read_single = cache_reader(proxy, gid, lambda: remote.size, min_rate, min_rate_window,
-                                                                retries, timeout_second, plain, store, compress)
+                                                                retries, timeout_second, plain, store, compress, jobs)
             remote = _NisarRemoteFile(read_ranges)
             if debug:
                 print(f"  Metadata head: {remote.bytes_read/(1024**2):.1f}MB")
@@ -4907,12 +5112,13 @@ class ASF(progressbar_joblib):
             with h5open(remote) as h5:
                 swaths = h5['science/LSAR/RSLC/swaths']
                 avail_pols = [k for k in swaths['frequencyA'].keys() if k in ['HH','HV','VH','VV']]
-                pols = ASF._nisar_pols(polarizations, avail_pols, gid)
+                has_freq_b = 'frequencyB' in swaths
+                freq_b_pols = [k for k in swaths['frequencyB'].keys() if k in ['HH','HV','VH','VV']] if has_freq_b else []
+                # the requested pols that a requested frequency holds
+                pols = ASF._nisar_band_pols(polarizations, {'A': avail_pols, 'B': freq_b_pols}, frequency, gid)
                 # the files that exist are not downloaded again (an upload checks no product)
                 if skip_exist and store is None:
                     pols = [p for p in pols if not ASF._nisar_exists(basedir, gid, p)]
-                has_freq_b = 'frequencyB' in swaths
-                freq_b_pols = [k for k in swaths['frequencyB'].keys() if k in ['HH','HV','VH','VV']] if has_freq_b else []
                 # Normalize frequency to list for consistent checking
                 freq_list = [frequency] if isinstance(frequency, str) else frequency
                 dl_a = 'A' in freq_list
@@ -5023,7 +5229,7 @@ class ASF(progressbar_joblib):
                         blocks = iter(blocks_to_download)
                         tasks = (functools.partial(read_block, pieces)
                                  for pieces, _, _ in blocks_to_download)
-                        with contextlib.closing(in_order(tasks, None if sequential else effective_n_jobs)) as results:
+                        with contextlib.closing(in_order(tasks, jobs)) as results:
                             for answers, cache_hit in results:
                                 _, total_sz, chunks = next(blocks)
                                 if cache_hit:
@@ -5042,7 +5248,7 @@ class ASF(progressbar_joblib):
                     if small_chunks_to_download:
                         tasks = (functools.partial(read_single, off, size)
                                  for off, size in small_chunks_to_download)
-                        with contextlib.closing(in_order(tasks, None if sequential else effective_n_jobs)) as results:
+                        with contextlib.closing(in_order(tasks, jobs)) as results:
                             for off, size, data in results:
                                 pbar.update(size)
                                 if store is None:
@@ -5326,7 +5532,7 @@ class ASF(progressbar_joblib):
             # through the cache proxy: no Earthdata session, no signed URL
             if debug:
                 print(f"{label} URL: {proxy}/{fileID}")
-            session = requests.Session()
+            session = _NetrcFreeSession()
 
             def fetch(start, end, pbar=None):
                 # resumed: a retry asks only for the bytes of the range not read yet
@@ -5343,7 +5549,7 @@ class ASF(progressbar_joblib):
             # the reader's one plain session of its signed-URL reads (one kept connection for all of them; never the
             # login session, which may carry the Earthdata auth), closed when a read raises and when the reader is
             # dropped (below)
-            signed_session = requests.Session()
+            signed_session = _NetrcFreeSession()
 
             def signed_range(start, end, **kwargs):
                 # the first request follows the login redirect, the next ones go to its signed URL over signed_session;
@@ -5460,7 +5666,7 @@ class ASF(progressbar_joblib):
         arrives (raw deflate), shared by the ALOS-1 and the Sentinel-1 RAW downloads.
 
         The compressed data is read from its start in reads of at most `chunk` bytes until the byte `last` is
-        decompressed, and nothing after it; every piece holds at most _ALOS2_BLOCK_BYTES decompressed bytes (bounded
+        decompressed, and nothing after it; every piece holds at most _INFLATE_BLOCK_BYTES decompressed bytes (bounded
         memory, never the whole member). The member ends early only when no compressed data is left and the
         decompressor gives no more output: a call that reaches the output limit can hold back output with all its input
         consumed, which the next call gives.
@@ -5515,7 +5721,7 @@ class ASF(progressbar_joblib):
             if not pending and position < stop and not inflater.eof:
                 pending = read(position, min(stop, position + chunk))
                 position += len(pending)
-            out = inflater.decompress(pending, _ALOS2_BLOCK_BYTES)
+            out = inflater.decompress(pending, _INFLATE_BLOCK_BYTES)
             pending = inflater.unconsumed_tail
             if not out and not pending and (position >= stop or inflater.eof):
                 raise ValueError(f"{label} member {name} of {fileID} ends at {at} bytes, before byte {last}")
@@ -5572,7 +5778,9 @@ class ASF(progressbar_joblib):
             not stored, as above): ASF._crop_window, zero Doppler. A subswath the bbox does not reach gets a WARNING and nothing is stored. A subswath that
             holds less than _MIN_CROP_PIXELS (512) lines or range samples of the bbox (utils_envisat.bbox_extent of the
             bbox, clipped to the image) gets a WARNING naming both counts and nothing is stored (the window's records
-            are not read, no folder). None stores the whole subswath.
+            are not read, no folder). A polarization added to a stored one takes the stored lines
+            (utils_alos2_ceos.crop_lines) when they hold the window; else a ValueError names both line ranges (the granule
+            is not stored, as above). None stores the whole subswath.
         n_jobs : int or None
             Parallel granule downloads (HTTP.download_jobs). None uses 8 for every mission, capped at two per CPU;
             1 or debug=True downloads them one after another in this process. Each granule, with its subswaths, is
@@ -5709,6 +5917,15 @@ class ASF(progressbar_joblib):
                         continue
                 else:
                     window = (0, image['lines'])
+                # an upload (store) reads every polarization and writes no file
+                todo = pols if store is not None else \
+                    [p for p in pols if not (skip_exist and exists(ASF._alos2_path(basedir, info, p)))]
+                # a polarization added to a stored one takes its lines
+                stored = None if store is not None else ASF._stored_lines(
+                    [ASF._alos2_path(basedir, info, q) for q in available if q not in todo], image['lines'],
+                    image['record_length'])
+                if todo and stored is not None:
+                    window = ASF._added_window(window, stored)
                 start, end = window
                 record_length = image['record_length']
                 if debug:
@@ -5721,9 +5938,6 @@ class ASF(progressbar_joblib):
 
                 # the LED is stored after the subswath's first image file, so that a call stopped before leaves no
                 # leader file without an image (ASF._alos2_complete needs the images, processing scans the images)
-                # an upload (store) reads every polarization and writes no file
-                todo = pols if store is not None else \
-                    [p for p in pols if not (skip_exist and exists(ASF._alos2_path(basedir, info, p)))]
                 for p in todo:
                     offset, member_size = img[p]
                     own = head if p == pols[0] else read(offset, offset + 1264)
@@ -5851,14 +6065,15 @@ class ASF(progressbar_joblib):
         (LED-<scene>-<code>, IMG-<pol>-<scene>-<code>, in a folder or not), each by its own ZIP method: a stored member
         (0) is read by byte ranges of the window's lines; a deflate-compressed member (8) is read from its start and
         decompressed as it arrives (raw deflate) up to the window's last line, nothing after it, the lines before the
-        window dropped, at most _ALOS2_BLOCK_BYTES of compressed and of decompressed data in memory at a time, once for
-        the window's records and the zone check of a cropped L1.1 image together (below, bbox). The LED is
-        read whole either way; another method raises a one-line ValueError. The off-nadir angle of the file names is the nominal off-nadir angle of the data set
+        window dropped, once for the window's records and the zone check of a cropped L1.1 image together (below, bbox).
+        The LED is read whole either way; another method raises a one-line ValueError. The off-nadir angle of the file names is the nominal off-nadir angle of the data set
         summary record of the LED (bytes 1839-1854), the date the date of the first image line. Each image file is
-        streamed to disk in blocks of at most _ALOS2_BLOCK_BYTES (64 MiB) (utils_alos2_ceos.write_crop: a temporary file
-        renamed when complete), and the leader file after the product's first image file, so that a call stopped before
-        leaves no leader file without an image. The image line prefix of ALOS-1 is 412 bytes
-        (utils_alos2_ceos.PREFIX_ALOS1).
+        streamed to disk (utils_alos2_ceos.write_crop: a temporary file renamed when complete), a stored member in blocks
+        of at most _ALOS2_BLOCK_BYTES (64 MiB). Of a compressed member one such block of compressed data is in memory at a
+        time, with a copy of its part not decompressed yet, and the decompressed data in blocks of at most
+        _INFLATE_BLOCK_BYTES (8 MiB), each held in the few copies of its way to the file. The leader file is stored after
+        the product's first image file, so that a call stopped before leaves no leader file without an image. The
+        image line prefix of ALOS-1 is 412 bytes (utils_alos2_ceos.PREFIX_ALOS1).
 
         One bar 'Downloading ALOS-1' in this process counts the products as each one ends, in any order, opened before
         the first read of any product (the ZIP directory, the LED, the image heads and the prefixes are read under it);
@@ -5922,7 +6137,9 @@ class ASF(progressbar_joblib):
             to _ALOS2_LINE_BLOCK lines and clipped to the frame, so a PRF change inside the frame moves no line; the
             other polarizations take the same lines, and so does a resumed download: the lines of an image of the
             product already stored (utils_alos2_ceos.crop_lines). A product it does not reach gets a WARNING and
-            nothing is stored (no folder is created). A product whose image holds less than _MIN_CROP_PIXELS (512)
+            nothing is stored (no folder is created). An L1.1 polarization added to a stored one takes the stored lines
+            when they hold the window, the zone check reading its prefixes from the stored file; else a ValueError names
+            both line ranges (reported as above). A product whose image holds less than _MIN_CROP_PIXELS (512)
             lines or range samples of the bbox (utils_envisat.bbox_extent of the bbox clipped to the image, at the
             Doppler centroid of the LED; of a raw frame at its beam-centre Doppler and line rate, on its echo samples)
             gets a WARNING naming both counts and nothing is stored (no folder), before the window's records are read
@@ -5991,7 +6208,7 @@ class ASF(progressbar_joblib):
         from itertools import chain
         from .utils_alos2_orbit import (led_orbit, led_sampling_rate, led_attitude, raw_doppler, raw_margin, raw_window,
                                         _record, _field, ALOS1_FRAME_END_SLACK)
-        from .utils_alos2_ceos import image_info, write_crop, select_lines, crop_lines, DESCRIPTOR, PREFIX_ALOS1
+        from .utils_alos2_ceos import image_info, write_crop, select_lines, DESCRIPTOR, PREFIX_ALOS1
         from .utils_grid import get_utm_epsg, transform_region, normalize_bbox, unwrap_lon
         from .utils_envisat import bbox_extent
 
@@ -6065,17 +6282,17 @@ class ASF(progressbar_joblib):
 
             def records(key, start, end, record_length):
                 """The image records start..end (0-based lines, end exclusive) of a member in blocks of whole records,
-                each at most _ALOS2_BLOCK_BYTES: byte ranges of a stored member, or the streamed decompression of a
-                compressed one up to the last record."""
+                byte ranges of a stored member, each at most _ALOS2_BLOCK_BYTES, or the streamed decompression of a
+                compressed one up to the last record, each at most _INFLATE_BLOCK_BYTES."""
                 offset, member = member_data(key)
-                step = max(1, _ALOS2_BLOCK_BYTES // record_length)
                 first = DESCRIPTOR + start * record_length
                 if member.compress_type == zipfile.ZIP_STORED:
+                    step = max(1, _ALOS2_BLOCK_BYTES // record_length)
                     for a in range(start, end, step):
                         yield read(offset + first + (a - start) * record_length,
                                    offset + first + (min(end, a + step) - start) * record_length)
                     return
-                block = bytearray()
+                step, block = max(1, _INFLATE_BLOCK_BYTES // record_length), bytearray()
                 for piece in ASF._inflate(read, offset, member, first, DESCRIPTOR + end * record_length,
                                           _ALOS2_BLOCK_BYTES, 'ALOS-1', fileID):
                     block += piece
@@ -6104,6 +6321,9 @@ class ASF(progressbar_joblib):
             # an upload (store) reads every polarization, takes no window from a stored image and writes no file
             todo = pols if store is not None else \
                 [p for p in pols if not (skip_exist and exists(ASF._alos1_path(basedir, info, p)))]
+            # the lines of an image of the product already stored (and not written again)
+            stored = None if store is not None else ASF._stored_lines(
+                [ASF._alos1_path(basedir, info, q) for q in available if q not in todo], image['lines'], record_length)
             # a cropped L1.1 image of a compressed first polarization that is read: its window's records and the
             # prefixes of the zone check come from one decompression (below, in the loop)
             one_pass = False
@@ -6175,7 +6395,12 @@ class ASF(progressbar_joblib):
                     member; of a compressed one, from one decompression stream from its start that goes on forward as
                     far as a call needs and keeps the prefix of every line it passes (412 bytes a line), so that a
                     second pass reads no line again; one piece of decompressed data in memory. Of a compressed member
-                    whose image is read (one_pass), only the prefixes the records of the first window do not give."""
+                    whose image is read (one_pass), only the prefixes the records of the first window do not give. A line
+                    of a stored image of the product is read from its file."""
+                    if stored is not None and stored[1] <= line < stored[2]:
+                        with open(stored[0], 'rb') as f:
+                            f.seek(DESCRIPTOR + (line - stored[1]) * record_length)
+                            return f.read(PREFIX_ALOS1)
                     first = DESCRIPTOR + line * record_length
                     offset, member = member_data(pols[0])
                     if member.compress_type == zipfile.ZIP_STORED:
@@ -6196,7 +6421,9 @@ class ASF(progressbar_joblib):
                             stream['next'] += 1
                     return stream['prefixes'][line]
 
-                one_pass = members[pols[0]].compress_type == zipfile.ZIP_DEFLATED and pols[0] in todo
+                # (with a stored image the zone check takes the prefixes from its file, before the records)
+                one_pass = (members[pols[0]].compress_type == zipfile.ZIP_DEFLATED and pols[0] in todo
+                            and stored is None)
                 if one_pass:
                     # the first attempt's window (the grid of the bbox centre's zone): its records are read once in
                     # the loop, and the zone check (ASF._crop_window) takes its prefixes from them there
@@ -6220,6 +6447,11 @@ class ASF(progressbar_joblib):
                           f"{doppler[1]} * R Hz")
             else:
                 window = (0, image['lines'])
+            if todo and stored is not None:
+                # a polarization added to a stored one takes its lines; those of a raw crop (window None) follow from
+                # them alone (the line tags of a PLR frame's VH and VV lie half a line period from HH and HV: their own
+                # selection can move the window by one block)
+                window = stored[1:] if window is None else ASF._added_window(window, stored)
             # (one_pass: the window is printed after the zone check, in the loop)
             if debug and window is not None and not one_pass:
                 print(f"{fileID}: lines {window[0]}..{window[1]} of {image['lines']}, {record_length} bytes each")
@@ -6237,19 +6469,6 @@ class ASF(progressbar_joblib):
                         f.write(led)
                     os.replace(led_path + '.tmp', led_path)
 
-            if window is None and store is None:
-                # a resumed raw crop: the lines of an image of the product already stored (and not written again), so
-                # that every polarization holds the same lines (the line tags of a PLR frame's VH and VV lie half a line
-                # period from HH and HV: their own selection can move the window by one block)
-                for q in available:
-                    stored = ASF._alos1_path(basedir, info, q)
-                    if q not in todo and exists(stored):
-                        with open(stored, 'rb') as f:
-                            window = crop_lines(f.read(head_length), record_length)
-                        if window[1] > image['lines']:
-                            raise ValueError(f"ALOS-1 {os.path.basename(stored)} holds lines {window[0]}..{window[1]}, "
-                                             f"beyond the {image['lines']} lines of {fileID}")
-                        break
             # the folders of the product this call creates, the deepest first (first_pass removes them with nothing
             # stored: the folders only when empty)
             new_dirs = []
@@ -7466,6 +7685,11 @@ class ASF(progressbar_joblib):
         longitudes: ASF clips the footprint of a Sentinel-1 burst that crosses 180 at 180 (its west part only). The
         ALOS-2 subswath footprints, which are computed here, are in the AOI's frame (ASF._alos2_subswath_rows).
 
+        An AOI of separate sites (a multi-part geometry, or several rows) is searched site by site, the rows merged by
+        fileID: the catalog joins the disjoint parts of one request, so it would list the products between the sites
+        too. Parts nearer than 50 km on the ground share one request (_aoi_groups), so the products between them can be
+        listed; an AOI of one connected part is one request.
+
         A catalog request that the SearchAPI refuses for more than 2000 expected results is split by time at the
         midpoint of its interval, recursively, and the answers merged by fileID (_asf_search), for every kind of search.
 
@@ -7550,17 +7774,24 @@ class ASF(progressbar_joblib):
             # force counterclockwise orientation.
             geometry = shapely.geometry.polygon.orient(geometry, sign=1.0)
         #print ('wkt', geometry.wkt)
-        # the catalog requests: the AOI itself, or for an AOI across 180 its part west of 180 and its part east of 180
-        # moved into -180..180 (the catalog reads one polygon or a MULTIPOLYGON across 180 the long way round)
+        # the catalog requests: one per group of near parts of the AOI (the catalog joins the disjoint parts of one
+        # request, _aoi_groups), a connected AOI as it is; a group across 180 as its part west of 180 and its part east of
+        # 180 moved into -180..180 (the catalog reads one polygon or a MULTIPOLYGON across 180 the long way round)
         def split(geometry):
-            west, south, east, north = geometry.bounds
-            if east > 180.0:
-                parts = [geometry.intersection(shapely.geometry.box(west, south, 180.0, north)),
-                         affinity.translate(geometry.intersection(shapely.geometry.box(180.0, south, east, north)),
-                                            xoff=-360.0)]
-                return [shapely.geometry.polygon.orient(p, sign=1.0) if p.geom_type == 'Polygon' else p
-                        for p in parts if not p.is_empty]
-            return [geometry]
+            parts = []
+            for group in _aoi_groups(geometry):
+                west, south, east, north = group.bounds
+                if west >= 180.0:
+                    parts.append(affinity.translate(group, xoff=-360.0))
+                elif east > 180.0:
+                    halves = [group.intersection(shapely.geometry.box(west, south, 180.0, north)),
+                              affinity.translate(group.intersection(shapely.geometry.box(180.0, south, east, north)),
+                                                 xoff=-360.0)]
+                    parts += [shapely.geometry.polygon.orient(p, sign=1.0) if p.geom_type == 'Polygon' else p
+                              for p in halves if not p.is_empty]
+                else:
+                    parts.append(group)
+            return parts
         parts = split(geometry)
 
         # one platform name, a comma-separated string or a list; the catalog takes several as a comma-separated string
@@ -7620,7 +7851,8 @@ class ASF(progressbar_joblib):
         def merge(requests):
             if len(requests) == 1:
                 return requests[0]
-            # the rows of both parts merged by fileID, unchanged (a product on 180 is listed by both)
+            # the rows of the parts merged by fileID, unchanged (a product on 180, or one that reaches two sites, is
+            # listed by several)
             merged = {}
             for feature in (f for request in requests for f in request):
                 merged.setdefault(feature['properties'].get('fileID'), feature)

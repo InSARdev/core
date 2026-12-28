@@ -14,7 +14,133 @@ Static utility functions for Seasonal-Trend decomposition using LOESS (STL).
 These functions contain the core algorithms for STL decomposition
 applied to InSAR time series data.
 """
+from functools import lru_cache
+
 import numpy as np
+
+
+def stl_resample(ts, dt, dt_periodic):
+    """
+    Interpolate series linearly from their own finite dates to the periodic dates.
+
+    Every periodic date is computed from the nearest finite date before it and the nearest one after it, so a
+    date without data is the same as a date that the axis lacks. A periodic date before the first or after the
+    last finite date of a series is NaN, and so is a series with fewer than two finite dates.
+
+    Parameters
+    ----------
+    ts : numpy.ndarray
+        Input series with dimensions (date, pixel).
+    dt : numpy.ndarray
+        Original dates as int64 nanoseconds (see stl_periodic).
+    dt_periodic : numpy.ndarray
+        Periodic dates as int64 nanoseconds (see stl_periodic).
+
+    Returns
+    -------
+    numpy.ndarray
+        float64 array with dimensions (periodic date, pixel); the finite values of a series are contiguous.
+
+    Examples
+    --------
+    >>> ts_periodic = stl_resample(ts, dt, dt_periodic)
+    """
+    dt = np.asarray(dt)
+    n_dates = len(dt)
+    ts = np.asarray(ts, dtype=np.float64)
+    finite = np.isfinite(ts)
+    index = np.arange(n_dates)[:, None]
+    # per date, the last finite date up to it (-1: none) and the first finite date from it (n_dates: none)
+    previous = np.maximum.accumulate(np.where(finite, index, -1), axis=0)
+    following = np.minimum.accumulate(np.where(finite, index, n_dates)[::-1], axis=0)[::-1]
+    i0 = previous[np.searchsorted(dt, dt_periodic, side='right') - 1]
+    i1 = following[np.searchsorted(dt, dt_periodic, side='left')]
+    del previous, following
+    valid = (i0 >= 0) & (i1 < n_dates) & (finite.sum(axis=0) >= 2)
+    i0[~valid] = 0
+    i1[~valid] = 0
+    # a periodic date that is a finite date has i0 == i1 and keeps its value
+    step = np.maximum(dt[i1] - dt[i0], 1)
+    weight = (dt_periodic[:, None] - dt[i0]) / step
+    y0 = np.take_along_axis(ts, i0, axis=0)
+    y1 = np.take_along_axis(ts, i1, axis=0)
+    return np.where(valid, y0 + weight * (y1 - y0), np.nan)
+
+
+@lru_cache(maxsize=16)
+def stl_operator(n_dates, periods=52):
+    """
+    Build the matrix of the non-robust STL of a series of n_dates periodic dates.
+
+    Without the robust weights STL is a sequence of LOESS fits with fixed weights, so it is linear in the series:
+    its results for the unit vectors are the columns of its matrix. The matrix depends only on the two
+    parameters, and the last ones are kept for the next blocks.
+
+    Parameters
+    ----------
+    n_dates : int
+        Number of periodic dates of the series.
+    periods : int, optional
+        Number of periods for seasonal decomposition (default 52).
+
+    Returns
+    -------
+    numpy.ndarray
+        Read-only float64 array with dimensions (component, date, input date): trend, seasonal and residual.
+
+    Examples
+    --------
+    >>> trend, seasonal, residual = stl_operator(len(ts), periods=52) @ ts
+    """
+    from statsmodels.tsa.seasonal import STL
+
+    operator = np.empty((3, n_dates, n_dates))
+    for i, unit in enumerate(np.eye(n_dates)):
+        res = STL(unit, period=periods).fit()
+        operator[:, :, i] = res.trend, res.seasonal, res.resid
+    operator.flags.writeable = False
+    return operator
+
+
+def stl_linear(ts, dt, dt_periodic, periods=52):
+    """
+    Decompose series by the non-robust STL, each over the periodic dates inside its own finite span.
+
+    The series are resampled by stl_resample() and multiplied by the stl_operator() of their span; the
+    seasonal phase starts with the span, so the operator depends on its length only.
+
+    Parameters
+    ----------
+    ts : numpy.ndarray
+        Input series with dimensions (date, pixel).
+    dt : numpy.ndarray
+        Original dates as int64 nanoseconds (see stl_periodic).
+    dt_periodic : numpy.ndarray
+        Periodic dates as int64 nanoseconds (see stl_periodic).
+    periods : int, optional
+        Number of periods for seasonal decomposition (default 52).
+
+    Returns
+    -------
+    numpy.ndarray
+        float64 array with dimensions (component, periodic date, pixel), NaN outside the span of a series.
+
+    Examples
+    --------
+    >>> trend, seasonal, residual = stl_linear(ts, dt, dt_periodic, periods=52)
+    """
+    ts = stl_resample(ts, dt, dt_periodic)
+    valid = ~np.isnan(ts)
+    sizes = valid.sum(axis=0)
+    starts = valid.argmax(axis=0)
+    result = np.full((3, *ts.shape), np.nan)
+    for size, start in np.unique(np.stack([sizes, starts]), axis=1).T.tolist():
+        if size == 0:
+            continue
+        pixels = np.flatnonzero((sizes == size) & (starts == start))
+        span = slice(start, start + size)
+        result[:, span, pixels] = stl_operator(size, periods) @ ts[span, pixels]
+    return result
 
 
 def stl1d(ts, dt, dt_periodic, periods=52, robust=False):
@@ -22,11 +148,9 @@ def stl1d(ts, dt, dt_periodic, periods=52, robust=False):
     Perform Seasonal-Trend decomposition using LOESS (STL) on the input time series data.
 
     The function performs the following steps:
-    1. Check for NaN values in the input time series and return arrays filled with NaNs if found.
-    2. Create an interpolation function using the input time series and corresponding time values.
-    3. Interpolate the time series data for the periodic time values.
-    4. Perform STL decomposition using the interpolated time series data.
-    5. Return the trend, seasonal, and residual components of the decomposed time series.
+    1. Interpolate the time series to the periodic time values from its finite dates (see stl_resample).
+    2. Perform STL decomposition over the periodic time values inside the finite span of the series.
+    3. Return the trend, seasonal, and residual components, NaN outside that span.
 
     Parameters
     ----------
@@ -50,29 +174,21 @@ def stl1d(ts, dt, dt_periodic, periods=52, robust=False):
     numpy.ndarray
         Residual component of the decomposed time series.
     """
-    from scipy.interpolate import interp1d
     from statsmodels.tsa.seasonal import STL
 
-    # Check for NaNs in the input time series; this check is faster than letting STL handle NaNs
-    if np.any(np.isnan(ts)):
-        nodata = np.nan * np.zeros(dt_periodic.size)
-        return nodata, nodata, nodata
+    ts = stl_resample(np.asarray(ts)[:, None], dt, dt_periodic)[:, 0]
+    result = np.full((3, dt_periodic.size), np.nan)
+    valid = ~np.isnan(ts)
+    if valid.any():
+        res = STL(ts[valid], period=periods, robust=robust).fit()
+        result[:, valid] = res.trend, res.seasonal, res.resid
 
-    # Create an interpolation function for the input time series and time values
-    interp_func = interp1d(dt, ts, kind='nearest', fill_value='extrapolate', assume_sorted=True)
-    # Interpolate the time series data for the periodic time values
-    ts = interp_func(dt_periodic)
-
-    # Perform STL decomposition on the interpolated time series data
-    stl = STL(ts, period=periods, robust=robust)
-    res = stl.fit()
-
-    return res.trend, res.seasonal, res.resid
+    return result[0], result[1], result[2]
 
 
 def stl_block(data_block, dt, dt_periodic, periods=52, robust=False, *, budget_bytes):
     """
-    Decompose each pixel of a (date, y, x) block by stl1d, tile by tile.
+    Decompose each pixel of a (date, y, x) block, tile by tile: by stl_linear, or by stl1d when robust.
 
     A tile holds as many pixels as fit in budget_bytes (at least 256 pixels).
 
@@ -105,7 +221,8 @@ def stl_block(data_block, dt, dt_periodic, periods=52, robust=False, *, budget_b
         lambda ts: stl1d(ts, dt, dt_periodic, periods, robust),
         signature='(n)->(m),(m),(m)'
     )
-    per_pixel_bytes = (n_dates_in_local + 3 * n_dates_out) * 4
+    # the float64 series, indices and components of stl_resample and stl_linear
+    per_pixel_bytes = (4 * n_dates_in_local + 8 * n_dates_out) * 8
     max_sub_pixels = max(256, budget_bytes // max(1, per_pixel_bytes))
     sub_side = int(math.sqrt(max_sub_pixels))
     sub_h = min(sub_side, ny)
@@ -115,11 +232,13 @@ def stl_block(data_block, dt, dt_periodic, periods=52, robust=False, *, budget_b
         for tx0 in range(0, nx, sub_w):
             tx1 = min(tx0 + sub_w, nx)
             tile = data_block[:, ty0:ty1, tx0:tx1]
-            tile_t = tile.transpose(1, 2, 0)
+            if robust:
+                block = np.asarray(vec_stl(tile.transpose(1, 2, 0))).transpose(0, 3, 1, 2)
+            else:
+                block = stl_linear(tile.reshape(n_dates_in_local, -1), dt, dt_periodic, periods)
+                block = block.reshape(3, n_dates_out, *tile.shape[1:])
             del tile
-            block = np.asarray(vec_stl(tile_t))
-            del tile_t
-            result[:, :, ty0:ty1, tx0:tx1] = block.transpose(0, 3, 1, 2)
+            result[:, :, ty0:ty1, tx0:tx1] = block
             del block
     del vec_stl
     return result

@@ -23,6 +23,9 @@ class XYZTiles(datagrid, progressbar_joblib):
     the mosaic returned is always read back from the stored tiles and reprojected, whether it was just downloaded
     or downloaded before. No single merged file is written: `filename='gmap.nc'` is replaced by `gmap.vrt` with a
     warning.
+
+    A folder holds the tiles of one map service, recorded in its file `service.sha256`: the tile names are the same
+    for every service.
     """
 
     http_timeout = 30
@@ -97,6 +100,80 @@ class XYZTiles(datagrid, progressbar_joblib):
                 return extension
         raise ValueError(f'ERROR: the tile is not an image: {bytes(data[:8])!r}')
 
+    @staticmethod
+    def _service_id(url):
+        """
+        The identity of a map service: the SHA-256 of its URL template without the credentials.
+
+        The login before the host and the query parameters named as a key (also appid and tk), token, secret, signature
+        or password are left out, so the same service with a renewed key keeps its identity. A key written in the path
+        cannot be told from the path and is hashed with it.
+
+        Parameters
+        ----------
+        url : str
+            The URL template of the service.
+
+        Returns
+        -------
+        str
+            The hexadecimal digest.
+
+        Examples
+        --------
+        >>> XYZTiles._service_id('https://a.example/{z}/{x}/{y}.png?key=1') == XYZTiles._service_id('https://a.example/{z}/{x}/{y}.png?key=2')
+        True
+        """
+        import hashlib
+        import re
+        address, _, query = re.sub(r'//[^/@]*@', '//', url).partition('?')
+        query = [p for p in query.split('&')
+                 if not re.search(r'key|^appid$|^tk$|token|secret|signature|^sig$|passw|auth', p.partition('=')[0], re.IGNORECASE)]
+        return hashlib.sha256(f'{address}?{"&".join(query)}'.encode()).hexdigest()
+
+    @classmethod
+    def _set_service(cls, tiles_dir, url, skip_exist=True):
+        """
+        Make a tile folder the one of a map service, recorded in its file `service.sha256`.
+
+        A folder that holds tiles of another service raises ValueError, or with skip_exist=False loses them (every
+        zoom level, with the .missing markers), so that no mosaic combines two services. A folder that holds only
+        .missing markers of another service loses them in both cases. A folder with tiles and no record is accepted
+        and stays without one, as the service of its tiles is unknown.
+
+        Parameters
+        ----------
+        tiles_dir : str
+            The existing folder of the tiles.
+        url : str
+            The URL template of the service.
+        skip_exist : bool
+            Whether the stored tiles are to be kept.
+
+        Examples
+        --------
+        >>> XYZTiles._set_service('gmap', 'https://tile.openstreetmap.org/{z}/{x}/{y}.png')
+        """
+        import os
+        from glob import glob, escape
+        from .utils_files import exists, write_file
+
+        record = os.path.join(tiles_dir, 'service.sha256')
+        service = cls._service_id(url)
+        held = glob(os.path.join(escape(tiles_dir), *['[0-9]*'] * 3))
+        if held and exists(record):
+            with open(record) as f:
+                other = f.read().strip() != service
+            if other and skip_exist and not all(path.endswith(('.missing', '.tmp')) for path in held):
+                raise ValueError(f'ERROR: {tiles_dir}.vrt holds tiles of another map service; use another filename or '
+                                 f'skip_exist=False')
+            if other:
+                for path in held:
+                    os.remove(path)
+                held = []
+        if not held:
+            write_file(record, service)
+
     def _download_tile(self, url, x, y, zoom, tiles_dir, skip_exist=True, retries=30, timeout_second=3,
                        min_rate='100KB', min_rate_window=60, debug=False):
         """
@@ -108,7 +185,7 @@ class XYZTiles(datagrid, progressbar_joblib):
             ('tile', path, x, y), ('missing', name) when the service does not have the tile, or ('failed', name, error).
         """
         import os
-        from glob import glob
+        from glob import glob, escape
         from .HTTP import fetch, NotFound, MAGIC_IMAGE
         from .utils_files import exists, write_file
 
@@ -136,8 +213,10 @@ class XYZTiles(datagrid, progressbar_joblib):
                          timeout_second=timeout_second, min_rate=min_rate, min_rate_window=min_rate_window, debug=debug)
             path = f'{stem}.{self._tile_extension(data)}'
             write_file(path, data)
-            if os.path.exists(stem + '.missing'):
-                os.remove(stem + '.missing')
+            # one file per tile: the marker, or the tile stored before in another image format
+            for stored in glob(escape(stem) + '.*'):
+                if stored != path and not stored.endswith('.tmp'):
+                    os.remove(stored)
             return ('tile', path, x, y)
         except NotFound:
             # a service does not always cover every tile of the area
@@ -310,7 +389,8 @@ class XYZTiles(datagrid, progressbar_joblib):
             capped, with a note). Negative values follow joblib: -1 all CPUs, -2 all but one, and so on; 0 raises
             ValueError. Default is 8.
         skip_exist : bool, optional
-            If True, keeps the tiles already downloaded. Default is True.
+            If True, keeps the tiles already downloaded; tiles of another map service in the folder raise ValueError.
+            If False, downloads them again, and removes the tiles of another service. Default is True.
         fill_value : int, optional
             Value to replace the background (255) with, for dark themes. Default is 255, which changes nothing.
         retries : int, optional
@@ -388,6 +468,7 @@ class XYZTiles(datagrid, progressbar_joblib):
         joblib_backend = 'sequential' if n_jobs is None or debug else None
 
         try:
+            self._set_service(tiles_dir, url, skip_exist)
             # every tile of the zoom in the folder is indexed below; an empty one raises before any download
             stored = [path for path in glob(os.path.join(tiles_dir, str(zoom), '*', '*'))
                       if not path.endswith(('.missing', '.tmp'))]

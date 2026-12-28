@@ -414,11 +414,12 @@ def mosaic_axis(n, bursts, target, block):
     return tuple(np.diff([0] + out).tolist())
 
 
-def mosaic_plan(y_list, x_list, dy, dx, chunks, yx_chunks=None):
+def mosaic_plan(y_list, x_list, dy, dx, chunks, yx_chunks=None, pixel_bytes=16):
     """The plan of to_dataset() for bursts with the coordinates y_list[i], x_list[i] on one grid of signed spacing dy, dx: the union
     axes ys, xs, every burst's first and last index on them (burst_info), the output blocks of each axis (y_sizes, x_sizes; the edges
     y_edges, x_edges) and the bursts of each block (chunk_index: (yi, xi) -> [(burst, coverage)] in acquisition order). 'auto' takes
-    the blocks from the input blocks: yx_chunks[i] = the (y chunks, x chunks) of each merged grid of burst i (None: one block a burst)."""
+    the blocks from the input blocks: yx_chunks[i] = the (y chunks, x chunks) of each merged grid of burst i (None: one block a burst),
+    and the budget tile from pixel_bytes, the bytes one (y, x) pixel takes in an output block with all the dates of a stack chunk."""
     from collections import defaultdict
     # Find global min/max across all bursts
     # Use explicit float conversion to handle any lazy coordinate types
@@ -456,9 +457,9 @@ def mosaic_plan(y_list, x_list, dy, dx, chunks, yx_chunks=None):
     # rechunk2d; an int or a (y, x) pair: uniform blocks
     if chunks == 'auto':
         from .utils_dask import rechunk2d, warn_floor
-        # to_dataset creates a new output grid: the budget tile of the union at 16 bytes per pixel
+        # to_dataset creates a new output grid: the budget tile of the union at pixel_bytes per pixel
         floors = []
-        optimal = rechunk2d((ys.size, xs.size), element_bytes=16, floors=floors)
+        optimal = rechunk2d((ys.size, xs.size), element_bytes=pixel_bytes, floors=floors)
         warn_floor('to_dataset', floors)
         grids = yx_chunks if yx_chunks is not None else [[((len(y),), (len(x),))] for y, x in zip(y_list, x_list)]
         by, bx = [], []
@@ -605,6 +606,104 @@ def format_date(val):
         return ts.strftime('%Y%m%d')
     except Exception:
         return str(val)
+
+
+def stack_labels(grid):
+    """
+    The date or pair dimension of a grid and the text of each of its layers.
+
+    Parameters
+    ----------
+    grid : xarray.DataArray
+        A grid (y, x), (date, y, x) or (pair, y, x).
+
+    Returns
+    -------
+    tuple of (str or None, list of str)
+        The dimension and its labels: YYYYMMDD per date, YYYYMMDD_YYYYMMDD per pair (its ref and rep dates; the pair coordinate
+        is only an index, used where the grid has no ref and rep). (None, []) without such a dimension.
+
+    Examples
+    --------
+    >>> dim, labels = stack_labels(ds['VV'])
+    """
+    if 'date' in grid.dims:
+        return 'date', [format_date(d) for d in grid['date'].values]
+    if 'pair' in grid.dims:
+        if 'ref' in grid.coords and 'rep' in grid.coords:
+            return 'pair', [f'{format_date(r)}_{format_date(p)}' for r, p in zip(grid['ref'].values, grid['rep'].values)]
+        return 'pair', [str(p) for p in grid['pair'].values]
+    return None, []
+
+
+def overlay_crop(overlay, grid):
+    """
+    The overlay with a band dimension, cut to the extent of a grid, whichever way its rows and columns run.
+
+    An overlay on (lat, lon) is cut by the lat and lon of the grid, and stays whole where the grid has none.
+
+    Parameters
+    ----------
+    overlay : xarray.DataArray
+        The image (y, x), (band, y, x) or the same on (lat, lon), its rows from north to south or from south to north.
+    grid : xarray.DataArray
+        The exported grid.
+
+    Returns
+    -------
+    xarray.DataArray or None
+        The nodes of the overlay inside the grid; None when there are none.
+
+    Examples
+    --------
+    >>> colors = overlay_crop(gmap, ds['VV'])
+    """
+    if not isinstance(overlay, xr.DataArray):
+        raise TypeError("overlay must be an xarray.DataArray")
+    if 'band' not in overlay.dims:
+        overlay = overlay.expand_dims('band')
+    inside = {}
+    for dim in ('y', 'x', 'lat', 'lon'):
+        if dim in overlay.dims and dim in grid.coords:
+            nodes = overlay[dim].values
+            inside[dim] = np.flatnonzero((nodes >= float(grid[dim].min())) & (nodes <= float(grid[dim].max())))
+    overlay = overlay.isel(inside)
+    return overlay if overlay.size else None
+
+
+def overlay_values(grid, y, x, wrap=False, discrete=False):
+    """
+    The values of a grid at the nodes of an overlay, NaN outside the grid.
+
+    Values are interpolated linearly. A wrapped phase jumps by a cycle between neighbours that are close in phase, so its
+    phasor is interpolated and the angle taken. Labels and masks have no values between two pixels: the nearest pixel's.
+
+    Parameters
+    ----------
+    grid : xarray.DataArray
+        The grid (y, x), its nodata as NaN.
+    y, x : xarray.DataArray
+        The coordinates of the overlay.
+    wrap : bool, optional
+        The grid is a wrapped phase (rad).
+    discrete : bool, optional
+        The grid holds integers or booleans.
+
+    Returns
+    -------
+    xarray.DataArray
+        The values on (y, x).
+
+    Examples
+    --------
+    >>> phase = overlay_values(ds['VV'], gmap.y, gmap.x, wrap=True)
+    """
+    if discrete:
+        return grid.interp(y=y, x=x, method='nearest')
+    if wrap:
+        phasor = grid.copy(data=np.exp(1j * grid.data)).interp(y=y, x=x, method='linear')
+        return phasor.copy(data=np.angle(phasor.data))
+    return grid.interp(y=y, x=x, method='linear')
 
 
 def overlay_height(oy, ox, elevations):

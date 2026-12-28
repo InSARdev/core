@@ -197,7 +197,10 @@ class Tiles(datagrid, progressbar_joblib):
                        min_rate='100KB', min_rate_window=60, debug=False, crs=None):
         """
         Fetch one tile into `tiles_dir` as NetCDF4, with the CRS `crs` (EPSG:4326 when None). A tile already on
-        disk is kept as it is.
+        disk is kept as it is when it comes from the provider and product of this call, by its recorded source, or
+        when it records none; a tile of another one is fetched again, as products can share the tile names. The VRT
+        index over the folder is removed before such a tile is replaced: it would describe a mix of both products
+        until every tile is downloaded and the index is written again.
 
         Returns
         -------
@@ -206,6 +209,7 @@ class Tiles(datagrid, progressbar_joblib):
         """
         import os
         import io
+        import contextlib
         import gzip
         import zipfile
         from .HTTP import fetch, NotFound, MAGIC_ZIP, MAGIC_GZIP, MAGIC_TIFF, MAGIC_HDF5
@@ -230,7 +234,9 @@ class Tiles(datagrid, progressbar_joblib):
         if skip_exist and exists(out):
             try:
                 utils_tiles.tile_grid(out)
-                return ('tile', out)
+                source = self._tile_source(out)
+                if source is None or source.startswith(url):
+                    return ('tile', out)
             except Exception:
                 # an unreadable tile is fetched again
                 pass
@@ -251,6 +257,15 @@ class Tiles(datagrid, progressbar_joblib):
                 values, lats, lons = self._decode_geotiff(data, nodata=nodata)
             else:
                 values, lats, lons = self._decode_hgt(data, lon, lat, nodata=nodata if nodata is not None else -32768)
+            try:
+                replaced = not (self._tile_source(out) or '').startswith(url)
+            except Exception:
+                # an unreadable tile, or none
+                replaced = os.path.exists(out)
+            if replaced:
+                # the tiles are written in parallel: another one may have removed the index already
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(tiles_dir + '.vrt')
             utils_tiles.write_tile(out, values, lats, lons, units=units, source=tile_url, crs=crs)
             if os.path.exists(missing):
                 os.remove(missing)
@@ -305,8 +320,10 @@ class Tiles(datagrid, progressbar_joblib):
         joblib_backend : str
             Backend of the parallel tile downloads; replaced by 'sequential' when n_jobs is None or debug is True.
         skip_exist : bool
-            True keeps the tiles already on disk that can be read, and does not request again a tile marked missing
-            by a .missing marker that is not stale (_marker_is_stale); False downloads them again.
+            True keeps the tiles of this provider and product already on disk that can be read, and does not request
+            again a tile marked missing by a .missing marker that is not stale (_marker_is_stale); a tile of another
+            provider or product under the same name is replaced. False downloads them again. When a tile fails after
+            one of another provider or product was replaced, the folder has no VRT index until a download succeeds.
         retries : int
             Attempts per tile, the first one included; 0 makes one attempt, as 1 does (HTTP.attempts). A failure that a
             retry cannot change (HTTP.final) is not retried.
@@ -456,11 +473,7 @@ class Tiles(datagrid, progressbar_joblib):
             if skipped:
                 print(f'NOTE: {len(skipped)} files in {tiles_dir} are not tiles of {provider} and are not indexed: '
                       f'{", ".join(os.path.basename(p) for p in skipped)}')
-            try:
-                utils_tiles.write_vrt(vrt, tiles, crs=crs, frame=frame)
-            except ValueError as e:
-                raise ValueError(f'{e}. Copernicus DEM tiles above 50 degrees of latitude have coarser longitude '
-                                 f'spacing than the tiles below; consider using the SRTM DEM instead.') from None
+            utils_tiles.write_vrt(vrt, tiles, crs=crs, frame=frame)
 
             crop = (min(lon_start, lon_end), min(lat_start, lat_end), max(lon_start, lon_end), max(lat_start, lat_end))
             da = utils_tiles.crop(utils_tiles.open_dem(vrt), crop)

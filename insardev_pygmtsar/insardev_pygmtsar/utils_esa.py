@@ -683,12 +683,14 @@ def esa_footprint(path: str):
     Returns
     -------
     shapely.geometry.Polygon
-        Longitude, latitude of the ring, closed, at the product's tie-point reference height.
+        Longitude, latitude of the ring, closed, at the product's tie-point reference height: -180..180, or 0..360 when the crop
+        crosses 180 degrees (insardev_toolkit.utils_grid.normalize_geometry).
 
     Examples
     --------
     >>> esa_footprint('ENV_399_2781_IS2/ENV_399_2781_IS2_20070813_VV.N1').bounds
     """
+    from insardev_toolkit.utils_grid import footprint_window, normalize_geometry, unwrap_lon
     from shapely.geometry import Polygon
 
     header = esa_header(path)
@@ -697,7 +699,8 @@ def esa_footprint(path: str):
     last = first + header['main']['lines'] - 1
     # the 0-based product line of each tie line, and its tie points, in line order (distinct lines)
     lines = np.concatenate([geo['line_num'] - 1, geo['line_num'] + geo['num_lines'] - 2]).astype(np.float64)
-    lon = np.concatenate([geo['first_lon'], geo['last_lon']])
+    # the longitudes continuous across 180 degrees, about the first tie point: they are interpolated below
+    lon = unwrap_lon(np.concatenate([geo['first_lon'], geo['last_lon']]), geo['first_lon'][0, 0])
     lat = np.concatenate([geo['first_lat'], geo['last_lat']])
     lines, index = np.unique(lines, return_index=True)
     lon, lat = lon[index], lat[index]
@@ -714,4 +717,4 @@ def esa_footprint(path: str):
             + [(x, y) for x, y in zip(lon[inside, -1], lat[inside, -1])]
             + [(x, y) for x, y in zip(lon_end[1, ::-1], lat_end[1, ::-1])]
             + [(x, y) for x, y in zip(lon[inside, 0][::-1], lat[inside, 0][::-1])])
-    return Polygon(ring + [ring[0]])
+    return normalize_geometry(footprint_window(Polygon(ring + [ring[0]])))

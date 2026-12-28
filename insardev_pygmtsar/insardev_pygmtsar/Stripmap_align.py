@@ -239,8 +239,8 @@ class Stripmap_align:
       places the azimuth band about it (about 0 when None);
     - _native_geometry(prm): the native-geometry parameters of a date focused at its Doppler centroid (ALOS-1), None (the
       default) for a zero-Doppler image: the geometric alignment and the transform's chunk workers turn the zero-Doppler
-      lines into image lines with them (utils_satellite.native_doppler_shift) and the image phase into the zero-Doppler
-      phase (native_doppler_phase).
+      lines and range bins into image lines and bins with them (utils_satellite.native_doppler_shift and
+      native_doppler_range_shift) and the image phase into the zero-Doppler phase (native_doppler_phase).
     """
 
     def _native_geometry(self, prm) -> None:
@@ -415,8 +415,8 @@ class Stripmap_align:
         prm_ref_shifted.calc_dop_orb(earth_radius, inplace=True, debug=debug)
 
         # an image focused at its Doppler centroid (the hook _native_geometry, None for zero Doppler): the zero-Doppler
-        # lines of SAT_llt2rat (fd1 = 0, not GMTSAR's one-centroid shift) plus the native-Doppler shift of each date at its
-        # range, so the fit maps the reference image coordinates to the repeat image coordinates
+        # lines and range bins of SAT_llt2rat (fd1 = 0, not GMTSAR's one-centroid shift) plus the native-Doppler shifts of
+        # each date at its range, so the fit maps the reference image coordinates to the repeat image coordinates
         native_ref = self._native_geometry(prm_ref)
         native_rep = self._native_geometry(prm_rep)
         if native_ref is not None:
@@ -430,9 +430,12 @@ class Stripmap_align:
         tmp1_dat = prm_rep.SAT_llt2rat(coords=topo_llt, precise=1, n_jobs=n_jobs, debug=debug)
 
         if native_ref is not None:
-            from .utils_satellite import native_doppler_shift
+            from .utils_satellite import native_doppler_shift, native_doppler_range_shift
+            # the line first: both shifts are taken at the zero-Doppler bin
             tmpm_dat[:, 1] += native_doppler_shift(tmpm_dat[:, 0], native_ref)
+            tmpm_dat[:, 0] += native_doppler_range_shift(tmpm_dat[:, 0], native_ref)
             tmp1_dat[:, 1] += native_doppler_shift(tmp1_dat[:, 0], native_rep)
+            tmp1_dat[:, 0] += native_doppler_range_shift(tmp1_dat[:, 0], native_rep)
 
         # Compute r, dr, a, da, SNR table for fitoffset (vectorized)
         offset_dat0 = np.hstack([tmpm_dat, tmp1_dat])
@@ -444,9 +447,9 @@ class Stripmap_align:
             np.full(len(offset_dat0), 100.0)        # SNR
         ])
 
-        # Get radar coordinates extent
-        rmax = prm_rep.get('num_rng_bins')
-        amax = prm_rep.get('num_lines')
+        # The extent of the reference image: the mask below is applied to the reference coordinates
+        rmax = prm_ref.get('num_rng_bins')
+        amax = prm_ref.get('num_lines')
 
         # Filter to points inside valid radar extent, with a finite offset
         from .utils_satellite import offset_valid_mask
