@@ -2,7 +2,7 @@
 
 Process SLC and RAW SAR imagery and perform SAR and InSAR analysis using interactive Jupyter notebooks or Python scripts. Run locally, on servers, or on Google Colab. InSAR.dev provides **pure Python, cross-platform libraries** with **high performance and low memory usage**, using Numba’s LLVM-based just-in-time compilation **without requiring external binaries**.
 
-Supported missions: **ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel-1.**
+Supported missions: **ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, SAOCOM, and Sentinel-1.** Support for SAOCOM and RAW data is available only in InSAR.dev Premium.
 
 ## Features
 
@@ -13,7 +13,7 @@ Supported missions: **ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel
 - Phase detrending - atmospheric/orbital corrections
 - Troposphere (ERA5, VMF3) and ionosphere (IONEX) phase of the stores - `troposphere_phase()` and `ionosphere_phase()`
 - Phase aligning between bursts - burst stitching
-- Phase unwrapping - 1D and 2D unwrapping
+- Phase unwrapping - 2D unwrapping
 - Time series analysis - SBAS/PSI, `fit1d()` and `fit1d_network()` on the phase of every date, STL decomposition
 
 ## License

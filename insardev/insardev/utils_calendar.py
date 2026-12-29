@@ -6,7 +6,7 @@
 # Copyright (c) 2026, Alexey Pechnikov
 #
 # See the LICENSE file in the insardev directory for license terms.
-# Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
+# Professional use requires an active per-seat subscription at: https://pechnikov.dev/membership
 # ----------------------------------------------------------------------------
 """The time axes of the phase model, in years: from the epoch of a stack (the velocity term) and on the calendar (the annual and the acceleration)."""
 import numpy as np

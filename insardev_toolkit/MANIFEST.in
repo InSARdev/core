@@ -4,6 +4,10 @@ include insardev_toolkit/data/geoid/README.md
 include insardev_toolkit/data/geoid/LICENSE
 include insardev_toolkit/data/geoid/egm2008_2.5min.py
 include insardev_toolkit/data/geoid/egm96_7.5min.py
+include insardev_toolkit/data/mapping/*.txt
+include insardev_toolkit/data/mapping/README.md
+include insardev_toolkit/data/mapping/LICENSE
+include insardev_toolkit/data/mapping/mapping_tables.py
 include insardev_toolkit/data/s1aux/s1aux.json
 include insardev_toolkit/data/s1aux/README.md
 include insardev_toolkit/data/s1aux/LICENSE

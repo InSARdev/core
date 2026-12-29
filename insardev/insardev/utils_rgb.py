@@ -6,7 +6,7 @@
 # Copyright (c) 2026, Alexey Pechnikov
 #
 # See the LICENSE file in the insardev directory for license terms.
-# Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
+# Professional use requires an active per-seat subscription at: https://pechnikov.dev/membership
 """RGB composites of a co-pol and a cross-pol channel (utils_rgb, group GKK unit U5): the quantile stretch of each
 channel, gamma and brightness, NaN as black. Plain arrays only: the batch classes call rgb_composite()."""
 import numpy as np

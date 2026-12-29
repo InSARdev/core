@@ -6,7 +6,7 @@
 # Copyright (c) 2026, Alexey Pechnikov
 #
 # See the LICENSE file in the insardev directory for license terms.
-# Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
+# Professional use requires an active per-seat subscription at: https://pechnikov.dev/membership
 # ----------------------------------------------------------------------------
 """The rotation of a complex block by a phase in one numba pass: `d * exp(-1j * phase)` without the temporaries of numpy's expression.
 

@@ -6,7 +6,7 @@
 # Copyright (c) 2025, Alexey Pechnikov
 #
 # See the LICENSE file in the insardev directory for license terms.
-# Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
+# Professional use requires an active per-seat subscription at: https://pechnikov.dev/membership
 # ----------------------------------------------------------------------------
 from __future__ import annotations
 from . import utils_io,  utils_xarray, utils_align
@@ -1971,11 +1971,11 @@ class BatchCore(dict):
 
         Examples
         --------
-        >>> # Process dense and sparse regions separately (same grid)
-        >>> sim_dense = S_sparse.where(dense_mask['VV']).similarity(...)
-        >>> sim_sparse = S_sparse.where(sparse_mask['VV']).similarity(...)
+        >>> # Filter dense and sparse regions separately (same grid)
+        >>> dense = phase.where(dense_mask).gaussian(100)
+        >>> sparse = phase.where(sparse_mask).gaussian(400)
         >>> # Merge: use dense where available, fill with sparse
-        >>> sim_merged = sim_dense.combine_first(sim_sparse)
+        >>> merged = dense.combine_first(sparse)
         """
         if set(self.keys()) != set(other.keys()):
             raise ValueError(

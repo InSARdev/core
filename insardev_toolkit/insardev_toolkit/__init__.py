@@ -7,7 +7,7 @@
 #
 # See the LICENSE file in the insardev_toolkit directory for license terms.
 # ----------------------------------------------------------------------------
-__version__ = '2026.12.12'
+__version__ = '2026.12.29'
 
 # unified progress indicators
 from .progressbar_joblib import progressbar_joblib
@@ -18,7 +18,7 @@ from .datagrid import datagrid
 from .EOF import EOF
 # export to VTK format
 from .NCubeVTK import NCubeVTK
-# ASF, AWS, ESA, GMT downloading functions
+# ASF downloading functions
 from .ASF import ASF
 # ESA (A)SAR Online Dissemination: Envisat and ERS-1/ERS-2 scenes
 from .ESA import ESA

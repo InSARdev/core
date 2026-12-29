@@ -6,7 +6,7 @@
 # Copyright (c) 2026, Alexey Pechnikov
 #
 # See the LICENSE file in the insardev directory for license terms.
-# Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
+# Professional use requires an active per-seat subscription at: https://pechnikov.dev/membership
 # ----------------------------------------------------------------------------
 """The atmosphere phase of one data block, pixelwise. burst_constants, once per burst: the geometry, the CRS and the shell flags (and
 the height rows of the burst's ele range). block_tables, once per chunk at the graph build: the

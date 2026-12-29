@@ -5,7 +5,7 @@
 
 Process SLC and RAW SAR imagery and perform SAR and InSAR analysis using interactive Jupyter notebooks or Python scripts. Run locally, on servers, or on Google Colab. InSAR.dev provides **pure Python, cross-platform libraries** with **high performance and low memory usage**, using Numba’s LLVM-based just-in-time compilation **without requiring external binaries**.
 
-Supported missions: **ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel-1.**
+Supported missions: **ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, SAOCOM, and Sentinel-1.** Support for SAOCOM and RAW data is available only in InSAR.dev Premium.
 
 ## Interactive Examples on Google Colab
 
@@ -17,7 +17,7 @@ Most example notebooks are freely accessible and can be shared for research, tea
 
 [![Shop · pechnikov.dev](https://img.shields.io/badge/Shop-pechnikov.dev-007ec6?style=flat)](https://pechnikov.dev/posts/insar-dev-alos-1-176351385) **Sierra Negra Caldera Uplift, Ecuador (2007–2011).** Map line-of-sight (LOS) uplift in the Galápagos by combining two frames and two acquisition modes in one stack. The 2007-07-18 to 2010-10-26 displacement is compared with the time series published by Yunjun, Fattahi & Amelung (2019) on 1,347 blocks of 1 km (r = 0.997).
 
-Processes 13 ALOS-1 PALSAR HH acquisitions from ascending path 133, frames 7160 and 7170: 12 FBD acquisitions and one FBS acquisition on a common 4 × 8 m grid. The two frames are merged and unwrapped as one area, using 78 interferograms with ERA5 and IONEX atmospheric corrections. Downloads only the HH data lines covering the area of interest.
+Processes 13 ALOS-1 PALSAR HH acquisitions from ascending path 133, frames 7160 and 7170: 12 FBD acquisitions and one FBS acquisition on a common 8 × 16 m grid. The two frames are merged and unwrapped as one area, using 78 interferograms with ERA5 and IONEX atmospheric corrections. Downloads only the HH data lines covering the area of interest.
 
 <img src="assets/ALOS1_SierraNegra_2007_2011.jpg" />
 
@@ -39,9 +39,9 @@ Processes 40 ENVISAT ASAR VV acquisitions: 17 from ascending track 99 and 23 fro
 
 ### ERS-1 and ERS-2
 
-[![Shop · pechnikov.dev](https://img.shields.io/badge/Shop-pechnikov.dev-007ec6?style=flat)](https://pechnikov.dev/shop) **Campi Flegrei Caldera Deformation, Italy (1992–2002).** Map LOS subsidence velocity and derive vertical rates from ascending and descending ERS-1/ERS-2 observations, following the INGV time-series processing of Polcari et al. (2022). The vertical rate is compared with the paper's levelling line from Capo Miseno to Naples: RMSE 1.9 mm/year across 21 benchmarks (r = 0.989), compared with the paper's reported 4.4 mm/year for its ERS product.
+[![Shop · pechnikov.dev](https://img.shields.io/badge/Shop-pechnikov.dev-007ec6?style=flat)](https://pechnikov.dev/shop) **Campi Flegrei Caldera Deformation, Italy (1992–2002).** Map LOS subsidence velocity and derive vertical rates from ascending and descending ERS-1/ERS-2 observations, following the INGV time-series processing of Polcari et al. (2022). The vertical rate is compared with the paper's levelling line from Capo Miseno to Naples: RMSE 1.5 mm/year across 15 benchmarks (r = 0.996), compared with the paper's reported 4.4 mm/year for its ERS product.
 
-Processes 41 acquisitions and 318 interferograms from ascending track 129, and 52 acquisitions and 590 interferograms from descending track 36. Downloads only crops covering the area of interest.
+Processes 44 acquisitions and 118 interferograms from ascending track 129, and 52 acquisitions and 146 interferograms from descending track 36, with perpendicular baselines up to 250 m. Downloads only crops covering the area of interest.
 
 <img src="assets/ERS_CampiFlegrei_1992_2002.jpg" />
 
@@ -59,7 +59,7 @@ Processes 41 acquisitions and 318 interferograms from ascending track 129, and 5
 
 Uses nine ascending acquisitions from 26 June to 12 October 2026, with multi-temporal speckle filtering. Daily animation frames are interpolated in time using PCHIP. Downloads only a 22 × 22 km crop per acquisition: 0.65 GB for the entire series.
 
-[<img src="assets/Krakatau_Eruption_2026.webp" />](assets/Krakatau_Eruption_2026.mp4)
+<img src="assets/Krakatau_Eruption_2026.webp" />
 
 ### Sentinel-1
 
@@ -109,11 +109,15 @@ Uses a descending pair from 2014-11-08 and 2014-12-02, with two bursts per acqui
 
 ## InSAR.dev Premium
 
-InSAR.dev Premium modules extend the core platform with precise ECEF preprocessing, Radiometric Terrain Correction (RTC), PolSAR amplitude and phase optimization, advanced per-date atmospheric trends, and more.
+InSAR.dev Premium modules extend the core platform with precise Time-Domain Backprojection (TDBP) focusing in ECEF coordinates for RAW and SLC scenes, PolSAR amplitude and phase optimization, advanced per-date atmospheric trends, and more.
 
-The example notebooks are freely available to view on Google Colab. **Running them requires an active InSAR.dev Premium subscription and a paid Colab runtime or suitable local or server resources.** See [pechnikov.dev](https://pechnikov.dev/).
+SLC data originally focused at zero elevation, such as ALOS-2 and SAOCOM products, are refocused to enable the same precise processing. Geolocation and phase corrections not published by the operators are measured using corner-reflector arrays for each satellite, orbit, and subswath. Hardcoded tropospheric and ionospheric corrections are undone before applying corrections calculated from atmospheric models.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1JMY9ocwgyajLVTXfd_5YsfEk-OEgrShf?usp=sharing) **Gastein Valley, Austria (2023–2026).** Map PS/DS LOS velocity using dual-polarization Sentinel-1 observations with Premium PolSAR phase optimization. The result includes 7,950 PS and 178,418 DS, including power-line pylons hidden in vegetation, from 91 acquisition dates.
+Geolocation is accurate to a few decimetres for Sentinel-1, to between a few decimetres and a few metres for NISAR, ALOS-2 and SAOCOM, and to between a few metres and a couple of dozen metres for historical missions. Sentinel-1’s median offsets in range and azimuth are from a few centimetres to a few decimetres. NISAR is expected to achieve accuracy of a few decimetres once all scenes have been reprocessed to production-ready quality. InSAR time-series accuracy is sub-millimetre for Sentinel-1, close to a millimetre for the other C-band missions, and about a centimetre for L-band missions.
+
+The example notebooks are freely available to view on Google Colab. **Running them requires an active InSAR.dev Premium subscription.** See [pechnikov.dev](https://pechnikov.dev/).
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1JMY9ocwgyajLVTXfd_5YsfEk-OEgrShf?usp=sharing) **RAW Sentinel-1 Gastein Valley, Austria (2023–2026).** Map PS/DS LOS velocity using dual-polarization observations with PolSAR phase optimization. The result includes 7,950 PS and 178,418 DS, including power-line pylons hidden in vegetation, from 91 acquisition dates.
 
 <img src="assets/InSARdevPremium_GasteinValley.jpg" />
 
@@ -125,7 +129,7 @@ Geocodes a Sentinel-1A IW SLC scene with and without ERA5 tropospheric and CODE 
 
 ## Geolocation Accuracy: Corner Reflectors
 
-The plot shows, per mission, site and track, the median offset of the corner-reflector peak from its GNSS-surveyed position in range (samples) and azimuth (lines), and the RMSE of the horizontal ground distance in metres. `insardev_ecef` removes the troposphere (ERA5) and the ionosphere (IONEX) in the transform; `insardev_pygmtsar` leaves the atmosphere to the analysis. NISAR values are from provisional pre-release products. The table with the dates and the published values: [CR.md](https://github.com/InSARdev/core/blob/main/CR.md).
+The plot shows, per mission, site and track, the median offset of the corner-reflector peak from its GNSS-surveyed position in range (samples) and azimuth (lines), and the RMSE of the horizontal ground distance in metres. `insardev_ecef` removes the troposphere (ERA5) and the ionosphere (IONEX) in the transform; `insardev_pygmtsar` leaves the atmosphere to the analysis. The table with the dates and the published values: [CR.md](https://github.com/InSARdev/core/blob/main/CR.md).
 
 <img src="assets/CR.jpg" />
 
@@ -157,7 +161,7 @@ Publications, conference contributions, theses, and research reports citing or u
 | --- | --- | --- |
 | [insardev](./insardev/) | SAR amplitude analysis; interferograms and coherence; phase unwrapping and phase linking; SBAS and PSI time series; LOS, vertical, and east–west displacement and velocity; InSAR DEM generation; ERA5 and IONEX phase corrections | InSARdev-SAL-1.0 |
 | [insardev_pygmtsar](./insardev_pygmtsar/) | SLC preprocessing for ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel-1 | BSD 3-Clause |
-| [insardev_toolkit](./insardev_toolkit/) | Scene catalog searches and SLC and RAW downloads for ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, and Sentinel-1; precise orbits; Copernicus, SRTM, and ALOS DEMs; ERA5, VMF3, and IONEX atmospheric models; basemap tiles | BSD 3-Clause |
+| [insardev_toolkit](./insardev_toolkit/) | Scene catalog searches and SLC and RAW downloads for ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, SAOCOM, and Sentinel-1; precise orbits; Copernicus, SRTM, and ALOS DEMs; ERA5, VMF3, and IONEX atmospheric models; basemap tiles | BSD 3-Clause |
 
 For funded academic, institutional, or professional use of **insardev**, see [subscription options](https://pechnikov.dev/membership). The BSD-licensed **insardev_pygmtsar** and **insardev_toolkit** do not require a subscription.
 

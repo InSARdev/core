@@ -65,7 +65,6 @@ setup(
                       'rioxarray',
                       'rasterio',
                       'tifffile',
-                      'remotezip',
                       'matplotlib',
                       'h5py',
                       'h5netcdf',
@@ -95,5 +94,5 @@ setup(
         'Programming Language :: Python :: 3.13'
     ],
     python_requires='>=3.12',
-    keywords='satellite interferometry, SAR, InSAR, remote sensing, ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, Sentinel-1, geospatial analysis, DEM, topography, SRTM, Copernicus, OpenStreetMap, OSM, Google Maps, ASF, ESA, CDSE, ERA5, VMF3, IONEX, NetCDF, GeoTIFF, VTK'
+    keywords='satellite interferometry, SAR, InSAR, remote sensing, ALOS-1, ALOS-2, ENVISAT, ERS-1, ERS-2, NISAR, SAOCOM, Sentinel-1, geospatial analysis, DEM, topography, SRTM, Copernicus, OpenStreetMap, OSM, Google Maps, ASF, ESA, CDSE, CONAE, ERA5, VMF3, IONEX, NetCDF, GeoTIFF, VTK'
 )

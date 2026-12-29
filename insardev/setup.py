@@ -7,7 +7,7 @@
 # Copyright (c) 2025, Alexey Pechnikov
 #
 # See the LICENSE file in the insardev directory for license terms.
-# Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
+# Professional use requires an active per-seat subscription at: https://pechnikov.dev/membership
 # ----------------------------------------------------------------------------
 from setuptools import setup
 import urllib.request
@@ -39,10 +39,10 @@ setup(
     author='Alexey Pechnikov',
     author_email='alexey@pechnikov.dev',
     license='InSAR.dev Source-Available License',
-    license_files=['LICENSE'],
+    license_files=['LICENSE', 'SUBSCRIBE'],
     packages=['insardev'],
     include_package_data=True,
-    install_requires=['insardev_toolkit>=2026.12.12',
+    install_requires=['insardev_toolkit>=2026.12.29',
                       'xarray',
                       'bottleneck',
                       'numpy',
@@ -60,6 +60,7 @@ setup(
                       'tensorstore',
                       'numcodecs',
                       'numba',
+                      'llvmlite',
                       'rocket-fft>=0.4.1',
                       'pyproj',
                       'scipy',
@@ -67,6 +68,7 @@ setup(
                       'matplotlib',
                       'adjustText',
                       'fsspec',
+                      'pyarrow',
                       'tqdm',
                       'joblib',
                       'opencv-python'

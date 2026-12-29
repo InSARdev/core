@@ -6,7 +6,7 @@
 # Copyright (c) 2026, Alexey Pechnikov
 #
 # See the LICENSE file in the insardev directory for license terms.
-# Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
+# Professional use requires an active per-seat subscription at: https://pechnikov.dev/membership
 # ----------------------------------------------------------------------------
 """The sweep reader: a window function over (date, y, x) inputs, computed chunk by chunk of the input's own grid. The MAIN dask
 cluster reads or computes every input block; ONE process holds the blocks and runs the window function.

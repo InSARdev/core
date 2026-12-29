@@ -6,7 +6,7 @@
 # Copyright (c) 2025, Alexey Pechnikov
 #
 # See the LICENSE file in the insardev directory for license terms.
-# Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
+# Professional use requires an active per-seat subscription at: https://pechnikov.dev/membership
 # ----------------------------------------------------------------------------
 from __future__ import annotations
 from .BatchCore import BatchCore, _SCALARS, _RULE_OPERANDS
@@ -787,6 +787,9 @@ class Batch(BatchCore):
             must exceed the number of fitted parameters k, else all five
             outputs are NaN. rmse is inflated by n/(n-k), n the pairs kept
             after the cycle check (see AN UNWRAPPING CYCLE).
+            A pixel with NaN phase in any pair is refused: to leave out
+            low-correlation pairs give them no weight,
+            weight=corr.where(corr >= 0.35), and keep their phase.
         baseline : str
             Per-pair perpendicular baseline coordinate, default 'BPR'. RAISES
             when it is absent: a height-free fit reports a velocity that has

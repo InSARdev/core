@@ -77,13 +77,13 @@ insardev_toolkit does not import them. They are toolkit code with the toolkit's 
 
   The output is the shipped `egm96_7.5min.nc` byte for byte (SHA-256 above), checked with numpy 2.5.2, h5py 3.14.0
   (HDF5 1.14.6) and hdf5plugin 7.1.0 on macOS arm64.
-- Check of the port (`tests/test_n31_geoid_toolkit/egm96_validate.py`):
+- Check of the port:
   - NGA's test points (INPUT.DAT to OUTF477.DAT, 3 decimals): max difference 0.00046 m.
   - All 1,038,240 nodes of NGA's 15' grid WW15MGH.GRD (3 decimals): max 0.0005 m.
   - All nodes of PROJ `us_nga_egm96_15.tif`: max below 0.00005 m.
 
-Why 7.5' for EGM96: the cubic error of each grid step was measured against F477 at the cell centres
-(`egm96_resolution.py`). 7.5' is the coarsest step where the error is no larger than the 3 mm storage step.
+Why 7.5' for EGM96: the cubic error of each grid step was measured against F477 at the cell centres.
+7.5' is the coarsest step where the error is no larger than the 3 mm storage step.
 
 | EGM96 grid | Bytes (variable z only) | Max cubic error, cell centres, stored int16 |
 |---|---|---|
@@ -95,7 +95,7 @@ Why 7.5' for EGM96: the cubic error of each grid step was measured against F477 
 ## Accuracy of `utils_geoid.geoid_height()`
 
 Cubic B-spline through the nodes (the spline of `scipy.ndimage`, order 3), with the grid continued across the poles
-on the opposite meridian. Errors include the 3 mm storage step. Script: `tests/test_n31_geoid_toolkit/geoid_accuracy.py`.
+on the opposite meridian. Errors include the 3 mm storage step.
 
 | Geoid | Reference | Points | Max | RMS |
 |---|---|---|---|---|

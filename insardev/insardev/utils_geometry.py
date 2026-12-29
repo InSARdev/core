@@ -6,7 +6,7 @@
 # Copyright (c) 2026, Alexey Pechnikov
 #
 # See the LICENSE file in the insardev directory for license terms.
-# Professional use requires an active per-seat subscription at: https://patreon.com/pechnikov
+# Professional use requires an active per-seat subscription at: https://pechnikov.dev/membership
 # ----------------------------------------------------------------------------
 """THE RADAR GEOMETRY OF A GEOCODED BURST FROM PER-BURST NUMBERS: elevation() and elevation_phase() read the phase,
 its x and y, and per-burst numbers only -- never azi, rng or ele; incidence() reads the transform's ele as each pixel's own height.

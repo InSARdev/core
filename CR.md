@@ -55,7 +55,7 @@ RAW store keeps both bursts of an overlap).
 
 | Mission | Site (track) | Dates | Number of dates | Preprocessor | Range, samples (median) | Azimuth, lines (median) | RMSE, m (ground) | Published |
 |---|---|---|---|---|---|---|---|---|
-| ALOS-1 FBD | Rosamond (216 asc) | 2007-07-03 – 2007-10-03 | 3 | pygmtsar | −0.06 | +0.36 | 2.15 | JAXA: RMS 9.3 m [1] |
+| ALOS-1 FBD | Rosamond (216 asc) | 2007-07-03 – 2007-10-03 | 3 | pygmtsar | −0.11 | +0.34 | 2.62 | JAXA: RMS 9.3 m [1] |
 |  |  |  |  | ecef (RAW) | 0.00 | −0.60 | 1.79 |  |
 | ALOS-2 ScanSAR | Rosamond (167 desc) | 2017-08-27 – 2018-11-04 | 2 | ecef | −0.03 | −0.16 | 1.27 |  |
 |  |  |  |  | pygmtsar | −0.02 | −0.17 | 2.01 | JAXA: maximum 60.77 m [2] |
@@ -96,7 +96,7 @@ RAW store keeps both bursts of an overlap).
 |  |  |  |  | ecef (RAW) | +0.01 | −0.01 | 0.16 |  |
 | Sentinel-1D IW | Oklahoma (34 asc) | 2026-07-20 – 2026-09-18 | 6 | ecef | 0.00 | 0.00 | 0.13 |  |
 |  |  |  |  | pygmtsar | +1.41 | −0.12 | 6.86 |  |
-|  |  |  |  | ecef (RAW) | 0.00 | 0.00 | 0.13 |  |
+|  |  |  |  | ecef (RAW) | 0.00 | 0.00 | 0.12 |  |
 | Sentinel-1A IW | Queensland (111 asc) | 2016-05-11 – 2020-01-03 | 4 | ecef | +0.08 | +0.01 | 0.44 |  |
 |  |  |  |  | pygmtsar | +1.42 | −0.12 | 6.96 |  |
 |  |  |  |  | ecef (RAW) | +0.05 | 0.00 | 0.32 |  |
@@ -108,16 +108,16 @@ RAW store keeps both bursts of an overlap).
 |  |  |  |  | ecef (RAW) | +0.01 | −0.01 | 0.25 |  |
 | Sentinel-1A IW | Rosamond (64 asc) | 2022-10-16 | 1 | ecef | +0.04 | 0.00 | 0.36 |  |
 |  |  |  |  | pygmtsar | +1.38 | −0.07 | 6.09 |  |
-|  |  |  |  | ecef (RAW) | −0.01 | 0.00 | 0.35 |  |
+|  |  |  |  | ecef (RAW) | −0.01 | 0.00 | 0.34 |  |
 | Sentinel-1C IW | Rosamond (64 asc) | 2026-07-28 – 2026-08-21 | 2 | ecef | +0.01 | +0.01 | 0.32 |  |
 |  |  |  |  | pygmtsar | +1.41 | −0.06 | 6.36 |  |
 |  |  |  |  | ecef (RAW) | +0.01 | 0.00 | 0.31 |  |
 | Sentinel-1D IW | Rosamond (64 asc) | 2026-07-22 – 2026-08-27 | 4 | ecef | −0.01 | +0.01 | 0.39 |  |
 |  |  |  |  | pygmtsar | +1.37 | −0.07 | 5.99 |  |
-|  |  |  |  | ecef (RAW) | −0.01 | +0.01 | 0.42 |  |
+|  |  |  |  | ecef (RAW) | −0.01 | +0.01 | 0.41 |  |
 | Sentinel-1C IW | Rosamond (71 desc) | 2026-07-28 – 2026-08-21 | 3 | ecef | 0.00 | −0.01 | 0.14 |  |
 |  |  |  |  | pygmtsar | +1.36 | −0.22 | 5.78 |  |
-|  |  |  |  | ecef (RAW) | 0.00 | −0.01 | 0.19 |  |
+|  |  |  |  | ecef (RAW) | 0.00 | −0.01 | 0.18 |  |
 | Sentinel-1D IW | Rosamond (71 desc) | 2026-07-22 – 2026-08-15 | 3 | ecef | −0.01 | −0.01 | 0.14 |  |
 |  |  |  |  | pygmtsar | +1.41 | −0.20 | 5.75 |  |
 |  |  |  |  | ecef (RAW) | 0.00 | −0.01 | 0.14 |  |
@@ -131,4 +131,4 @@ RAW store keeps both bursts of an overlap).
 - Envisat and ERS-2 include the ESA geolocation corrections (the transmit-to-receive azimuth term R / c, the measured range constants and,
   for Envisat, the oscillator rate correction). ERS-2 had gyroscope failures, so its azimuth varies from date to date.
 
-Processors: git core 76567bbe78d6 / ba09bba990cd, modules 1fa4fd79910f / 6224c3179381 (dirty). 2026-12-25
+Processors: git core 55ae82323a8e, modules a822565f47e7 (dirty). 2026-12-29
