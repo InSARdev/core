@@ -29,17 +29,18 @@ def _subtract_date_from_pair(first, second):
     """
     import numpy as np
 
-    key0 = list(first.keys())[0]
-    ref_dates = first[key0].coords['ref'].values
-    rep_dates = first[key0].coords['rep'].values
-    pairs = np.column_stack([ref_dates, rep_dates])
-
-    screen_ref, screen_rep = second.pairs(pairs)
+    # each burst's screens by the dates of its own pairs: bursts of two paths hold other days, and pairs([]) takes
+    # each burst's own reference date
+    screen_ref, screen_rep = type(second)(), type(second)()
+    for key in second:
+        if key not in first:
+            continue
+        pairs = np.column_stack([first[key].coords['ref'].values, first[key].coords['rep'].values])
+        ref, rep = type(second)({key: second[key]}).pairs(pairs)
+        screen_ref[key], screen_rep[key] = ref[key], rep[key]
     # the screens are rechunked to the pairs' chunks below, which needs the pairs' grid: a screen of another
     # (y, x) grid refuses here, nothing is reindexed
     for key in screen_ref:
-        if key not in first:
-            continue
         fy, fx = first[key].coords['y'].values, first[key].coords['x'].values
         sy, sx = screen_ref[key].coords['y'].values, screen_ref[key].coords['x'].values
         if not (np.array_equal(fy, sy) and np.array_equal(fx, sx)):
@@ -55,8 +56,6 @@ def _subtract_date_from_pair(first, second):
     # their original ones after a selection of pairs.
     for batch in (screen_ref, screen_rep):
         for key in batch:
-            if key not in first:
-                continue
             ref_var = next(v for v in first[key].data_vars if first[key][v].ndim >= 3)
             ref_chunks = first[key][ref_var].data.chunks
             ds = batch[key].assign_coords(pair=first[key].pair.values)

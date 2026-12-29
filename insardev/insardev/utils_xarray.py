@@ -469,7 +469,9 @@ def mosaic_plan(y_list, x_list, dy, dx, chunks, yx_chunks=None, pixel_bytes=16):
                 by.append((iy0, {iy0 + e for e in ey[1:-1]}, iy0 + ey[-1], len(cx)))
                 bx.append((ix0, {ix0 + e for e in ex[1:-1]}, ix0 + ex[-1], len(cy)))
         y_sizes = mosaic_axis(ys.size, by, optimal['y'], max(max(cy) for gs in grids for cy, _ in gs))
-        x_sizes = mosaic_axis(xs.size, bx, optimal['x'], max(max(cx) for gs in grids for _, cx in gs))
+        # the tile is one budget: where the blocks are longer than it along y, fewer are joined along x
+        x_tile = min(optimal['x'], max(1, optimal['y'] * optimal['x'] // max(y_sizes)))
+        x_sizes = mosaic_axis(xs.size, bx, x_tile, max(max(cx) for gs in grids for _, cx in gs))
     else:
         if isinstance(chunks, (int, np.integer)):
             # Single int: use same size for both dimensions
@@ -599,6 +601,9 @@ def burst_overlaps(extents):
 def format_date(val):
     """Date text of a file name: YYYYMMDD for a date-like value, str(val) for a value that is not a date."""
     import pandas as pd
+    # pandas reads a number as nanoseconds since 1970: the indices of a dimension without dates would all be one day
+    if isinstance(val, (int, np.integer)):
+        return str(val)
     try:
         ts = pd.to_datetime(val)
         if pd.isna(ts):

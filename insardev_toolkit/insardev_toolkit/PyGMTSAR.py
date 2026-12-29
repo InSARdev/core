@@ -121,7 +121,9 @@ class PyGMTSAR:
         skip_exist : bool, optional
             Skip bursts already present in ``datadir`` (the ``.nc`` measurement, the
             three XMLs and the IW2 annotation that the source holds for an IW1 or IW3
-            burst exist). Default True.
+            burst exist). A burst that lacks only the IW2 annotation gets that file alone:
+            its other files are kept, with the orbit that ASF().update stored in its
+            annotation. Default True.
         debug : bool, optional
             Print per-burst progress. Default False.
 
@@ -240,23 +242,29 @@ class PyGMTSAR:
         row = {'burst': burst, 'path': int(folder.split('_')[0]), 'burstId': int(burst_id_num),
                'subswath': subswath, 'target_dir': target_dir}
         xmls = [os.path.join(sub, f'{burst}.xml') for sub in ('annotation', 'calibration', 'noise')]
+        tgt_meas = os.path.join(target_dir, 'measurement', f'{burst}.nc')
+        # a stored burst keeps its files and only gets the IW2 annotation it lacks: its annotation may hold a newer orbit
+        stored = skip_exist and all(cls._is_present(p) for p in [tgt_meas] + [os.path.join(target_dir, x) for x in xmls])
+        if stored:
+            xmls = []
         # the IW2 annotation the download stores in an IW1 or IW3 folder for the burst
         iw2 = os.path.join('annotation', f'{cls._iw2_name(burst)}.xml')
-        if subswath != 'IW2' and os.path.isfile(os.path.join(source_dir, iw2)):
+        if subswath != 'IW2' and os.path.isfile(os.path.join(source_dir, iw2)) \
+                and not (stored and cls._is_present(os.path.join(target_dir, iw2))):
             xmls.append(iw2)
-        tgt_meas = os.path.join(target_dir, 'measurement', f'{burst}.nc')
 
-        if skip_exist and all(cls._is_present(p) for p in [tgt_meas] + [os.path.join(target_dir, x) for x in xmls]):
+        if stored and not xmls:
             if debug:
                 print(f'  skip {burst} (already present)')
             return {**row, 'status': 'skipped'}
 
         for sub in ('measurement', 'annotation', 'calibration', 'noise'):
             os.makedirs(os.path.join(target_dir, sub), exist_ok=True)
-        src_meas = os.path.join(source_dir, 'measurement', f'{burst}.tiff')
-        exists(src_meas)
-        with open(src_meas, 'rb') as f:
-            write_slc(f.read(), tgt_meas)
+        if not stored:
+            src_meas = os.path.join(source_dir, 'measurement', f'{burst}.tiff')
+            exists(src_meas)
+            with open(src_meas, 'rb') as f:
+                write_slc(f.read(), tgt_meas)
         for xml in xmls:
             src, tgt = os.path.join(source_dir, xml), os.path.join(target_dir, xml)
             exists(src)
@@ -352,8 +360,8 @@ class PyGMTSAR:
         tgt_cal   = os.path.join(target_dir, 'calibration', f'{burst}.xml')
         tgt_noise = os.path.join(target_dir, 'noise',       f'{burst}.xml')
         tgt_iw2   = os.path.join(target_dir, 'annotation',  f'{cls._iw2_name(burst)}.xml')
-        targets = [tgt_meas, tgt_ann, tgt_cal, tgt_noise] + ([tgt_iw2] if src_iw2 is not None else [])
-        if skip_exist and all(cls._is_present(p) for p in targets):
+        stored = skip_exist and all(cls._is_present(p) for p in (tgt_meas, tgt_ann, tgt_cal, tgt_noise))
+        if stored and (src_iw2 is None or cls._is_present(tgt_iw2)):
             if debug:
                 print(f'  skip {burst} (already present)')
             return {'burst': burst, 'status': 'skipped', 'path': path,
@@ -374,6 +382,21 @@ class PyGMTSAR:
         # written; a single-burst SAFE gives the same files again, with the byteOffset of the .nc written below
         from .utils_S1 import burst_xmls, iw2_annotation_xml, processing_record, PAIRS_TIFF_OFFSET, write_slc
         from .utils_files import write_file
+        iw2_xml = None
+        if src_iw2 is not None:
+            with open(src_iw2, 'rb') as f:
+                product = {'polarisation': pol, 'content': xmltodict.parse(f.read())['product']}
+            iw2_xml = iw2_annotation_xml({'product': product}, pol)
+        elif subswath != 'IW2':
+            print(f'WARNING: {burst}: the SAFE holds no IW2 annotation of {pol}: the IW2 annotation is not stored.')
+        if stored:
+            # only the IW2 annotation is missing: the other files are kept, as the annotation may hold a newer orbit
+            write_file(tgt_iw2, iw2_xml)
+            if debug:
+                print(f'  added the IW2 annotation of {burst} -> {target_dir}')
+            return {'burst': burst, 'status': 'created', 'path': path,
+                    'burstId': int(burst_id_num), 'subswath': subswath,
+                    'target_dir': target_dir}
         with open(src_noise, 'rb') as f:
             noise = xmltodict.parse(f.read())['noise']
         with open(src_cal, 'rb') as f:
@@ -387,13 +410,6 @@ class PyGMTSAR:
         xmls = burst_xmls(annotation, noise, calibration, burst_index, PAIRS_TIFF_OFFSET,
                           orbit=cls._orbit_of(burst, mission, datetime_str, safedir, orbits, contents),
                           processing=processing)
-        iw2_xml = None
-        if src_iw2 is not None:
-            with open(src_iw2, 'rb') as f:
-                product = {'polarisation': pol, 'content': xmltodict.parse(f.read())['product']}
-            iw2_xml = iw2_annotation_xml({'product': product}, pol)
-        elif subswath != 'IW2':
-            print(f'WARNING: {burst}: the SAFE holds no IW2 annotation of {pol}: the IW2 annotation is not stored.')
 
         if n_bursts_in_safe == 1:
             with open(src_meas, 'rb') as f:

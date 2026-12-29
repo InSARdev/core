@@ -693,8 +693,10 @@ def connect_components_ilp_fast(unwrapped, labeled_array, components, connection
     # Build ILP model
     model = cp_model.CpModel()
 
-    # Variables: k_i = integer offset for component i
-    k_vars = [model.NewIntVar(-100, 100, f'k_{i}') for i in range(n_comps)]
+    # Variables: k_i = integer offset for component i. An optimal solution follows a tree of links, so no component needs
+    # more cycles than the n_comps - 1 largest steps together
+    k_max = sum(sorted(abs(k_offset) for _, _, k_offset, _ in edge_data)[1 - n_comps:])
+    k_vars = [model.NewIntVar(-k_max, k_max, f'k_{i}') for i in range(n_comps)]
 
     # Fix component 0 as reference (largest component)
     model.Add(k_vars[0] == 0)
@@ -706,14 +708,15 @@ def connect_components_ilp_fast(unwrapped, labeled_array, components, connection
     abs_vars = []
 
     for idx, (comp_i, comp_j, k_offset, weight) in enumerate(edge_data):
-        diff_var = model.NewIntVar(-200, 200, f'diff_{idx}')
+        diff_var = model.NewIntVar(-3 * k_max, 3 * k_max, f'diff_{idx}')
         # diff = (k_j - k_i) - k_offset, should be 0 for perfect alignment
         model.Add(diff_var == k_vars[comp_j] - k_vars[comp_i] - k_offset)
 
-        abs_var = model.NewIntVar(0, 200, f'abs_{idx}')
+        abs_var = model.NewIntVar(0, 3 * k_max, f'abs_{idx}')
         model.AddAbsEquality(abs_var, diff_var)
 
-        abs_vars.append((abs_var, int(weight * scale)))
+        # a step of half a cycle has no confidence: with the weight 0 any whole cycle would be as good
+        abs_vars.append((abs_var, max(1, int(weight * scale))))
 
     model.Minimize(sum(w * v for v, w in abs_vars))
 

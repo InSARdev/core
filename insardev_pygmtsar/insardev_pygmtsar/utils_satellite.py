@@ -31,14 +31,6 @@ def short_id_list(ids, first=3):
     return f'{", ".join(ids[:first])} and {len(ids) - first} more'
 
 
-def call_transform_dir(outdir):
-    """The transform written by compute_conversion_chunked: outdir/transform, stored with a new scene. A finished scene keeps
-    its own, and the one of a call that adds dates to it is temporary: removed with the conversion directory."""
-    import os
-    finished = os.path.exists(os.path.join(outdir, 'zarr.json'))
-    return os.path.join(outdir, 'conversion', 'added') if finished else os.path.join(outdir, 'transform')
-
-
 def precise_transform_dir(outdir):
     """The precise transform of compute_conversion_chunked: azi, rng and ele as the tile workers compute them
     (float32, NaN outside the swath). The processing reads it; outdir/transform is only its rounded copy for the
@@ -2316,6 +2308,11 @@ def satellite_baseline(orbit_df1: "pd.DataFrame", orbit_df2: "pd.DataFrame",
     dt_orb = orbit_time1[1] - orbit_time1[0]
     ax1 = np.gradient(orbit_df1['vx'].values, dt_orb)  # x-acceleration for vx interpolation
     az1 = np.gradient(orbit_df1['vz'].values, dt_orb)  # z-acceleration for vz interpolation
+    # the northward velocity times the cosine of the latitude, vz without the part of the vertical velocity: near the turn of the
+    # orbit that part decides the sign of vz, which then changes at another time than the direction north or south
+    p1, v1 = orbit_df1[['px', 'py', 'pz']].values, orbit_df1[['vx', 'vy', 'vz']].values
+    vn1 = v1[:, 2] - p1[:, 2] * (p1 * v1).sum(axis=1) / (p1 * p1).sum(axis=1)
+    an1 = np.gradient(vn1, dt_orb)
 
     def get_sign(t1_pos, rlnref, rlnrep):
         """
@@ -2334,7 +2331,7 @@ def satellite_baseline(orbit_df1: "pd.DataFrame", orbit_df2: "pd.DataFrame",
         >>> get_sign(t11, rlnref, rlnrep)
         """
         # the orbit direction at this very time: the orbit can turn inside the record, at its highest or lowest latitude
-        sign = -1 if _hermite_interp(orbit_time1, orbit_df1['vz'].values, az1, np.array([t1_pos]))[0] < 0 else 1
+        sign = -1 if _hermite_interp(orbit_time1, vn1, an1, np.array([t1_pos]))[0] < 0 else 1
         # a left-looking radar (NISAR) flips bh, so bh stays positive toward the look side
         if lookdir == 'L':
             sign = -sign
@@ -3383,10 +3380,14 @@ def native_doppler_range_shift(bins, native):
     """The image range bin of a point of a date focused at its Doppler centroid (ALOS-1 L1.1) minus its zero-Doppler range bin,
     in bins, at its zero-Doppler range bin: (R_squint - R) / range_pixel.
 
-    The image holds a point at its squinted (beam-centre) range R_squint, the range at its Doppler centroid time, and bin 0 of
-    the image is at native['near_range'] in that range; the zero-Doppler geometry counts the bins of the zero-Doppler range R
-    from the same near range. The squinted range is never the shorter one (_native_doppler), so the shift is positive, and it
-    grows with the square of the centroid. A date focused at zero Doppler (centroid 0: the ESA images) has the shift 0.
+    The image is taken to hold a point at its squinted (beam-centre) range R_squint, the range at its Doppler centroid time, and
+    bin 0 of the image is at native['near_range'] in that range; the zero-Doppler geometry counts the bins of the zero-Doppler
+    range R from the same near range. The squinted range is never the shorter one (_native_doppler), so the shift is positive, and
+    it grows with the square of the centroid. A date focused at zero Doppler (centroid 0: the ESA images) has the shift 0.
+
+    This range convention comes from JAXA's annotation, not from a measurement on an image: the per-line positions of the first,
+    mid and last pixel and the integer near-range field, to its rounding, follow the range at the leader's centroid
+    (utils_alos1.alos1_timing). That the focused target itself lies there, and not at its zero-Doppler range, is inferred.
 
     Parameters
     ----------
@@ -3414,11 +3415,14 @@ def native_doppler_phase(bins, native):
     """The phase in radians of the term exp(i phase) that turns the phase of a date focused at its Doppler centroid (ALOS-1
     L1.1) into the zero-Doppler phase, at the zero-Doppler range bin: phase = 4 pi / wavelength (R_squint - R).
 
-    The image phase of a point follows its squinted (beam-centre) range R_squint, the range at its Doppler centroid time, and
-    the SLC phase is exp(-4 pi i R / wavelength) (the convention of flat_earth_topo_phase()): the term exp(i phase) leaves
-    exp(-4 pi i R / wavelength) of the zero-Doppler range R. R_squint - R is that of _native_doppler(), the range shift of
-    native_doppler_range_shift() in metres. Measured on raw/alos1_rosamond as native_doppler_shift():
+    The image phase of a point is taken to follow its squinted (beam-centre) range R_squint, the range at its Doppler centroid
+    time, and the SLC phase is exp(-4 pi i R / wavelength) (the convention of flat_earth_topo_phase()): the term exp(i phase)
+    leaves exp(-4 pi i R / wavelength) of the zero-Doppler range R. R_squint - R is that of _native_doppler(), the range shift of
+    native_doppler_range_shift() in metres. Computed on raw/alos1_rosamond as native_doppler_shift():
     R_squint - R is 0.46-0.51 m, and this form is within 0.001 fringe of the exact solve.
+
+    That JAXA's phase follows R_squint, and not the zero-Doppler range, is assumed together with the range convention of
+    native_doppler_range_shift(), which comes from JAXA's annotation; it is not measured on an interferogram.
 
     A date with native['range_phase_rate'] (radians per metre of slant range, utils_esa.esa_native_geometry: the Envisat ASAR local
     oscillator drift) has the term native['range_phase_rate'] x R added to the phase, R the zero-Doppler slant range of the bin.
@@ -4589,8 +4593,7 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     - outdir/transform/   : Persistent transform zarr (azi, rng, ele) for geocoding: azi/rng are the 0-based
       pixel-centre line and bin of each output pixel (empty outside the image), ele its WGS84 ellipsoidal height, also on
       the buffer of 2 cells along each axis around the image where azi and rng are empty, rounded to int32 counts of
-      1/scale_factor for the stack. A finished scene, to which a call adds dates, keeps its own: that of the call is
-      written to outdir/conversion/added/ (call_transform_dir)
+      1/scale_factor for the stack
     - outdir/conversion/transform/ : Temporary precise transform (float32, precise_transform_dir), which the
       processing reads (the topo below and the SLC chunks); the caller removes it when the dates are processed
     - outdir/conversion/topo/ : Topo zarr in radar coordinates for the flat-earth and topographic phase: the
@@ -4822,8 +4825,8 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
     topo_chunk = 1024
     radar_chunks = (min(topo_chunk, n_azi), min(topo_chunk, n_rng))
 
-    # Transform zarr - persistent at scene level for geocoding, but for a call that adds dates to a finished scene
-    transform_dir = call_transform_dir(outdir)
+    # Transform zarr - persistent at scene level for geocoding
+    transform_dir = os.path.join(outdir, 'transform')
     os.makedirs(transform_dir, exist_ok=True)
     trans_store = zarr.storage.LocalStore(transform_dir)
     trans_root = zarr.group(store=trans_store, zarr_format=3, overwrite=True)
@@ -5007,6 +5010,49 @@ def compute_conversion_chunked(prm, dem_path, geometry, outdir,
 
 # the fewest correlated patches (with a non-zero offset) that xcorr_fitoffset fits
 XCORR_MIN_PATCHES = 8
+# the standard error of the fitted offsets, in pixels, above which the date gets a WARNING: a third of the 1/8 pixel to which
+# two SLCs have to be aligned, so that the requirement holds at three standard errors
+XCORR_STDERR_WARNING = 0.04
+
+
+def _xcorr_stderr(design: np.ndarray, residual: np.ndarray) -> float:
+    """
+    The standard error of the robust fit of patch offsets, from their scatter about it: the largest one over the patches.
+
+    The covariance of the coefficients is the sandwich estimate with the weights of the fit (PRM.robust_trend2d: 1 up to
+    k = 1.5 times the robust standard deviation, then 2k/r - k^2/r^2), each residual corrected for its leverage.
+
+    Parameters
+    ----------
+    design : np.ndarray
+        (patches, terms): the terms of the model at the patches.
+    residual : np.ndarray
+        The offsets of the patches minus the fitted ones, in pixels.
+
+    Returns
+    -------
+    float
+        The standard error in pixels; inf when the patches do not determine the terms.
+
+    Examples
+    --------
+    >>> round(_xcorr_stderr(np.ones((100, 1)), np.tile([0.1, -0.1], 50)), 4)
+    0.0101
+    """
+    n, terms = design.shape
+    # terms of one size: the coordinates are thousands of pixels beside the constant one
+    design = design / np.maximum(np.abs(design).max(axis=0), 1e-300)
+    if n <= terms or np.linalg.matrix_rank(design) < terms:
+        return float('inf')
+    r = np.maximum(np.abs(residual), 1e-9)
+    k = max(1.5 * 1.4826 * float(np.median(r)), 1e-9)
+    weight = np.where(r <= k, 1.0, 2 * k / r - (k / r) ** 2)
+    bread = np.linalg.inv(design.T @ (design * weight[:, None]))
+    rows = design @ bread
+    leverage = np.minimum(weight * np.einsum('ij,ij->i', rows, design), 0.99)
+    # terms x terms, never patches x patches: a large frame has tens of thousands of patches
+    scores = design * (weight * residual / np.sqrt(1.0 - leverage))[:, None]
+    return float(np.sqrt(np.einsum('ij,jk,ik->i', rows, scores.T @ scores, rows).max()))
 
 
 def xcorr_fitoffset(results: list, nx: int, ny: int, rank: int = 3, debug: bool = False) -> dict | None:
@@ -5041,6 +5087,8 @@ def xcorr_fitoffset(results: list, nx: int, ny: int, rank: int = 3, debug: bool 
             'rshift': float, 'stretch_r': float, 'a_stretch_r': float,
             'ashift': float, 'stretch_a': float, 'a_stretch_a': float,
         }
+        and the quality of the fit: 'stderr' (float), its standard error in pixels, the larger of the two directions
+        (_xcorr_stderr), and 'patches' (int), the patches fitted.
         Returns None if insufficient valid patches (xcorr failed).
     """
     from .PRM import PRM
@@ -5088,7 +5136,7 @@ def xcorr_fitoffset(results: list, nx: int, ny: int, rank: int = 3, debug: bool 
         return None
 
     # Extract coefficients from PRM result
-    return {
+    fitted = {
         'rshift': prm_result.get('rshift') + prm_result.get('sub_int_r'),
         'stretch_r': prm_result.get('stretch_r'),
         'a_stretch_r': prm_result.get('a_stretch_r'),
@@ -5096,3 +5144,9 @@ def xcorr_fitoffset(results: list, nx: int, ny: int, rank: int = 3, debug: bool 
         'stretch_a': prm_result.get('stretch_a'),
         'a_stretch_a': prm_result.get('a_stretch_a'),
     }
+    terms = np.column_stack([np.ones(len(matrix)), matrix[:, 0], matrix[:, 2]])
+    residuals = [matrix[:, column] - terms @ [fitted[name] for name in names]
+                 for column, names in ((1, ('rshift', 'stretch_r', 'a_stretch_r')), (3, ('ashift', 'stretch_a', 'a_stretch_a')))]
+    fitted['stderr'] = max(_xcorr_stderr(terms[:, :rank], residual) for residual in residuals)
+    fitted['patches'] = len(matrix)
+    return fitted

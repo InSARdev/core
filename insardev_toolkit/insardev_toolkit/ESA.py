@@ -1657,6 +1657,8 @@ def _fetch_scene(task):
     except Exception as e:
         out['status'], out['reason'] = _failure(e)
     finally:
+        # the scene's own session keeps no connection after the scene
+        task['session'].close()
         out.update(gets=state['gets'], bytes=state['bytes'], seconds=round(time.monotonic() - t0, 1))
     return out
 
@@ -1710,6 +1712,8 @@ def _ask_header(task):
         task['head'] = bytes(head)
     except Exception as e:
         task['refused'] = _failure(e)
+    # no connection stays open while the scene waits for its transfer: one per scene would reach the limit of open files
+    task['session'].close()
     task['state'] = state
     return task
 

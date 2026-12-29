@@ -23,6 +23,10 @@ A scene footprint from a catalogue is read in the window, -180..180 or 0..360, i
 """
 import numpy as np
 
+# the margin of the DEM and the atmosphere model tiles around a scene, metres on the ground: a footprint is solved at one height, and high
+# ground at the edge of the image lies height / tan(incidence angle) away from there
+TILE_MARGIN = 10000.0
+
 
 def unwrap_lon(lon, around):
     """
@@ -112,6 +116,44 @@ def normalize_bbox(bbox):
     east = east + 360.0 * round((west + width - east) / 360.0)
     # the frame -180..180 holds the bbox when east <= 180; otherwise 0 < west < 180 < east, the frame 0..360
     return west, south, east, north
+
+
+def widen_bbox(bbox, margin=TILE_MARGIN):
+    """
+    A WGS84 bbox widened on every side by a distance on the ground, in its canonical frame (normalize_bbox): the DEM tiles stored for
+    the transforms and the atmosphere model tiles are those of the area widened by TILE_MARGIN.
+
+    A degree of longitude is taken at the widened latitude farthest from the equator, where it is shortest, so the margin is
+    at least the asked one everywhere. A side stops short of a pole, and the width at 180 degrees.
+
+    Parameters
+    ----------
+    bbox : tuple of float
+        (west, south, east, north) in degrees, in any spelling of normalize_bbox.
+    margin : float, optional
+        The distance in metres. Default TILE_MARGIN.
+
+    Returns
+    -------
+    tuple of float
+        (west, south, east, north) in degrees; a bbox widened across 180 is in the frame 0..360.
+
+    Examples
+    --------
+    >>> [round(v, 3) for v in widen_bbox((10.0, 59.0, 11.0, 60.0))]
+    [9.82, 58.91, 11.18, 60.09]
+    >>> [round(v, 3) for v in widen_bbox((179.0, 0.0, 179.95, 1.0))]
+    [178.91, -0.09, 180.04, 1.09]
+    """
+    west, south, east, north = normalize_bbox(bbox)
+    # the shortest degree of latitude, at the equator, and of longitude there, metres
+    dlat = margin / 110574.0
+    pole = float(np.nextafter(90.0, 0.0))
+    south, north = max(south - dlat, -pole), min(north + dlat, pole)
+    dlon = margin / (111319.0 * np.cos(np.radians(max(abs(south), abs(north)))))
+    # below 180 by more than the rounding of the edges
+    dlon = float(min(dlon, max((180.0 - 1e-9 - (east - west)) / 2.0, 0.0)))
+    return normalize_bbox((west - dlon, south, east + dlon, north))
 
 
 def normalize_geometry(geometry):
@@ -341,6 +383,22 @@ def get_utm_epsg(lat, lon):
     # (lon + 180) mod 360 is the longitude normalized to [-180, 180), plus 180
     zone_num = int(((lon + 180) % 360) // 6) + 1
     return 32600 + zone_num if lat >= 0 else 32700 + zone_num
+
+
+
+def check_epsg(epsg):
+    """Raise when the CRS of an output grid is geographic: the steps of a grid are metres. None and 'auto' (a UTM zone) pass.
+
+    Examples
+    --------
+    >>> check_epsg(32638)
+    """
+    from pyproj import CRS
+    if epsg is None or epsg == 'auto':
+        return
+    if CRS.from_user_input(epsg).is_geographic:
+        raise ValueError(f"ERROR: epsg={epsg} is a geographic CRS (degrees), the output grid needs a projected one in metres. "
+                         f"Use epsg='auto' (default, a UTM zone) or the code of a projected CRS.")
 
 
 def proj(ys, xs, to_epsg, from_epsg):

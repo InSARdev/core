@@ -12,7 +12,7 @@ from .PRM import PRM
 from .Nisar_align import _xcorr_pc, _xcorr_recentre, XCORR_RECENTRE_PASSES
 # the steps of an alignment after its geometry, mission-agnostic: the xcorr batches of one date and the fit
 from .Nisar_align import _xcorr_run, _align_finish
-from .Nisar_align import _xcorr_area_error
+from .Nisar_align import _xcorr_area_warning
 
 
 def _xcorr_grid(shape: tuple, patch_size: int) -> tuple:
@@ -335,9 +335,9 @@ class Stripmap_align:
             Default (256, 256). The grid covers the whole reference SLC file, every other window on each axis
             (_xcorr_grid); each accepted patch is re-centred 3 times, and a patch whose re-centring stops early is
             skipped. The correction is a constant shift (rank 1). When the area is too small for the window (fewer than
-            8 patches inside both SLCs, or fewer than 8 accepted), a RuntimeError names the scene, its date and the
-            counts, and asks for input files covering a larger area, a smaller xcorr window (xcorr=192 or xcorr=128), or
-            this date left out. None disables the refinement: the geometry alone.
+            8 patches inside both SLCs, or fewer than 8 accepted), the date keeps the position of its orbit, with a
+            WARNING that names it: its amplitude is good, check it before InSAR. A smaller window (xcorr=192 or
+            xcorr=128) or input files covering a larger area can align it. None disables the refinement: the geometry alone.
         n_jobs : int or None, optional
             Number of parallel workers of the geometry offsets (SAT_llt2rat) and the xcorr.
             None or -1 (default): all cores.
@@ -614,12 +614,13 @@ class Stripmap_align:
         if debug:
             print(f"Valid patches: {len(patches)}")
 
-        # the repeat's startTime: the error of a date that cannot be aligned names its date (here or in _xcorr_fit)
+        # the repeat's startTime: the warning of a date without an alignment names its date (here or in _xcorr_fit)
         start = self.get_record(scene_rep).startTime.iloc[0]
         if len(patches) < XCORR_MIN_PATCHES:
-            raise _xcorr_area_error(scene_rep, start, patch_size,
-                                    f'{len(patches)} of the {n_rows}x{n_cols} grid patches fit inside both SLCs '
-                                    f'({ny1}x{nx1} and {ny2}x{nx2})')
+            print(_xcorr_area_warning(scene_rep, start, patch_size,
+                                      f'{len(patches)} of the {n_rows}x{n_cols} grid patches fit inside both SLCs '
+                                      f'({ny1}x{nx1} and {ny2}x{nx2})'))
+            return [], None
 
         # in line order: a batch of consecutive patches reads a band of lines of both files
         patches.sort(key=lambda p: (p['cy1'], p['cx1']))

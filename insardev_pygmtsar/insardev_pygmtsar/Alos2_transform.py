@@ -40,7 +40,6 @@ class Alos2_transform(Stripmap_transform, Alos2_align):
                   xcorr: tuple | int | None = (256, 256),
                   bbox: list | tuple | None = None,
                   overwrite: bool = True,
-                  append: bool = False,
                   n_jobs: int | None = None,
                   scheduler: str | None = None,
                   tmpdir: str | None = None,
@@ -95,10 +94,10 @@ class Alos2_transform(Stripmap_transform, Alos2_align):
             Xcorr window (square patch) in pixels, as (height, width) or one int; the height sets the size.
             Default (256, 256). The grid covers the whole reference IMG file, every other window on each axis; each
             accepted patch is re-centred 3 times, and a patch whose re-centring stops early is skipped. The correction
-            is a constant shift (rank 1). When that area is too small for the window (fewer than 8 patches inside both
-            SLCs, or fewer than 8 accepted), the call stops with a RuntimeError naming the scene, the date and the counts:
-            use input files covering a larger area, a smaller xcorr window (xcorr=192 or xcorr=128), or leave this date
-            out. None disables the refinement: the geometry alone.
+            is a constant shift (rank 1). When fewer than 8 patches fit inside both SLCs, or fewer
+            than 8 are accepted, the date is stored at the position of its orbit, with a WARNING that names it:
+            its amplitude is good, check it before InSAR; the other dates are aligned. A smaller window (xcorr=192 or
+            xcorr=128) or input files covering a larger area can align it. None disables the refinement: the geometry alone.
         bbox : list | tuple | None, optional
             Bounding box [lon_min, lat_min, lon_max, lat_max] in WGS84 to crop
             output grid. Useful when input data was downloaded for a subregion.
@@ -106,14 +105,6 @@ class Alos2_transform(Stripmap_transform, Alos2_align):
         overwrite : bool, optional
             Overwrite existing results. Default True: a completed target is removed and processed again, with a NOTE;
             overwrite=False keeps the completed target.
-        append : bool, optional
-            Append new scenes to existing results. Requires overwrite=True: the existing target is kept and extended
-            (the consolidated zarr.json is written again). Every scene, date and polarization of the call that
-            the target lacks is processed and added, the ones it holds are not processed again.
-            Only what has no folder in the target is added, and nothing stored is replaced or compared: ref, bbox, resolution,
-            epsg, DEM and the processing settings can differ between calls. What is added to a stored scene is on the grid of
-            this call, and the scene keeps its transform; without a valid output cell in this call it stays as it is, with a NOTE.
-            With overwrite=False an existing target is never modified and the call skips it, with or without append.
         n_jobs : int, optional
             Number of parallel workers of every internal step: the geocoding tiles, the alignment
             (SAT_llt2rat and xcorr) and the SLC chunks. None or -1 (default): all cores.
@@ -134,4 +125,4 @@ class Alos2_transform(Stripmap_transform, Alos2_align):
                                  remove_topo_phase=remove_topo_phase, remove_tidal_phase=remove_tidal_phase,
                                  reference_height=reference_height, dem_vertical_accuracy=dem_vertical_accuracy,
                                  alignment_spacing=alignment_spacing, xcorr=xcorr, bbox=bbox, overwrite=overwrite,
-                                 append=append, n_jobs=n_jobs, scheduler=scheduler, tmpdir=tmpdir, debug=debug)
+                                 n_jobs=n_jobs, scheduler=scheduler, tmpdir=tmpdir, debug=debug)

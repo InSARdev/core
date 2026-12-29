@@ -390,7 +390,8 @@ def scene_times(scenes):
 def scene_items(scenes, source, geometry=None):
     """
     The (epoch, tile) items of the scenes: per scene the epochs that bracket its start and its stop time (scene_times) times
-    the 1-degree tiles of its extent, without duplicates; corners are on the source grid.
+    the 1-degree tiles of its extent widened by utils_grid.TILE_MARGIN on every side, without duplicates; corners are on the
+    source grid. High ground at the edge of the image lies outside a footprint solved at one height.
 
     A scene footprint (the geometry of a DataFrame or .df row) is read in the window, -180..180 or 0..360, in which it
     does not wrap (utils_grid.footprint_window): a catalogue footprint across 180, its vertices on both sides of 180, is
@@ -410,7 +411,7 @@ def scene_items(scenes, source, geometry=None):
     >>> scene_items(['S1A_IW_SLC__1SDV_20160511T083252_20160511T083320_011063_0147A3_0001'], 'ERA5',
     ...             geometry=box(10.2, 40.2, 10.8, 40.8))
     """
-    from .utils_grid import footprint_window, normalize_geometry
+    from .utils_grid import footprint_window, normalize_geometry, widen_bbox
     cfg = _source(source)
     # scene footprints (DataFrame or .df rows), or the user's area given with scene names
     footprints = isinstance(scenes, pd.DataFrame) or hasattr(scenes, 'df')
@@ -434,7 +435,8 @@ def scene_items(scenes, source, geometry=None):
             raise ValueError('ERROR: a scene has no geometry')
         # a footprint in its no-wrap window, then the extent in the canonical frame: a scene across 180 spans
         # 179.6 .. 180.4, not -179.6 .. 179.6
-        west, south, east, north = normalize_geometry(footprint_window(geom) if footprints else geom).bounds
+        # and the margin around it for high ground
+        west, south, east, north = widen_bbox(normalize_geometry(footprint_window(geom) if footprints else geom).bounds)
         tiles = tile_cells(west, south, east, north, origin=cfg['offset'])
         for epoch in {*bracket(start, cfg['hours']), *bracket(stop, cfg['hours'])}:
             rows.update((epoch, lon0, lat0) for lon0, lat0 in tiles)

@@ -244,7 +244,11 @@ def write_vrt(vrt_path, tile_paths, crs=None, frame=None):
     """
     Write the VRT index over NetCDF4 tiles, with paths relative to the VRT.
 
-    All tiles must share one pixel size and one lattice. Tiles are listed south to north and west to east, so
+    All tiles must share one latitude step. The longitude step of the index is the smallest one of the tiles: Copernicus DEM
+    tiles have wider pixels from 50, 60, 70, 80 and 85 degrees of latitude on. The tiles stay as downloaded: read_dem_rows() reads
+    their own pixels, and a reader that needs one grid (read_dem, open_dem) interpolates the wider ones along
+    their rows in the window it reads; GDAL does it by resampling="bilinear" of their source. Tiles of the
+    smallest step must share one lattice; their pixels are read as they are. Tiles are listed south to north and west to east, so
     where tiles overlap by a shared edge (SRTM) the northern and eastern one gives the value, the same choice
     the merged grids made before.
 
@@ -275,33 +279,43 @@ def write_vrt(vrt_path, tile_paths, crs=None, frame=None):
     infos = sorted(infos, key=lambda t: (t['lat0'], t['lon0']))
     if not infos:
         raise ValueError('ERROR: no tiles to index')
-    a, e = infos[0]['dlon'], infos[0]['dlat']
+    a, e = min(t['dlon'] for t in infos), infos[0]['dlat']
     for t in infos:
-        if abs(t['dlon'] - a) > 1e-9 * a or abs(t['dlat'] - e) > 1e-9 * e:
-            raise ValueError(f'ERROR: tiles of different pixel sizes cannot be combined: {os.path.basename(t["path"])} '
-                             f'has {t["dlat"] * 3600:.3f}" x {t["dlon"] * 3600:.3f}", the first one '
-                             f'{e * 3600:.3f}" x {a * 3600:.3f}". Copernicus DEM tiles above 50 degrees of latitude '
-                             f'have coarser longitude spacing than the tiles below; consider using the SRTM DEM instead.')
-    x0 = min(t['lon0'] - a / 2 for t in infos)
+        if abs(t['dlat'] - e) > 1e-9 * e:
+            raise ValueError(f'ERROR: tiles of different latitude steps cannot be combined: {os.path.basename(t["path"])} '
+                             f'has {t["dlat"] * 3600:.3f}", the first one {e * 3600:.3f}"')
+        t['wide'] = abs(t['dlon'] - a) > 1e-9 * a
+    x0 = min(t['lon0'] - a / 2 for t in infos if not t['wide'])
+    # the lattice of the smallest step goes on to the first pixel centre in the tiles of wider pixels
+    x0 += a * min([0] + [int(np.ceil((t['lon0'] - a / 2 - x0) / a - 1e-6)) for t in infos if t['wide']])
     y0 = max(t['lat0'] + (t['nlat'] - 0.5) * e for t in infos)
     body = []
     nx = ny = 0
     for t in infos:
         xoff = (t['lon0'] - a / 2 - x0) / a
         yoff = (y0 - (t['lat0'] + (t['nlat'] - 0.5) * e)) / e
-        if abs(xoff - round(xoff)) > 1e-6 or abs(yoff - round(yoff)) > 1e-6:
+        if (not t['wide'] and abs(xoff - round(xoff)) > 1e-6) or abs(yoff - round(yoff)) > 1e-6:
             raise ValueError(f'ERROR: tile {os.path.basename(t["path"])} is not on the lattice of the other tiles')
-        xoff, yoff = int(round(xoff)), int(round(yoff))
-        nx, ny = max(nx, xoff + t['nlon']), max(ny, yoff + t['nlat'])
+        yoff = int(round(yoff))
+        if t['wide']:
+            # the edges of the tile in pixels of the index
+            width = t['nlon'] * t['dlon'] / a
+            nx = max(nx, int(np.ceil(xoff + width - 1e-6)))
+            xoff, width = repr(float((t['lon0'] - t['dlon'] / 2 - x0) / a)), repr(float(width))
+            kind = 'SimpleSource resampling="bilinear"'
+        else:
+            xoff, width, kind = int(round(xoff)), t['nlon'], 'SimpleSource'
+            nx = max(nx, xoff + width)
+        ny = max(ny, yoff + t['nlat'])
         rel = os.path.relpath(t['path'], os.path.dirname(os.path.abspath(vrt_path)))
-        body.append(f'    <SimpleSource>\n'
+        body.append(f'    <{kind}>\n'
                     f'      <SourceFilename relativeToVRT="1">{rel}</SourceFilename>\n'
                     f'      <SourceBand>1</SourceBand>\n'
                     f'      <SourceProperties RasterXSize="{t["nlon"]}" RasterYSize="{t["nlat"]}" '
                     f'DataType="{_GDAL_TYPES.get(t["dtype"].name, "Float32")}" BlockXSize="{TILE_CHUNK}" '
                     f'BlockYSize="{TILE_CHUNK}"/>\n'
                     f'      <SrcRect xOff="0" yOff="0" xSize="{t["nlon"]}" ySize="{t["nlat"]}"/>\n'
-                    f'      <DstRect xOff="{xoff}" yOff="{yoff}" xSize="{t["nlon"]}" ySize="{t["nlat"]}"/>\n'
+                    f'      <DstRect xOff="{xoff}" yOff="{yoff}" xSize="{width}" ySize="{t["nlat"]}"/>\n'
                     f'    </SimpleSource>\n')
     # the heights axis of a compound or 3D CRS keeps its place, as GDAL writes it
     mapping = '2,1'
@@ -381,8 +395,49 @@ class _NetCDFGrid:
         return cf_decode(block, self.attrs)
 
 
+def _row_weights(t):
+    """
+    The weights (6, len(t)) of the posts i-2..i+3 of a row at the fractions t past post i: the quintic Hermite piece between
+    the posts i and i+1, with their slopes and curvatures by 5-point differences, the interpolation of the ecef transforms' DEM heights. At
+    t = 0 the value is the post i.
+
+    Examples
+    --------
+    >>> _row_weights(np.array([0.0, 0.5])).sum(axis=0)
+    """
+    t = np.asarray(t, dtype=np.float64)
+    h01 = t ** 3 * (10.0 + t * (-15.0 + 6.0 * t))
+    slope0, slope1 = t + t ** 3 * (-6.0 + t * (8.0 - 3.0 * t)), t ** 3 * (-4.0 + t * (7.0 - 3.0 * t))
+    curve0, curve1 = 0.5 * t ** 2 * (1.0 + t * (-3.0 + t * (3.0 - t))), 0.5 * t ** 3 * (1.0 + t * (-2.0 + t))
+    weights = np.zeros((6, t.size))
+    weights[2], weights[3] = 1.0 - h01, h01
+    slope, curve = np.array([1.0, -8.0, 0.0, 8.0, -1.0]) / 12.0, np.array([-1.0, 16.0, -30.0, 16.0, -1.0]) / 12.0
+    weights[:5] += slope[:, None] * slope0 + curve[:, None] * curve0
+    weights[1:] += slope[:, None] * slope1 + curve[:, None] * curve1
+    return weights
+
+
+class _Wide:
+    """The tiles of one wider longitude step of a VRT on a lattice of their own: ratio, its step, and start, its first centre, both in
+    pixels of the index; lon, its centres; sources, the tiles placed on it as those of the index."""
+
+    def __init__(self, ratio, start):
+        self.ratio, self.start, self.sources = ratio, start, []
+
+    def at(self, cols):
+        """The positions of the columns cols of the index on the lattice; a centre that falls on a post is on it exactly."""
+        at = (np.asarray(cols) - self.start) / self.ratio
+        near = np.rint(at)
+        return np.where(np.abs(at - near) < 1e-6, near, at)
+
+
 class _VRTGrid:
-    """A VRT of NetCDF4 tiles: one lattice (lat and lon ascending), windows stitched from the tiles they touch."""
+    """A VRT of NetCDF4 tiles: one lattice (lat and lon ascending), windows stitched from the tiles they touch. The tiles of wider
+    pixels in longitude (write_vrt) have lattices of their own (wide): read_rows() gives their own pixels, read() interpolates them along their rows
+    onto the lattice of the index, in the window it reads. kind: per row of the index 0, or the number of its wide lattice from 1."""
+
+    # the rows interpolated at a time: the working arrays stay small against the window
+    ROWS = 64
 
     def __init__(self, path):
         import xml.etree.ElementTree as ET
@@ -396,6 +451,8 @@ class _VRTGrid:
         self.lon = x0 + (np.arange(self.nx) + 0.5) * a
         base = os.path.dirname(os.path.abspath(path))
         self.sources = []
+        self.wide = []
+        self.kind = np.full(self.ny, -1, dtype=np.int16)
         # the sources as written here (SimpleSource) and as gdalbuildvrt writes them (ComplexSource with NODATA)
         for src in [s for s in root.iter() if s.tag in ('SimpleSource', 'ComplexSource')]:
             for element in ('ScaleOffset', 'ScaleRatio', 'LUT', 'ColorTableComponent'):
@@ -416,22 +473,44 @@ class _VRTGrid:
                 raise ValueError(f'ERROR: {path}: VRT sources must be NetCDF4 tiles as written by '
                                  f'insardev_toolkit.Tiles, found {name.text.strip()}')
             dst = src.find('DstRect')
-            xoff, yoff = int(float(dst.get('xOff'))), int(float(dst.get('yOff')))
-            xsize, ysize = int(float(dst.get('xSize'))), int(float(dst.get('ySize')))
-            # the tile's rows from the south start at lattice row ny - yoff - ysize
-            self.sources.append((fname, self.ny - yoff - ysize, ysize, xoff, xsize))
-        if not self.sources:
+            yoff, ysize = int(float(dst.get('yOff'))), int(float(dst.get('ySize')))
+            rect = src.find('SrcRect')
+            nlon = float(rect.get('xSize')) if rect is not None else float(dst.get('xSize'))
+            if abs(float(dst.get('xSize')) - nlon) > 1e-6:
+                ratio = float(dst.get('xSize')) / nlon
+                start = float(dst.get('xOff')) + 0.5 * ratio - 0.5
+                number = next((k for k, w in enumerate(self.wide, 1) if abs(w.ratio - ratio) < 1e-9 * ratio
+                               and abs((start - w.start) / ratio - round((start - w.start) / ratio)) < 1e-6), None)
+                if number is None:
+                    self.wide.append(_Wide(ratio, start))
+                    number = len(self.wide)
+                lattice = self.wide[number - 1]
+                lattice.sources.append((fname, self.ny - yoff - ysize, ysize, int(round((start - lattice.start) / ratio)), int(nlon)))
+            else:
+                number = 0
+                xoff, xsize = int(float(dst.get('xOff'))), int(float(dst.get('xSize')))
+                # the tile's rows from the south start at lattice row ny - yoff - ysize
+                self.sources.append((fname, self.ny - yoff - ysize, ysize, xoff, xsize))
+            rows = self.kind[self.ny - yoff - ysize:self.ny - yoff]
+            if ((rows >= 0) & (rows != number)).any():
+                raise ValueError(f'ERROR: {path}: the tile {name.text.strip()} has pixels of another width than the other tiles at its latitude')
+            rows[:] = number
+        if not self.sources and not self.wide:
             raise ValueError(f'ERROR: {path}: the VRT lists no tiles')
+        self.kind[self.kind < 0] = 0
+        for w in self.wide:
+            # the first column of the lattice is that of its westernmost tile
+            first = min(source[3] for source in w.sources)
+            w.start += first * w.ratio
+            w.sources = [(fname, g0, ysize, h0 - first, xsize) for fname, g0, ysize, h0, xsize in w.sources]
+            w.lon = self.lon[0] + (w.start + np.arange(max(h0 + xsize for _, _, _, h0, xsize in w.sources)) * w.ratio) * a
 
-    def read(self, r0, r1, c0, c1, sr=1, sc=1):
+    @staticmethod
+    def _stitch(sources, rows, cols, sr, sc):
+        """The pixels of the tiles sources at the rows and columns (steps sr and sc) of their lattice, float32, NaN where no tile is."""
         from .utils_files import h5open
-        hdf5_plugins()
-        rows = np.arange(r0, r1, sr)
-        cols = np.arange(c0, c1, sc)
         out = np.full((rows.size, cols.size), np.nan, dtype=np.float32)
-        if rows.size == 0 or cols.size == 0:
-            return out
-        for fname, g0, ysize, h0, xsize in self.sources:
+        for fname, g0, ysize, h0, xsize in sources:
             # output rows and columns that fall inside this tile, on the stride grid
             ri = np.nonzero((rows >= g0) & (rows < g0 + ysize))[0]
             ci = np.nonzero((cols >= h0) & (cols < h0 + xsize))[0]
@@ -442,6 +521,60 @@ class _VRTGrid:
                 block = f['z'][t_r0:t_r0 + (ri.size - 1) * sr + 1:sr, t_c0:t_c0 + (ci.size - 1) * sc + 1:sc]
             out[ri[0]:ri[-1] + 1, ci[0]:ci[-1] + 1] = block
         return out
+
+    def read(self, r0, r1, c0, c1, sr=1, sc=1):
+        """The window on the lattice of the index. A row of wider pixels is interpolated through the 6 pixels around each column
+        (_row_weights), linearly where one of the 6 is missing; where one of the two pixels beside the column is missing, the column takes the
+        other one if it lies inside that pixel."""
+        hdf5_plugins()
+        rows = np.arange(r0, r1, sr)
+        cols = np.arange(c0, c1, sc)
+        out = self._stitch(self.sources, rows, cols, sr, sc)
+        for number, w in enumerate(self.wide, 1):
+            ri = np.nonzero(self.kind[rows] == number)[0]
+            at = w.at(cols)
+            ci = np.nonzero((at >= -0.5) & (at <= w.lon.size - 0.5))[0]
+            if ri.size == 0 or ci.size == 0:
+                continue
+            at = at[ci]
+            post = np.floor(at).astype(np.int64)
+            part = at - post
+            weights = _row_weights(part)
+            first = int(post[0]) - 2
+            post -= first
+            for run in np.split(ri, np.nonzero(np.diff(ri) > 1)[0] + 1):
+                tiles = self._stitch(w.sources, rows[run], np.arange(first, first + int(post[-1]) + 4), sr, 1)
+                for a in range(0, run.size, self.ROWS):
+                    block = tiles[a:a + self.ROWS].astype(np.float64)
+                    values = np.zeros((block.shape[0], ci.size))
+                    for k in range(6):
+                        values += weights[k] * block[:, post + k - 2]
+                    lost = np.isnan(values)
+                    if lost.any():
+                        low, high = block[:, post], block[:, post + 1]
+                        beside = np.where((part <= 0.5) & ~np.isnan(low), low, np.where(part >= 0.5, high, np.nan))
+                        line = low + part * (high - low)
+                        values = np.where(lost, np.where(np.isnan(line), beside, line), values)
+                    out[run[a]:run[a] + block.shape[0], ci[0]:ci[-1] + 1] = values
+        return out
+
+    def read_rows(self, r0, r1, c0, c1):
+        """The window as its parts from south to north, one per run of rows of one pixel width: (values float32, lat, lon) with the
+        tiles' own pixels. A part of wider pixels holds 3 more columns than the window on each side, as far as its lattice goes."""
+        hdf5_plugins()
+        rows = np.arange(r0, r1)
+        parts = []
+        for run in np.split(rows, np.nonzero(np.diff(self.kind[r0:r1]))[0] + 1):
+            number = self.kind[run[0]]
+            sources, lon, first, last = self.sources, self.lon, c0, c1
+            if number:
+                w = self.wide[number - 1]
+                west, east = w.at(np.array([c0, c1 - 1]))
+                sources, lon = w.sources, w.lon
+                first = min(max(int(np.floor(west)) - 3, 0), max(lon.size - 2, 0))
+                last = max(min(int(np.ceil(east)) + 4, lon.size), min(2, lon.size))
+            parts.append((self._stitch(sources, run, np.arange(first, last), 1, 1), self.lat[run[0]:run[-1] + 1], lon[first:last]))
+        return parts
 
 
 _GRIDS = {}
@@ -561,6 +694,47 @@ def crop(da, bounds):
     return da.isel(lat=slice(*rows), lon=slice(*cols))
 
 
+def _window(grid, bounds, path):
+    """The row and column ranges ((r0, r1), (c0, c1)) of a grid's pixel centres inside the bounds (read_dem), or None."""
+    if bounds is None:
+        return (0, grid.lat.size), (0, grid.lon.size)
+    lon_min, lat_min, lon_max, lat_max = bounds
+    lon_min, lon_max = _lon_window(grid.lon, lon_min, lon_max, bounds, path)
+    rows = _index_range(grid.lat, lat_min, lat_max)
+    cols = _index_range(grid.lon, lon_min, lon_max)
+    return None if rows is None or cols is None else (rows, cols)
+
+
+def read_dem_rows(path, bounds=None):
+    """
+    Read a DEM window as the tiles' own pixels: read_dem() without its interpolation of the rows of wider pixels.
+
+    Parameters
+    ----------
+    path, bounds
+        As read_dem().
+
+    Returns
+    -------
+    list or None
+        [(values float32, lat, lon), ...] from south to north, one part per run of rows with pixels of one width: a single one, the window of
+        read_dem(), unless the tiles have pixels of several widths (Copernicus DEM: from 50, 60, 70, 80 and 85 degrees of
+        latitude on). A part of wider pixels holds 3 more columns than the bounds on each side where the tiles go on. None when the bounds miss the grid.
+
+    Examples
+    --------
+    >>> for values, lat, lon in read_dem_rows('dem.vrt', (8.4, 49.9, 8.6, 50.1)): print(values.shape)
+    """
+    grid = open_grid(path)
+    window = _window(grid, bounds, path)
+    if window is None:
+        return None
+    rows, cols = window
+    if not getattr(grid, 'wide', None):
+        return [(grid.read(*rows, *cols), grid.lat[slice(*rows)], grid.lon[slice(*cols)])]
+    return grid.read_rows(*rows, *cols)
+
+
 def read_dem(path, bounds=None, stride=1):
     """
     Read a DEM window: the pixel centres inside the bounds, both ends included.
@@ -588,15 +762,10 @@ def read_dem(path, bounds=None, stride=1):
         across 180): download the tiles again for the bounds.
     """
     grid = open_grid(path)
-    if bounds is None:
-        rows, cols = (0, grid.lat.size), (0, grid.lon.size)
-    else:
-        lon_min, lat_min, lon_max, lat_max = bounds
-        lon_min, lon_max = _lon_window(grid.lon, lon_min, lon_max, bounds, path)
-        rows = _index_range(grid.lat, lat_min, lat_max)
-        cols = _index_range(grid.lon, lon_min, lon_max)
-        if rows is None or cols is None:
-            return None
+    window = _window(grid, bounds, path)
+    if window is None:
+        return None
+    rows, cols = window
     s = max(1, int(stride))
     values = grid.read(rows[0], rows[1], cols[0], cols[1], s, s)
     return values, grid.lat[rows[0]:rows[1]:s], grid.lon[cols[0]:cols[1]:s]

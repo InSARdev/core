@@ -2054,25 +2054,11 @@ def trend2d_cover(var, chunks):
 
 
 def _trend2d_accumulate_for_dask(data_blk, *args, stats=None, n_vars=0, **kwargs):
-    """Module-level entry point of the trend2d() accumulator of union=True (rule (3)).
+    """Module-level entry point of the trend2d() accumulator: one YX block's partial sums, the kernel's (dates, 1, 1, width).
 
-    One date chunk with ALL its YX blocks: dask joins the blocks as numpy before the call, so the
-    kernel's sums over pixels are those of the whole burst, whatever the YX chunking is. blockwise
-    hands over the covariate blocks and then the block's own y and x coordinates (the checkerboard
-    halves are read off them). Returns (dates, width): the kernel's (dates, 1, 1, width) without its
-    two singleton axes.
-    """
-    acc = trend2d_accumulate(
-        data_blk, tuple(args[:n_vars]), stats,
-        coords=(args[n_vars], args[n_vars + 1]), **kwargs)
-    return acc.reshape(acc.shape[0], -1)
-
-
-def _trend2d_accumulate_partial_for_dask(data_blk, *args, stats=None, n_vars=0, **kwargs):
-    """The trend2d() accumulator of union=False: one YX block's partial sums, the kernel's (dates, 1, 1, width).
-
-    The blocks are not joined: blockwise keeps one partial per block and the caller sums them over the
-    blocks, as the per-burst fit always has. The arguments are those of _trend2d_accumulate_for_dask.
+    The blocks are not joined: blockwise keeps one partial per block and the caller sums them over the blocks, and over
+    the bursts with union=True. blockwise hands over the covariate blocks and then the block's own y and x coordinates (the
+    checkerboard halves are read off them).
     """
     return trend2d_accumulate(
         data_blk, tuple(args[:n_vars]), stats,

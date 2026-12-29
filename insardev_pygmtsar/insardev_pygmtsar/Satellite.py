@@ -235,19 +235,16 @@ class Satellite(progressbar_joblib, datagrid):
 
         return BPRs
 
-    def _check_orbits(self, refreps: list, target: str, overwrite: bool, append: bool):
+    def _check_orbits(self, refreps: list):
         """Check the orbit of every record a transform processes, as the processing reads it, before the
         transform removes or writes anything: an orbit that cannot be used raises there, not after the earlier
         records are written. Each orbit file is read once for all the records that use it (the mission's
-        _orbit_file and _check_orbit_file). A completed target that the transform keeps (neither overwrite nor
-        append) is not processed and needs no check.
+        _orbit_file and _check_orbit_file).
 
         Parameters
         ----------
         refreps : list
             (reference records, repeat records) per group, the values of get_repref().
-        target, overwrite, append
-            The transform's arguments.
 
         Raises
         ------
@@ -257,11 +254,8 @@ class Satellite(progressbar_joblib, datagrid):
             An orbit that does not cover its record, has a gap or a state vector that is not finite
             (utils_satellite.orbit_defect).
         """
-        import os
         from tqdm.auto import tqdm
 
-        if not (overwrite or append) and os.path.isfile(os.path.join(target, 'zarr.json')):
-            return
         records = [record[-1] for refs, reps in refreps for record in refs + reps]
         by_file = {}
         for record in records:
@@ -605,229 +599,6 @@ class Satellite(progressbar_joblib, datagrid):
         if skipped and debug:
             print(f'NOTE: bbox does not overlap {len(skipped)} of {len(refrep_dict)} {unit}, skipped: {", ".join(skipped)}.')
         return {key: value for key, value in refrep_dict.items() if key not in skipped}
-
-    def _record_key(self, item: tuple) -> str:
-        """'date polarization' of a record of get_repref(): what a stack holds once.
-
-        >>> s1._record_key(refs[0])
-        """
-        return f'{self.get_record(item[-1]).startTime.iloc[0].date()} {item[1]}'
-
-    @staticmethod
-    def _complete_metadata(folder: str) -> dict | None:
-        """
-        The metadata of a date folder, or None when it is incomplete: its zarr.json is consolidated after its data is written.
-
-        >>> Satellite._complete_metadata('stack/095_202699_IW2/S1A_IW2_SLC__1SDV_20240703')
-        """
-        import json
-        import os
-
-        metafile = os.path.join(folder, 'zarr.json')
-        if not os.path.exists(metafile):
-            return None
-        with open(metafile) as f:
-            metadata = json.load(f)
-        return metadata if metadata.get('consolidated_metadata') else None
-
-    @staticmethod
-    def _stored_records(group_dir: str) -> dict:
-        """
-        The folders of the complete records in a group directory, by 'date polarization' (_record_key).
-
-        Parameters
-        ----------
-        group_dir : str
-            The directory of a group (burst or scene), finished or not.
-
-        Returns
-        -------
-        dict
-            The folder name of every record.
-
-        Examples
-        --------
-        >>> s1._stored_records('stack/095_202699_IW2')
-        """
-        import os
-
-        out = {}
-        for name in sorted(entry.name for entry in os.scandir(group_dir) if entry.is_dir()):
-            if name in ('transform', 'conversion'):
-                continue
-            metadata = Satellite._complete_metadata(os.path.join(group_dir, name))
-            if metadata is None:
-                continue
-            out[f"{metadata['attributes']['startTime'][:10]} {metadata['attributes']['polarization']}"] = name
-        return out
-
-    def _missing_records(self, refreps: list, target: str) -> list:
-        """
-        The records of every group (burst or scene) that the target does not hold, in the order of reps + refs.
-
-        A record is a date and a polarization: a product processed again under another name is the same record. A finished
-        group (its folder holds zarr.json) holds the records that have a folder in it, and only the others are missing; of a group
-        that is not finished every record is. Nothing else of the target is read. One NOTE counts the finished groups and the
-        records they lack.
-
-        Parameters
-        ----------
-        refreps : list
-            (reference records, repeat records) per group, the values of get_repref().
-        target : str
-            The output directory.
-
-        Returns
-        -------
-        list of tuple
-            (reference records, repeat records, missing records) per group.
-
-        Raises
-        ------
-        ValueError
-            The metadata file of a group is empty.
-
-        Examples
-        --------
-        >>> s1._missing_records(list(s1.get_repref('2024-07-03').values()), 'stack')
-        """
-        import os
-        from insardev_toolkit.utils_files import exists
-
-        out, finished, lacking = [], 0, 0
-        for refs, reps in refreps:
-            missing = reps + refs
-            group_dir = os.path.join(target, refs[0][0])
-            metafile = os.path.join(group_dir, 'zarr.json')
-            if exists(metafile, again='run the processing'):
-                held = self._stored_records(group_dir)
-                missing = [item for item in missing if self._record_key(item) not in held]
-                finished += 1
-                lacking += len(missing)
-            out.append((refs, reps, missing))
-        if finished:
-            print(f'NOTE: {finished} finished group(s) kept, {lacking} missing record(s) to add to them.')
-        return out
-
-    def _group_outdir(self, group: str, missing: list, target: str) -> str:
-        """
-        The directory a transform writes the missing records of a group to, without what a stopped call left incomplete.
-
-        A group without zarr.json is removed, and processed as a new one. In a finished group a date folder without its final
-        zarr.json is removed (_complete_metadata).
-
-        Parameters
-        ----------
-        group : str
-            The name of the group.
-        missing : list of tuple
-            Its missing records (_missing_records).
-        target : str
-            The output directory.
-
-        Returns
-        -------
-        str or None
-            The directory; None: the group is finished and holds every record.
-
-        Examples
-        --------
-        >>> s1._group_outdir('095_202699_IW2', missing, 'stack')
-        """
-        import json
-        import os
-        import shutil
-
-        group_dir = os.path.join(target, group)
-        if not os.path.exists(group_dir):
-            return group_dir
-        assert os.path.isdir(group_dir), f'ERROR: {group} exists but is not a directory'
-        metafile = os.path.join(group_dir, 'zarr.json')
-        if not os.path.exists(metafile):
-            print(f'NOTE: {group} incomplete. Removing...')
-            shutil.rmtree(group_dir)
-            return group_dir
-        folders = {entry.name for entry in os.scandir(group_dir) if entry.is_dir()}
-        for name in sorted(folders - {'transform'}):
-            if self._complete_metadata(os.path.join(group_dir, name)) is None:
-                print(f'NOTE: {group}/{name} incomplete. Removing...')
-                shutil.rmtree(os.path.join(group_dir, name))
-                folders.remove(name)
-        if missing:
-            return group_dir
-        # the metadata of the group lists its folders: written again when a stopped call or the user changed them
-        with open(metafile) as f:
-            listed = json.load(f).get('consolidated_metadata', {}).get('metadata', {})
-        if {name for name in listed if '/' not in name} != folders:
-            self.consolidate_metadata(group_dir)
-        return None
-
-    def _clean_other_groups(self, refreps: list, target: str):
-        """
-        Remove the dates that a stopped call left incomplete in the finished groups that this call does not process: the
-        metadata of the target, written again at the end of the call, would list them. Only a zarr group without its
-        consolidated metadata is such a date; every other folder stays, as the arrays of a burst that insardev saved.
-
-        Parameters
-        ----------
-        refreps : list
-            The groups of the call (_missing_records).
-        target : str
-            The output directory.
-
-        Examples
-        --------
-        >>> s1._clean_other_groups(refreps, 'stack')
-        """
-        import json
-        import os
-        import shutil
-        from glob import escape, glob
-
-        groups = {refs[0][0] for refs, *_ in refreps}
-        for metafile in sorted(glob(os.path.join(escape(target), '*', '*', 'zarr.json'))):
-            folder = os.path.dirname(metafile)
-            group_dir, name = os.path.split(folder)
-            group = os.path.basename(group_dir)
-            if group in groups or not os.path.exists(os.path.join(group_dir, 'zarr.json')):
-                continue
-            with open(metafile) as f:
-                metadata = json.load(f)
-            if metadata['node_type'] == 'group' and not metadata.get('consolidated_metadata'):
-                print(f'NOTE: {group}/{name} incomplete. Removing...')
-                shutil.rmtree(folder)
-                self.consolidate_metadata(group_dir)
-
-    def _skip_group(self, outdir: str, missing: list) -> bool:
-        """
-        Remove what a call wrote for a group without a valid output cell: all of a new group, only the call's records of a
-        finished one.
-
-        Parameters
-        ----------
-        outdir : str
-            The directory of the group.
-        missing : list of tuple
-            The records of the call (_missing_records).
-
-        Returns
-        -------
-        bool
-            Whether the group stays in the target: it was finished before.
-
-        Examples
-        --------
-        >>> s1._skip_group('stack/095_202699_IW2', missing)
-        """
-        import os
-        import shutil
-
-        finished = os.path.exists(os.path.join(outdir, 'zarr.json'))
-        folders = [os.path.join(outdir, os.path.basename(item[-1])) for item in missing] if finished else [outdir]
-        for folder in folders:
-            if os.path.isdir(folder):
-                shutil.rmtree(folder)
-        return finished
 
     def julian_to_datetime(self, julian_timestamp: float) -> pd.Timestamp:
         """

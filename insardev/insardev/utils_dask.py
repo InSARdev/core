@@ -657,6 +657,7 @@ def results_in_order(tasks):
     """
     from collections import Counter, deque
     from dask._task_spec import DataNode, convert_legacy_graph
+    from dask.core import toposort
     from dask.delayed import Delayed
     from dask.highlevelgraph import HighLevelGraph
     from distributed import Future, get_client
@@ -687,7 +688,19 @@ def results_in_order(tasks):
                 stack.extend(graph[k].dependencies)
         return out
 
-    users = Counter(k for task in tasks for k in part(task.key))
+    # the tasks that need each step, one bit per task, handed from a step to its inputs in ONE pass over the graph: a walk per
+    # task would visit a fit of the whole burst once for every task
+    inputs = {k: [] if k in ready else [d for d in v.dependencies if d in graph] for k, v in graph.items()}
+    needs, users = {}, Counter()
+    for n, task in enumerate(tasks):
+        needs[task.key] = needs.get(task.key, 0) | 1 << n
+    for k in reversed(toposort(graph, inputs)):
+        bits = needs.pop(k, 0)
+        if bits:
+            users[k] = bits.bit_count()
+            for d in inputs[k]:
+                needs[d] = needs[d] | bits if d in needs else bits
+    del needs, inputs
     # the steps to keep: over the whole graph, as the step fewer tasks need can be in a later task only
     again = {d for k in users if k not in ready for d in graph[k].dependencies if d not in ready and users[d] > users[k]}
 
@@ -721,7 +734,9 @@ def results_in_order(tasks):
             yield result()
         dsk = part(task.key)
         shared = [k for k in dsk if k in again and k not in ready]
-        done, *steps = dask.persist(Delayed(task.key, dsk), *[Delayed(k, dsk) for k in shared], optimize_graph=False)
+        # the task's graph holds every step, a kept step names only its own: the graphs of one call are sent one beside the
+        # other, and the whole graph in each of them would be sent once per step
+        done, *steps = dask.persist(Delayed(task.key, dsk), *[Delayed(k, {k: dsk[k]}) for k in shared], optimize_graph=False)
         # the next graphs name these steps by key only: the scheduler must have them
         wait_known(steps)
         for k, step in zip(shared, steps):
@@ -984,6 +999,21 @@ def overlap_check(result, source, name, window, halo):
         f'larger than the smallest input chunk of {smallest} px: give the input blocks of at least {max(int(v) for v in halo)} px')
 
 
+def needed_tasks(graph, keys):
+    """
+    The tasks of a HighLevelGraph that the keys need, as one dict: for a graph that is computed as it is.
+
+    dask drops the unused tasks layer by layer and can leave some. While a result of the same data is held, the scheduler knows
+    such a task by the name and other inputs, does not check it, and fails with a KeyError on the inputs it was never given.
+
+    Examples
+    --------
+    >>> Delayed(name, needed_tasks(graph, [name])).compute()
+    """
+    from dask.optimization import cull
+    return cull(graph.to_dict(), list(keys))[0]
+
+
 def window_blocks(arr, spans, rows, cols):
     """
     The stored blocks of a dask array that a window crosses, as the inputs of ONE task that joins them with join_blocks().
@@ -1065,7 +1095,7 @@ def join_blocks(plans, blocks):
 
 
 def union_check(chunks, who):
-    """Rule (3) of the union drivers: a union=True function runs one task per input date chunk, so a date axis that is
+    """Rule (3) of the union drivers that solve a joined burst: they run one task per input date chunk, so a date axis that is
     ONE chunk of more than one date makes one task join every date of the burst. The result does not depend on the
     chunking, only the memory and the parallelism of that task do: the case prints one WARNING line naming that cost and
     returns True, and the computation proceeds. One date is one chunk in every layout, so it never warns. `chunks` is the
@@ -1074,7 +1104,7 @@ def union_check(chunks, who):
 
     Examples
     --------
-    >>> union_check((10, 10), 'trend2d')  # two date chunks: no warning
+    >>> union_check((10, 10), 'unwrap2d')  # two date chunks: no warning
     False
     >>> union_check((1,), 'unwrap2d')  # one date: no warning
     False

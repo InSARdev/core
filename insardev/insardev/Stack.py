@@ -50,6 +50,12 @@ def _zarr_block(layout, *parts):
     block = cut[0][0] if ny == 1 and nx == 1 else np.block(cut)
     return block[np.newaxis] if lead else block
 
+def _zarr_chunk(lead, func, *args, **kwargs):
+    """One block of Stack._zarr_dask() that is a disk chunk: read by func(*args, **kwargs), with the leading axis if lead."""
+    block = func(*args, **kwargs)
+    return block[np.newaxis] if lead else block
+
+
 def _on_data(name):
     """Stack.`name` of the registry (_ON_DATA): BatchComplex(self).`name` run on the stack's data and restacked (Stack._data_op)."""
     def method(self, *args, **kwargs):
@@ -98,8 +104,8 @@ def _atmosphere_open(folder, times, crs, lam, factor, kind, method, heights):
 
 def _atmosphere_reference(stack, baseline, ref, method):
     """Per burst, the index of the acquisition the atmosphere phase is referenced to, or None for the absolute phase
-    (baseline=None and ref=None). ref given: its position in each burst's dates, parsed as predict() parses it
-    (Batch._ref_index); a date a burst does not hold raises one ERROR line. ref=None: each burst's own date where its
+    (baseline=None and ref=None). ref given: its position in the first burst's dates, parsed as predict() parses it
+    (Batch._ref_index), the same in every burst; a date the first burst does not hold raises one ERROR line. ref=None: each burst's own date where its
     |baseline| is smallest (predict()'s rule per burst, the per-date baseline averaged over its other dims); a burst that
     lacks the baseline takes its first date (zeros, as predict() and trend2d()), no error. Nothing is computed: the
     per-date baseline is read from the bursts' own values."""
@@ -111,14 +117,14 @@ def _atmosphere_reference(stack, baseline, ref, method):
     for key, ds in stack.items():
         dates[key] = np.asarray(ds.coords['date'].values).astype('datetime64[D]')
     if ref is not None:
-        out = {}
         for key, d in dates.items():
             try:
-                out[key] = Batch._ref_index(ref, d)
+                position = Batch._ref_index(ref, d)
             except (KeyError, IndexError):
                 raise ValueError(f"ERROR: {method}(): ref={ref!r} is not an acquisition of burst {key} "
                                  f"({d[0]} .. {d[-1]}, {len(d)} dates)") from None
-        return out
+            return dict.fromkeys(dates, position)
+        return {}
     out = {}
     for key, ds in stack.items():
         if baseline not in ds:
@@ -131,113 +137,6 @@ def _atmosphere_reference(stack, baseline, ref, method):
             raise ValueError(f"ERROR: {method}(): burst {key} has no finite per-date {baseline} to pick the reference date")
         out[key] = int(np.nanargmin(np.abs(b)))
     return out
-
-
-# the bursts of one path are taken in one pass, seconds to minutes apart: times this close are one day, also across midnight UTC
-_SAME_DAY = np.timedelta64(1, 'h')
-
-
-def _burst_path(burst):
-    """The path of a burst or scene name.
-
-    Parameters
-    ----------
-    burst : str
-        The name: the path number, with the mission prefix and the phase letter of the ESA scenes, comes first. A name of
-        another form is a path of its own.
-
-    Returns
-    -------
-    str
-        The path, with its prefix.
-
-    Examples
-    --------
-    >>> _burst_path('123_262885_IW2')
-    '123'
-    >>> _burst_path('ENV_399_2781_IS2')
-    'ENV_399'
-    >>> _burst_path('ER1_E2117_2777_IS2')
-    'ER1_E2117'
-    """
-    import re
-    found = re.match(r'(?:[A-Z]+\d*_)?[A-Z]?\d+(?=_)', str(burst))
-    return found.group() if found else str(burst)
-
-
-def _date_positions(dates, date, method):
-    """The position of an acquisition date in each burst's own dates. The date is matched to the day in the first burst of a
-    path that holds it, and by the time of that pass in the path's other bursts, so a pass across midnight UTC is one date.
-
-    Parameters
-    ----------
-    dates : dict
-        The dates of each burst, a datetime64 array.
-    date : str or datetime
-        The date, as Batch._ref_index() takes it.
-    method : str
-        The calling method, for the error: a burst without the date raises.
-
-    Returns
-    -------
-    dict
-        The position in each burst.
-
-    Examples
-    --------
-    >>> days = np.array(['2020-01-01', '2020-01-13'], dtype='datetime64[ns]')
-    >>> _date_positions({'123_262885_IW2': days, '123_262886_IW2': days[1:]}, '2020-01-13', 'pairs')
-    {'123_262885_IW2': 1, '123_262886_IW2': 0}
-    """
-    times = {}
-    for burst, own in dates.items():
-        if _burst_path(burst) not in times:
-            try:
-                times[_burst_path(burst)] = own[Batch._ref_index(date, own)]
-            except KeyError:
-                pass
-    out = {}
-    for burst, own in dates.items():
-        time = times.get(_burst_path(burst))
-        near = [] if time is None else np.flatnonzero(np.abs(own - time) <= _SAME_DAY)
-        if not len(near):
-            raise KeyError(f'{method}(): burst {burst} has no date {date}')
-        out[burst] = int(near[0])
-    return out
-
-
-def _check_positions(dates, method, positions=None):
-    """Raise when bursts of one path hold different days at a position. Bursts of different paths are combined by position,
-    whatever their days: they are not compared.
-
-    Parameters
-    ----------
-    dates : dict
-        The dates of each burst, a datetime64 array.
-    method : str
-        The calling method, for the error.
-    positions : iterable of int, optional
-        The positions, negative ones from the end. Default: every one.
-
-    Examples
-    --------
-    >>> days = np.array(['2020-01-01', '2020-01-13'], dtype='datetime64[ns]')
-    >>> _check_positions({'123_262885_IW2': days, '123_262886_IW2': days}, 'pairs', [0, -1])
-    """
-    if positions is None:
-        positions = range(max(len(own) for own in dates.values()))
-    for position in positions:
-        first = {}
-        for burst, own in dates.items():
-            time = own[position] if -len(own) <= position < len(own) else None
-            burst0, time0 = first.setdefault(_burst_path(burst), (burst, time))
-            if time is time0 is None:
-                continue
-            if time is None or time0 is None or abs(time - time0) > _SAME_DAY:
-                day0, day = ('missing' if t is None else str(t)[:10] for t in (time0, time))
-                raise ValueError(f'{method}(): position {position} is {day0} in burst {burst0} and {day} in burst {burst}')
-
-
 
 
 def _data_chunks(ds):
@@ -279,7 +178,7 @@ def _box_tiles(held, axes, span, const):
 
     Returns
     -------
-    list of int - The tile indices, ascending.
+    list of int - The tile indices, ascending; none for a box that no tile holds.
 
     Examples
     --------
@@ -338,10 +237,11 @@ def _held_group(opened, kind, crs, grids):
         held['tiles'] = list(zip(np.asarray(T['tile y0'].values, dtype=int).tolist(),
                                  np.asarray(T['tile x0'].values, dtype=int).tolist()))
         held['ty'], held['tx'] = int(T.sizes['ty']), int(T.sizes['tx'])
-        # a burst reads its own dates on the tiles of its own box only
+        # a burst reads its own dates on the tiles of its own box only; one that no tile holds reads the first tile, whose
+        # nodes do not reach it, so its phase is NaN (gather)
         read = set()
         for times, axes, (ny, nx), centre in grids:
-            tiles = _box_tiles(held, axes, (0, ny, 0, nx), burst_constants(None, crs, (0.0, 0.0), centre=centre))
+            tiles = _box_tiles(held, axes, (0, ny, 0, nx), burst_constants(None, crs, (0.0, 0.0), centre=centre)) or [0]
             read.update((int(i), t) for i in held['times'].get_indexer(list(times)) for t in tiles)
         read = sorted(read)
         held['row'] = {pair: k for k, pair in enumerate(read)}
@@ -498,7 +398,7 @@ def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=Non
         static = dict(const=const, node_lat=hg['lat'], node_lon=hg['lon'], h_first=hg['h_first'], hcoef=hg['hcoef'])
         layer = {skey: DataNode(skey, static)}
         tables = [hg[v] for v in ('hydro', 'wet', 'mapping')] if kind == 'tropo' else [hg['tec']]
-        read = _box_tiles(hg, axes, (0, ds.sizes['y'], 0, ds.sizes['x']), const) if kind == 'tropo' else []
+        read = (_box_tiles(hg, axes, (0, ds.sizes['y'], 0, ds.sizes['x']), const) or [0]) if kind == 'tropo' else []
 
         def refs_of(i, sel):
             """The held chunks of date index i for the tiles sel (troposphere: hydro, wet, mapping per tile)."""
@@ -516,7 +416,8 @@ def _atmosphere_phase(stack, kind, factor, method, geocentric=True, baseline=Non
                 ycoord = pixel_axis(axes[0], axes[1], oy[iy], oy[iy + 1])
                 xcoord = pixel_axis(axes[2], axes[3], ox[ix], ox[ix + 1])
                 span = (oy[iy], oy[iy + 1], ox[ix], ox[ix + 1])
-                sel = _box_tiles(hg, axes, span, const) if kind == 'tropo' else []
+                # a chunk that no tile holds reads one tile of its burst, for its NaN
+                sel = (_box_tiles(hg, axes, span, const) or read[:1]) if kind == 'tropo' else []
                 tiles_sel = tuple(hg['tiles'][t] for t in sel)
                 # the chunk's polynomial tables: built here, at the graph build, on the height rows of the burst constants (the
                 # burst's ele actual_range; the rows sit at absolute multiples, so a pixel takes the same rows and values in any
@@ -1153,8 +1054,8 @@ class Stack:
         --------
         Detect and mask discontinuities before unwrapping:
 
-        >>> # Get wrapped phase
-        >>> intf_ds = intf.align().dissolve().compute().to_dataset()
+        >>> # Get wrapped phase, of a stack aligned with Stack.align()
+        >>> intf_ds = intf.dissolve().compute().to_dataset()
         >>> corr_ds = corr.dissolve().compute().to_dataset()
         >>>
         >>> # Detect discontinuities
@@ -1616,6 +1517,56 @@ class Stack:
         for key, value in dict(*args, **kwargs).items():
             self[key] = value
 
+    def __add__(self, other):
+        """The bursts and the dates of two stacks, lazily: nothing is read.
+
+        For stacks of the same reference date, grid and processing, e.g. new dates processed into their own store together with
+        the reference date. The dates of a burst in both stacks are joined and sorted; a date in both is taken from the left
+        stack, with one NOTE, and so are the transform and the attributes. A burst in one stack only is kept as it is.
+
+        Raises
+        ------
+        ValueError
+            A burst has another y, x grid or other polarizations in the two stacks: crop them to the same area with sel(), or
+            drop the polarization that one stack lacks with drop_vars('VH'), before the sum (stack[['VV']] is not a Stack).
+
+        Examples
+        --------
+        >>> stack = Stack().load('first.zarr') + Stack().load('second.zarr')
+        """
+        import xarray as xr
+        if not isinstance(other, Stack):
+            return NotImplemented
+        out, repeated = dict(self.items()), {}
+        for key, right in other.items():
+            if key not in out:
+                out[key] = right
+                continue
+            left = out[key]
+            if not all(np.array_equal(left[dim].values, right[dim].values) for dim in ('y', 'x')):
+                raise ValueError(f'ERROR: Stack + Stack: {key}: the y, x grids of the two stacks differ')
+            names = [sorted(v for v in ds.data_vars if {'date', 'y', 'x'} <= set(ds[v].dims)) for ds in (left, right)]
+            if names[0] != names[1]:
+                raise ValueError(f'ERROR: Stack + Stack: {key}: the polarizations differ, {names[0]} and {names[1]}')
+            held = np.isin(right.date.values, left.date.values)
+            if held.any():
+                repeated[key] = [str(date)[:10] for date in right.date.values[held]]
+            if held.all():
+                continue
+            # the per-date variables are joined; the transform, the coordinates and the attributes are the left stack's
+            joined = xr.concat([left, right.isel(date=~held)], dim='date', data_vars='minimal', coords='minimal',
+                               compat='override', join='override', combine_attrs='override')
+            order = np.argsort(joined.date.values, kind='stable')
+            if (np.diff(order) < 0).any():
+                joined = joined.isel(date=order)
+            # the strings a date does not store are '', as load() gives them
+            out[key] = Stack._merge_polarizations([joined])
+        if repeated:
+            dates = sorted({date for days in repeated.values() for date in days})
+            print(f'NOTE: {len(dates)} date(s) of {len(repeated)} burst(s) are in both stacks, taken from the left one: '
+                  f'{", ".join(dates[:5])}{", ..." if len(dates) > 5 else ""}')
+        return type(self)(out)
+
     @staticmethod
     def _batch_type_for_subset(subset: dict) -> type | None:
         """Determine appropriate Batch type based on dtypes and dims in subset.
@@ -1839,7 +1790,7 @@ class Stack:
         the stack's: -4 pi / wavelength times the one-way delay of the model (a longer path is a negative phase).
 
         baseline : str or None, default 'BPR': per-date baseline whose |value| picks the reference date; None: absolute phase.
-        ref : None, int, str or datetime: the date whose phase is subtracted at each pixel (NaN there gives NaN); None: each burst's own smallest |baseline| date (a burst without the baseline takes its first date), so the bursts may differ; ref= names one date for all bursts (a burst without it raises one ERROR line).
+        ref : None, int, str or datetime: the date whose phase is subtracted at each pixel (NaN there gives NaN); None: each burst's own smallest |baseline| date (a burst without the baseline takes its first date), so the bursts may differ; ref= names a date of the first burst, and every burst takes its date at that position (one ERROR line when the first burst has no such date).
 
         The folder is the tropo= of load() (a VMF3 or ERA5 folder of the atmosphere model, the model is detected from it).
         The model's tables are computed once at this call and held for the stack (the dates and tiles of the bursts); each
@@ -1887,7 +1838,7 @@ class Stack:
         verifications against TN-200; the pierce point is the same for both.
 
         baseline : str or None, default 'BPR': per-date baseline whose |value| picks the reference date; None: absolute phase.
-        ref : None, int, str or datetime: the date whose phase is subtracted at each pixel (NaN there gives NaN); None: each burst's own smallest |baseline| date (a burst without the baseline takes its first date), so the bursts may differ; ref= names one date for all bursts (a burst without it raises one ERROR line).
+        ref : None, int, str or datetime: the date whose phase is subtracted at each pixel (NaN there gives NaN); None: each burst's own smallest |baseline| date (a burst without the baseline takes its first date), so the bursts may differ; ref= names a date of the first burst, and every burst takes its date at that position (one ERROR line when the first burst has no such date).
 
         As troposphere_phase(): the held tables are computed at the call, the height rows span the burst's ele actual_range
         and no height of the raster is read; the chunks are the burst's (date, y, x) chunks.
@@ -2815,7 +2766,8 @@ class Stack:
 
         sources: [(read, disk chunks)] of _zarr_complex_source() / _zarr_array_source().
 
-        One reader task per disk chunk, and one task per output block that cuts it from the disk chunks it overlaps.
+        One reader task per disk chunk, and one task per output block that cuts it from the disk chunks it overlaps; the
+        readers alone when the output blocks are the disk chunks.
         """
         import uuid
         import numpy as np
@@ -2823,7 +2775,10 @@ class Stack:
         from dask._task_spec import Task, TaskRef
         from dask.highlevelgraph import HighLevelGraph
 
-        name = f'{label}-{uuid.uuid4().hex}'
+        # blocks that are the disk chunks are the reads themselves. Of a reader and a cut dask would fuse the pair in one compute and
+        # not in another, and the scheduler warns of a name with different inputs while a result is held
+        whole = all(tuple(map(tuple, disk)) == tuple(map(tuple, chunks)) for _, disk in sources)
+        name = f'{label}-read-{uuid.uuid4().hex}' if whole else f'{label}-{uuid.uuid4().hex}'
         oy, ox = (np.cumsum((0,) + tuple(c)).tolist() for c in chunks)
         layer = {}
         for d, (read, disk) in enumerate(sources):
@@ -2841,6 +2796,11 @@ class Stack:
                 ys = overlap(dy, oy[by], oy[by + 1])
                 for bx in range(len(ox) - 1):
                     xs = overlap(dx, ox[bx], ox[bx + 1])
+                    if whole:
+                        key = (name, d, by, bx) if lead else (name, by, bx)
+                        func, args, kwargs = read(by, bx, (chunks[0][by], chunks[1][bx]))
+                        layer[key] = Task(key, _zarr_chunk, bool(lead), func, *args, **kwargs)
+                        continue
                     parts = []
                     for iy, _, _ in ys:
                         for ix, _, _ in xs:
@@ -2886,6 +2846,25 @@ class Stack:
                 notes.append(f'WARNING: Stack.load: {where}: attribute {k!r} is a {type(v).__name__}, neither a '
                              f'scalar nor a list, and is not loaded')
         return scalars, arrays
+
+    @staticmethod
+    def _load_check_dims(infos: list, sizes, where: str) -> None:
+        """Raise when a date of a burst has other dimensions than the burst's transform, whose y and x all its dates take.
+
+        Parameters
+        ----------
+        infos : list
+            The burst's dates and polarizations, each a dict with its `date` and `shape`.
+        sizes : mapping
+            The sizes of the burst's transform.
+        where : str
+            The burst, for the message.
+        """
+        shape = (sizes['y'], sizes['x'])
+        dates = sorted({str(info['date'])[:10] for info in infos if tuple(info['shape']) != shape})
+        if dates:
+            names = ', '.join(dates[:3]) + (f' and {len(dates) - 3} more' if len(dates) > 3 else '')
+            raise ValueError(f'ERROR: Stack.load: {where}: the dimensions of {names} are not those of the transform, {shape}')
 
     @staticmethod
     def _load_date_vars(infos: list, where: str, notes: list) -> dict:
@@ -2969,6 +2948,9 @@ class Stack:
         names. A name that no loaded burst loads as a per-date variable is not a per-date parameter of the bursts
         (a data variable such as VV or azi, polarization, a null or a dict): it raises a ValueError naming it;
         attrs that is not a list raises a TypeError.
+
+        All dates of a burst have the dimensions of its transform and take its coordinates; a date with other dimensions raises
+        a ValueError that names it.
 
         The arguments tropo and iono are the folders of the atmosphere model fields, one folder per model (e.g.
         vmf3_tiles, where the VMF3 download was stored, and ionex_tiles for IONEX); troposphere_phase() and
@@ -3160,6 +3142,7 @@ class Stack:
                     'array_attrs': array_attrs,
                 })
                 ds.close()  # Close xarray dataset after extracting metadata
+            Stack._load_check_dims(burst_infos, grp['transform'].sizes, group)
 
             # Group by polarization and sort by date
             polarizations = np.unique([info['polarization'] for info in burst_infos])
@@ -3363,6 +3346,11 @@ class Stack:
                     })
                     bds.close()
 
+                # Load transform: zarr for metadata/coords, custom reader for 2D
+                transform = xr.open_zarr(transform_url, consolidated=True, zarr_format=3,
+                                         storage_options=storage_options)
+                Stack._load_check_dims(burst_infos, transform.sizes, fullBurstID)
+
                 # Build dataset same as primary path: one reader task per zarr disk chunk of each date
                 polarizations = np.unique([info['polarization'] for info in burst_infos])
                 pol_sources = {}
@@ -3402,9 +3390,6 @@ class Stack:
                 ds = Stack._merge_polarizations(datas)
                 del datas
 
-                # Load transform: zarr for metadata/coords, custom reader for 2D
-                transform = xr.open_zarr(transform_url, consolidated=True, zarr_format=3,
-                                         storage_options=storage_options)
                 ds = ds.assign_coords(x=transform.x.values, y=transform.y.values)
                 ds.x.attrs.update(transform.x.attrs)
                 ds.y.attrs.update(transform.y.attrs)
@@ -3466,7 +3451,8 @@ class Stack:
         stack (the 'date' dimension) using interferometric double differences (ESD).
 
         The PAIRWISE alignment of interferograms (the 'pair' dimension: real,
-        wrapped or complex) is BatchCore.align(), called on the interferograms.
+        wrapped or complex) is BatchCore.align(), which is deprecated: this function
+        replaces it.
 
         Not lazy: the burst overlaps of the stack are computed when this is
         called (one WARNING says so), and later changes to the input stack do
@@ -3506,7 +3492,7 @@ class Stack:
         ----------
         ref : int or str, optional
             Reference date: a position in the dates (negative counts from the end) or a date string,
-            matched to the day in every burst's own dates. Default is 0 (first date).
+            matched to the day in the first burst's dates. Default is 0 (first date).
             The reference date gets zero correction.
         polarization : str, optional
             Polarization to use for offset estimation. Auto-detected if
@@ -3528,9 +3514,7 @@ class Stack:
         Raises
         ------
         KeyError
-            A burst does not hold the date ref.
-        ValueError
-            Bursts of one path hold different dates, or ref is at different positions in the paths.
+            The first burst does not hold the date ref.
 
         Examples
         --------
@@ -3563,19 +3547,9 @@ class Stack:
         n_dates = sample_da.sizes['date']
         dates = sample_da.coords['date'].values
 
-        # the dates are aligned by position: the bursts of one path must hold the same days
-        burst_dates = {bid: self[bid].coords['date'].values for bid in ids}
-        _check_positions(burst_dates, 'align')
-
-        # Resolve reference date index: a date is matched to the day in every burst, and is one position in all of them
-        if isinstance(ref, (int, np.integer)):
-            ref_idx = Batch._ref_index(ref, dates)
-        else:
-            refs = _date_positions(burst_dates, ref, 'align')
-            ref_idx = refs[ids[0]]
-            other = next((bid for bid in ids if refs[bid] != ref_idx), None)
-            if other is not None:
-                raise ValueError(f'align(): {ref} is position {ref_idx} in burst {ids[0]} and {refs[other]} in burst {other}')
+        # Resolve reference date index: a date is matched to the day (the dates carry the time of day). The bursts are
+        # combined by position, whatever their own dates
+        ref_idx = Batch._ref_index(ref, dates)
 
         def with_residual(stack, residuals):
             """Every burst with the per-date 'residual' variable (rad, float32); the grids untouched."""
@@ -3637,12 +3611,12 @@ class Stack:
         # it reads the overlap strips of its two bursts at the reference and at the repeat date. Only the scalars are returned,
         # the DD arrays are never collected to the client.
         import uuid
-        from dask._task_spec import Task
+        from dask._task_spec import List, Task, TaskRef
         from dask.delayed import Delayed
         from dask.highlevelgraph import HighLevelGraph
-        from .utils_dask import window_blocks
+        from .utils_dask import needed_tasks, window_blocks
         name = f'align-{uuid.uuid4().hex}'
-        layer, strips = {}, []
+        layer, strips = {}, {}
         each_date = [(d, d + 1) for d in range(n_dates)]
         for k, (id1, id2) in enumerate(overlap_pairs):
             y_sl, x_sl = overlap_slices[(id1, id2)]
@@ -3650,14 +3624,13 @@ class Stack:
             pair = xr.align(*[self[bid][polarization].sel(y=y_sl, x=x_sl).transpose('date', 'y', 'x') for bid in (id1, id2)],
                             join='inner', exclude=['date'])
             arrays = [da.data if da.chunks else dask.array.from_array(da.data, chunks=da.shape) for da in pair]
-            strips += arrays
+            strips[k] = arrays
             windows1, windows2 = [window_blocks(arr, each_date, (0, arr.shape[1]), (0, arr.shape[2])) for arr in arrays]
             for d_rep in rep_dates:
                 parts = [windows1[ref_idx], windows1[d_rep], windows2[ref_idx], windows2[d_rep]]
                 key = (name, d_rep, k)
                 layer[key] = Task(key, utils_align.double_difference_sums, [plan for _, plan in parts],
                                   *[ref for refs, _ in parts for ref in refs])
-        graph = HighLevelGraph.from_collections(name, layer, dependencies=strips)
 
         # ONE OVERLAP PAIR PER DASK WORKER in each dask.compute(), its double differences of every repeat date, returning
         # only scalars: a pair needs the overlap strips of its two bursts. One call for all pairs held most of the stack in
@@ -3675,7 +3648,14 @@ class Stack:
         dd_stats = {}
         for batch in utils_align.overlap_batches(overlap_pairs, n_workers):
             keys = [(d_rep, k) for k in batch for d_rep in rep_dates]
-            for key, sums in zip(keys, dask.compute(*[Delayed((name,) + key, graph, layer=name) for key in keys])):
+            # the graph of this batch only: every compute handles the whole graph it is given
+            graph = HighLevelGraph.from_collections(name, {(name,) + key: layer[(name,) + key] for key in keys},
+                                                    dependencies=[arr for k in batch for arr in strips[k]])
+            graph = needed_tasks(graph, [(name,) + key for key in keys])
+            # one task collects the results of the batch: a Delayed per result sends the whole graph once per result
+            batch_key = f'{name}-{batch[0]}'
+            graph[batch_key] = Task(batch_key, list, List(*[TaskRef((name,) + key) for key in keys]))
+            for key, sums in zip(keys, dask.compute(Delayed(batch_key, graph))[0]):
                 dd_stats[key] = utils_align.double_difference(*sums)
 
         # Solve per-date global least-squares
@@ -3781,10 +3761,10 @@ class Stack:
         pairs : list, np.ndarray, or pd.DataFrame
             Pairs of dates as [(ref1, rep1), (ref2, rep2), ...].
             Dates can be indices (int) or dates (string, datetime64,
-            Timestamp), matched to the day in each burst's own dates. An
-            index is the same position in every burst: bursts of one path
-            must hold the same day there, bursts of different paths are
-            combined by position. [] pairs every date of each
+            Timestamp), matched to the day in the first burst's dates. The
+            bursts are combined by position: a date or an index is the same
+            position in every burst, whatever its own dates, and each burst
+            keeps its own ref and rep dates. [] pairs every date of each
             burst with its reference (the reference with itself included);
             a None inside a pair is the burst's reference date.
         baseline : str or None, default 'BPR'
@@ -3806,9 +3786,7 @@ class Stack:
         Raises
         ------
         KeyError
-            A burst does not hold a date of the pairs.
-        ValueError
-            Bursts of one path hold different days at an index of the pairs.
+            The first burst does not hold a date of the pairs.
 
         Examples
         --------
@@ -3829,22 +3807,18 @@ class Stack:
 
         keys = list(self.keys())
         bursts = {k: self[k] for k in keys}
-        dates = {k: np.asarray(bursts[k].coords['date'].values) for k in keys}
+        dates0 = np.asarray(bursts[keys[0]].coords['date'].values)
 
-        # a date is its position in each burst's own dates, looked up once for all bursts; an index goes to isel() as given
-        # (converting the whole array first turned dates into a string or datetime64 array, which isel() rejects)
-        found = {}
-
-        def _index(k, d, row):
-            if str(d) not in found:
-                try:
-                    found[str(d)] = _date_positions(dates, d, 'pairs')
-                except TypeError as e:
-                    raise TypeError(f'pairs(): {d!r} in pair {list(row)}: {e.args[0]}') from e
-            return found[str(d)][k]
+        # a date is its position in the first burst's dates, matched to the day, and the same position in every burst; an index
+        # goes to isel() as given (converting the whole array first turned dates into a string or datetime64 array, which isel() rejects)
+        def _index(d, row):
+            try:
+                return Batch._ref_index(d, dates0)
+            except (KeyError, TypeError) as e:
+                raise type(e)(f'pairs(): {d!r} in pair {list(row)}: {e.args[0]}') from e
 
         # THE REFERENCE of each burst for a None and for []: _atmosphere_reference, the rule of the atmosphere phases.
-        # ref given: that date in every burst (checked here); else each burst's smallest |baseline|, computed only when a
+        # ref given: its position in every burst; else each burst's smallest |baseline|, computed only when a
         # pair needs it; baseline None without ref: the first date
         refs = None if ref is None else _atmosphere_reference(self, baseline, ref, 'pairs')
 
@@ -3855,12 +3829,8 @@ class Stack:
             return 0 if refs is None else refs[k]
 
         # EACH BURST its own index pairs: a None or [] names the burst's own reference
-        idx = {k: utils_baseline.pair_indices(pairs, bursts[k].sizes['date'], lambda k=k: reference(k),
-                                              lambda d, row, k=k: _index(k, d, row))
+        idx = {k: utils_baseline.pair_indices(pairs, bursts[k].sizes['date'], lambda k=k: reference(k), _index)
                for k in keys}
-        # the entries given as positions name one day per path
-        _check_positions(dates, 'pairs', sorted({d for row in pairs for d in (row if isinstance(row, (list, tuple, np.ndarray)) else [row])
-                                                 if isinstance(d, (int, np.integer))}))
 
         # Check for duplicate pairs
         for k in keys:
@@ -4135,11 +4105,6 @@ class Stack:
             bandwidth of the two dates and their difference, Hz). ``filter()`` keeps them. Has custom
             plot() and hist() methods. The dates and baselines are the first burst's.
 
-        Raises
-        ------
-        ValueError
-            Bursts of one path hold different dates.
-
         Examples
         --------
         >>> bl = stack.baseline()
@@ -4152,8 +4117,7 @@ class Stack:
         from .Baseline import Baseline
 
         # Get baseline table: date -> BPR
-        # Extract BPR per date from first burst: the bursts of its path hold the same days (checked below), those of another
-        # path are combined with it by position
+        # Extract BPR per date from first burst: the bursts are combined by position
         if not self:
             return Baseline()
 
@@ -4162,7 +4126,6 @@ class Stack:
 
         if 'date' not in first_ds.dims:
             raise ValueError("Stack must have 'date' dimension to compute baselines")
-        _check_positions({k: self[k].coords['date'].values for k in self.keys()}, 'baseline')
 
         # Normalize to date only (no time component)
         dates = pd.DatetimeIndex(first_ds.coords['date'].values).normalize()
@@ -4259,7 +4222,13 @@ class Stack:
     angle.__doc__ = BatchComplex.angle.__doc__
 
     def mask(self, *args, **kwargs):
-        return self._data_op('mask', args, kwargs)
+        out = self._data_op('mask', args, kwargs)
+        if type(out) is not BatchComplex:
+            return out
+        # polygons crop the grid to their bounds: the stack cropped to the same pixels gives the result its transform
+        cropped = type(self)({key: self[key].sel(y=slice(ds.y.values[0], ds.y.values[-1]), x=slice(ds.x.values[0], ds.x.values[-1]))
+                              for key, ds in out.items()})
+        return cropped._restack(BatchComplex(cropped), out)
     mask.__doc__ = BatchComplex.mask.__doc__
 
     def combine_first(self, *args, **kwargs):

@@ -67,14 +67,15 @@ def stl_resample(ts, dt, dt_periodic):
     return np.where(valid, y0 + weight * (y1 - y0), np.nan)
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=64)
 def stl_operator(n_dates, periods=52):
     """
     Build the matrix of the non-robust STL of a series of n_dates periodic dates.
 
     Without the robust weights STL is a sequence of LOESS fits with fixed weights, so it is linear in the series:
     its results for the unit vectors are the columns of its matrix. The matrix depends only on the two
-    parameters, and the last ones are kept for the next blocks.
+    parameters, and the last ones are kept for the next tiles and blocks. Every tile asks for all the span
+    lengths of its series in turn, so the cache helps only when it holds all of them.
 
     Parameters
     ----------

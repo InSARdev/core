@@ -492,12 +492,8 @@ class BatchWrap(BatchCore):
             for var, phase_da in grids.items():
                 weight_da = BatchCore._weight_of(weight_ds, var)
 
-                # Save original spatial chunks to restore after unwrapping
-                orig_y_chunks = None
-                orig_x_chunks = None
-                if hasattr(phase_da.data, 'chunks'):
-                    orig_y_chunks = phase_da.data.chunks[-2]
-                    orig_x_chunks = phase_da.data.chunks[-1]
+                # The chunks of the caller, restored after unwrapping
+                orig_chunks = phase_da.data.chunks
 
                 # Save non-dimension coords along pair (ref, rep, BPR) for output; read before the rechunk below, which
                 # turns every non-index coordinate into a dask array whose values would then be computed here
@@ -505,7 +501,6 @@ class BatchWrap(BatchCore):
                 n_pairs = None
                 if 'pair' in phase_da.dims:
                     n_pairs = phase_da.sizes['pair']
-                    orig_pair_chunks = phase_da.data.chunks[0]
                     for k, v in phase_da.coords.items():
                         if k != 'pair' and hasattr(v, 'dims') and v.dims == ('pair',):
                             vals = v.values if hasattr(v, 'values') else v
@@ -555,10 +550,10 @@ class BatchWrap(BatchCore):
                     dtype=np.float32, meta=np.empty((0,) * len(out_ind), dtype=np.float32), new_axes={'c': 2})
                 unwrapped_dask = result_dask[:, 0] if lead else result_dask[0]
                 conncomp_dask = (result_dask[:, 1] if lead else result_dask[1]).astype(np.uint16)
-                if lead:
-                    # back to the caller's pair chunks (no task is added when they hold one pair each)
-                    unwrapped_dask = unwrapped_dask.rechunk({0: orig_pair_chunks})
-                    conncomp_dask = conncomp_dask.rechunk({0: orig_pair_chunks})
+                # back to the caller's chunks (no task is added when they are the solved ones), all dims in one step: the
+                # pairs merged first would put their whole rasters into one task
+                unwrapped_dask = unwrapped_dask.rechunk(orig_chunks)
+                conncomp_dask = conncomp_dask.rechunk(orig_chunks)
 
                 # Build xarray results with proper dimensions
                 # unwrapped_dask and conncomp_dask already have (n_pairs, y, x) shape
@@ -581,11 +576,6 @@ class BatchWrap(BatchCore):
                 if pair_coords:
                     unwrap_da = unwrap_da.assign_coords(**pair_coords)
                     conncomp_da = conncomp_da.assign_coords(**pair_coords)
-
-                # Restore original spatial chunks (split is cheap)
-                if orig_y_chunks is not None and (len(orig_y_chunks) > 1 or len(orig_x_chunks) > 1):
-                    unwrap_da = unwrap_da.chunk({'y': orig_y_chunks, 'x': orig_x_chunks})
-                    conncomp_da = conncomp_da.chunk({'y': orig_y_chunks, 'x': orig_x_chunks})
 
                 unwrap_vars[var] = unwrap_da
                 conncomp_vars[var] = conncomp_da

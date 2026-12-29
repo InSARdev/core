@@ -17,7 +17,7 @@ from . import utils_rotate
 from . import utils_xarray
 from .Batch import Batch
 from .BatchWrap import BatchWrap
-from .utils_detrend import _trend2d_accumulate_for_dask, _trend2d_accumulate_partial_for_dask, _trend2d_finalize_for_dask
+from .utils_detrend import _trend2d_accumulate_for_dask, _trend2d_finalize_for_dask
 from typing import TYPE_CHECKING
 from .utils_dask import graph_check
 if TYPE_CHECKING:
@@ -986,9 +986,6 @@ class BatchComplex(BatchCore):
                              "for different bursts.")
 
         if union:
-            # rule (3): one task per date chunk of the bursts AS GIVEN; one date chunk of many dates warns once here
-            from .utils_dask import union_check
-            any(union_check(p['data_da'].data.chunks[0], 'trend2d') for p in preps)
             # added, not merged: the accumulator is a sum over pixels, so
             # no mosaic is built and no pixel is resampled
             nd = preps[0]['nd']
@@ -1039,33 +1036,18 @@ class BatchComplex(BatchCore):
                 _xd = da.from_array(_xc, chunks=_ref.chunks[2])
                 _extent = (float(_yc.min()), float(_yc.max()),
                            float(_xc.min()), float(_xc.max()))
-                if union:
-                    # rule (3): ONE accumulator task per date chunk of this burst, which joins that
-                    # chunk's YX blocks as numpy inside (dask concatenates the blocks along the
-                    # contracted y and x). Nothing is rechunked and no chunk is split.
-                    _acc.append(da.blockwise(
-                        _trend2d_accumulate_for_dask, 'df',
-                        _ref, 'dyx', *_args, _yd, 'y', _xd, 'x',
-                        stats=_stats, cells=_cells, n_vars=k,
-                        names=tuple(p['var_names']),
-                        dims=[''.join(_d) for _d in p['vars_dims']],
-                        extent=_extent,
-                        new_axes={'f': _w},
-                        concatenate=True, dtype=np.float64,
-                        meta=np.empty((0, 0), np.float64)))
-                else:
-                    # union=False: one partial per YX block, summed over the blocks; the blocks
-                    # are NOT joined (the per-burst fit keeps its own summation order)
-                    _acc.append(da.blockwise(
-                        _trend2d_accumulate_partial_for_dask, 'dyxf',
-                        _ref, 'dyx', *_args, _yd, 'y', _xd, 'x',
-                        stats=_stats, cells=_cells, n_vars=k,
-                        names=tuple(p['var_names']),
-                        dims=[''.join(_d) for _d in p['vars_dims']],
-                        extent=_extent,
-                        new_axes={'f': _w}, adjust_chunks={'y': 1, 'x': 1},
-                        concatenate=True, dtype=np.float64,
-                        meta=np.empty((0, 0, 0, 0), np.float64)).sum(axis=(1, 2)))
+                # ONE PARTIAL PER YX BLOCK, summed over the blocks: a sum over pixels needs no joined burst, so a
+                # task holds one chunk whatever the burst's size; the union adds the bursts' sums below
+                _acc.append(da.blockwise(
+                    _trend2d_accumulate_for_dask, 'dyxf',
+                    _ref, 'dyx', *_args, _yd, 'y', _xd, 'x',
+                    stats=_stats, cells=_cells, n_vars=k,
+                    names=tuple(p['var_names']),
+                    dims=[''.join(_d) for _d in p['vars_dims']],
+                    extent=_extent,
+                    new_axes={'f': _w}, adjust_chunks={'y': 1, 'x': 1},
+                    concatenate=True, dtype=np.float64,
+                    meta=np.empty((0, 0, 0, 0), np.float64)).sum(axis=(1, 2)))
             # THE DATES KEEP THE CALLER'S CHUNKS: each date chunk's accumulator
             # is solved in its own task, which fits the dates it holds one by one;
             # the model joins them below.
@@ -1811,7 +1793,8 @@ class BatchComplex(BatchCore):
             do. True makes the whole stack one scene: one network, one datum
             across the burst seams. The bursts are then combined by the
             position of a date: they need equal numbers of dates, and bursts of
-            one path the same acquisitions, or the call raises ValueError.
+            one path the same acquisitions, or the call raises ValueError. A
+            burst's model holds only the pixels it has data at on every date.
             The same driver runs either way; a
             multi-burst stack under False runs it once per burst. A caller
             who wants a small area crops the stack first -- the crop is then
@@ -1925,9 +1908,9 @@ class BatchComplex(BatchCore):
         ValueError
             At the call: a bad argument, a stack of more than one polarisation, or
             with `union=True` bursts whose dates cannot be combined. In the
-            compute: a scene without a PS network, or a burst without a PS
-            candidate where some dates cover far fewer pixels than the others,
-            which the error names.
+            compute: a scene where the PS test certifies fewer than two pixels,
+            or a burst without a PS candidate where some dates cover far fewer
+            pixels than the others, which the error names.
 
         Examples
         --------
@@ -2257,7 +2240,7 @@ class BatchComplex(BatchCore):
         ----------
         pairs : array-like (n_pairs, 2)
             Pairs as [[ref_date, rep_date], ...]. Dates as datetime64 or indices,
-            taken in each burst's own dates as in Stack.pairs().
+            a date is its position in the first burst, as in Stack.pairs().
             [] pairs every date of each burst with its reference (the reference
             with itself included); a None inside a pair is the burst's reference date.
         baseline : str or None, default 'BPR'
@@ -2274,26 +2257,24 @@ class BatchComplex(BatchCore):
         Raises
         ------
         KeyError
-            A burst does not hold a date of the pairs.
-        ValueError
-            Bursts of one path hold different days at an index of the pairs.
+            The first burst does not hold a date of the pairs.
 
         Examples
         --------
         ref, rep = bc.pairs([])   # every date with its burst's reference
         """
         import numpy as np
-        from .Stack import _atmosphere_reference, _check_positions, _date_positions
+        from .Stack import _atmosphere_reference
         from . import utils_baseline
 
-        dates = {k: np.asarray(ds.coords['date'].values) for k, ds in self.items()}
-        # a date is its position in each burst's own dates, looked up once for all bursts
-        found = {}
+        # a date is its position in the first burst's dates, matched to the day, and the same position in every burst
+        dates0 = np.asarray(self[next(iter(self))].coords['date'].values) if self else None
 
-        def _index(k, d):
-            if str(d) not in found:
-                found[str(d)] = _date_positions(dates, d, 'pairs')
-            return found[str(d)][k]
+        def _index(d, row):
+            try:
+                return Batch._ref_index(d, dates0)
+            except (KeyError, TypeError) as e:
+                raise type(e)(f'pairs(): {d!r} in pair {list(row)}: {e.args[0]}') from e
 
         # THE REFERENCE of each burst: _atmosphere_reference, as Stack.pairs() takes it
         refs = None if ref is None else _atmosphere_reference(self, baseline, ref, 'pairs')
@@ -2305,12 +2286,8 @@ class BatchComplex(BatchCore):
             return 0 if refs is None else refs[k]
 
         # each burst its own index pairs: a None or [] names the burst's own reference
-        idx = {k: utils_baseline.pair_indices(pairs, ds.sizes['date'], lambda k=k: reference(k),
-                                              lambda d, row, k=k: _index(k, d))
+        idx = {k: utils_baseline.pair_indices(pairs, ds.sizes['date'], lambda k=k: reference(k), _index)
                for k, ds in self.items()}
-        # the entries given as positions name one day per path
-        _check_positions(dates, 'pairs', sorted({d for row in pairs for d in (row if isinstance(row, (list, tuple, np.ndarray)) else [row])
-                                                 if isinstance(d, (int, np.integer))}))
 
         # Select, rename date→pair, and assign pair coords matching the caller.
         # The per-date 'residual' of Stack.align() is dropped, as Stack.pairs() does

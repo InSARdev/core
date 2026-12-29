@@ -120,7 +120,6 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
         >>> v._read_nodes(VMF3._epoch_url('OP', pd.Timestamp('2016-05-11 06:00')), [(-26.5, 150.5)])
         """
         import math
-        import requests
         import time
         from .HTTP import send, _session, fetch, raise_for_status, NotFound, final, attempts, returned
 
@@ -240,7 +239,6 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
         >>> v._orography([(-26.5, 150.5)])
         """
         import math
-        import requests
         import time
         from .HTTP import send, _session, fetch, raise_for_status, NotFound, final, attempts, returned
 
@@ -405,4 +403,9 @@ class VMF3(datagrid, progressbar_joblib, AtmosphereModel):
                 height = self._orography(nodes, retries, timeout_second, min_rate, min_rate_window)
             except NotFound:
                 raise ValueError(f'ERROR: no VMF3 orography file: {self.orography_url}') from None
+            except Exception as e:
+                # one line, as store() gives for a failed grid file
+                text = ' '.join(str(e).split()).removeprefix('ERROR: ')
+                raise ValueError(f'ERROR: the VMF3 orography file {self.orography_url} cannot be read: '
+                                 f'{type(e).__name__}: {text}') from None
         return store(basedir, source, items, fetch, n_jobs=n_jobs, joblib_backend=joblib_backend)

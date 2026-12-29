@@ -188,9 +188,13 @@ def _process_chunk_stripmap(iy, ix, chunk_y, chunk_x, n_y, n_x,
     # coordinates the alignment below maps to the repeat image
     if native_ref is not None:
         from .utils_satellite import native_doppler_shift, native_doppler_range_shift
-        # the line first: both shifts are taken at the zero-Doppler bin
-        azi_chunk = (azi_chunk + native_doppler_shift(rng_chunk, native_ref)).astype(np.float32)
-        rng_chunk = (rng_chunk + native_doppler_range_shift(rng_chunk, native_ref)).astype(np.float32)
+        # the line first: both shifts are taken at the zero-Doppler bin. In row blocks: their float64 terms of a whole chunk
+        # would take more memory than all the rest of the chunk
+        for r0 in range(0, azi_chunk.shape[0], 64):
+            bins = rng_chunk[r0:r0 + 64]
+            azi_chunk[r0:r0 + 64] = (azi_chunk[r0:r0 + 64] + native_doppler_shift(bins, native_ref)).astype(np.float32)
+            rng_chunk[r0:r0 + 64] = (bins + native_doppler_range_shift(bins, native_ref)).astype(np.float32)
+        del bins
 
     # Apply alignment offsets for repeat scenes
     # Use original azi/rng in both equations (bilinear model requires original coords)
@@ -431,7 +435,7 @@ def _captured(function, *args, **kwargs):
     Run function(*args, **kwargs) as a step of the transform's alignment pass: under joblib's sequential backend (its
     SAT_llt2rat splits its work into the same blocks as with workers of its own and runs them in this process), with what it
     prints and the warnings it raises captured, so the caller prints and re-issues them in the order of the dates. A
-    RuntimeError (a date that cannot be aligned: the xcorr's error) is returned with its traceback text, taken where it was
+    RuntimeError is returned with its traceback text, taken where it was
     raised (in the worker), so the pass raises the one of the first date in the order of the dates and shows where it came
     from; any other exception propagates.
 
@@ -520,8 +524,8 @@ def _align_dates_stripmap(obj, dates, alignment_spacing, xcorr, n_jobs, debug, h
       3. one task per date: the xcorr fit and the baselines (_align_finish_baseline).
     A date's results are those of align_rep and SAT_baseline (the same batches, their results in the same order). Each step runs
     under _captured: what a date printed and warned is returned in its order (step 1, its batches, step 3). With debug=True the
-    pass runs in the caller (as S1). A date that cannot be aligned (the xcorr's RuntimeError, steps 1 or 3) stops the call: the
-    pass raises the error of the first such date in the order of the dates, after the dates before it are aligned (the dates
+    pass runs in the caller (as S1). A date without an alignment by the xcorr keeps its geometry, with a WARNING (steps 1 or 3).
+    A RuntimeError of a step stops the call: the pass raises the error of the first such date in the order of the dates, after the dates before it are aligned (the dates
     after it are not continued), from an Exception holding the traceback text where it was raised; any other exception
     propagates. The pass carries the mission object (obj), which loky sends with cloudpickle: a mission subclass defined in a
     function or a notebook can be sent by value, the standard library's pickle cannot.
@@ -590,7 +594,7 @@ def _align_dates_stripmap(obj, dates, alignment_spacing, xcorr, n_jobs, debug, h
                 prm_rep, _, tasks, fit = step[0]
                 geometry[index] = (prm_rep, tasks, fit)
         del steps
-        # the dates after the first one that cannot be aligned do not change the error the call stops with
+        # the dates after the first one that failed do not change the error the call stops with
         geometry = {index: value for index, value in geometry.items() if not errors or index < min(errors)}
 
         # 2. the xcorr batches of all the dates in one flat list, each with its date; then those of the dates not settled
@@ -613,7 +617,7 @@ def _align_dates_stripmap(obj, dates, alignment_spacing, xcorr, n_jobs, debug, h
                 rest[index] = step[0]
         measure(rest)
 
-        # 3. the fit and the baselines of every date whose batches ran, before the first one that cannot be aligned
+        # 3. the fit and the baselines of every date whose batches ran, before the first one that failed
         fitted = [index for index in geometry if not errors or index < min(errors)]
         finished = joblib.Parallel(n_jobs=n_jobs, backend=backend)(
             joblib.delayed(_captured)(_align_finish_baseline, geometry[index][0], dates[index][2], batch_results[index],
@@ -623,7 +627,7 @@ def _align_dates_stripmap(obj, dates, alignment_spacing, xcorr, n_jobs, debug, h
             if collect(index, step):
                 outcomes[index] = step[0]
     if errors:
-        # the first date that cannot be aligned, in the order of the dates, stops the call; its cause shows where it was raised
+        # the first date that failed, in the order of the dates, stops the call; its cause shows where it was raised
         error, error_traceback = errors[min(errors)]
         raise error from Exception(error_traceback)
     return [outcomes[index] + (texts[index], caught[index]) for index in range(len(dates))]
@@ -702,8 +706,7 @@ def _stripmap_date_prepare(outdir, conversion_dir, prm_rep, prm_ref, pols, slc_b
         print(f'Chunk parallelization: n_jobs={n_jobs}')
 
     # Get transform dimensions directly from zarr (no xarray overhead)
-    from .utils_satellite import call_transform_dir
-    trans_root = zarr.open_group(zarr.storage.LocalStore(call_transform_dir(outdir)), mode='r')
+    trans_root = zarr.open_group(zarr.storage.LocalStore(os.path.join(outdir, 'transform')), mode='r')
     out_y = trans_root['y'][:]
     out_x = trans_root['x'][:]
     n_y, n_x = len(out_y), len(out_x)
@@ -918,8 +921,7 @@ def _stripmap_date_finalize(outdir, prm_rep, prm_ref, pols, prepared, epsg, scal
     spatial_ref = CRS.from_epsg(epsg).to_wkt()
 
     # Reload the coordinates for the groups (read directly from zarr, not xarray)
-    from .utils_satellite import call_transform_dir
-    trans_root = zarr.open_group(zarr.storage.LocalStore(call_transform_dir(outdir)), mode='r')
+    trans_root = zarr.open_group(zarr.storage.LocalStore(os.path.join(outdir, 'transform')), mode='r')
     out_y = trans_root['y'][:]
     out_x = trans_root['x'][:]
     del trans_root
@@ -1037,7 +1039,6 @@ class Stripmap_transform(Stripmap_align):
                   xcorr: tuple | int | None = (256, 256),
                   bbox: list | tuple | None = None,
                   overwrite: bool = True,
-                  append: bool = False,
                   n_jobs: int | None = None,
                   scheduler: str | None = None,
                   tmpdir: str | None = None,
@@ -1055,8 +1056,8 @@ class Stripmap_transform(Stripmap_align):
         dates): a scene whose reference misses the bbox (its footprint or its output grid) is skipped; a date (all its
         polarizations) with no valid output cell in the bbox (its radar data is NaN there) is removed, per date (Sentinel-1
         decides per burst); a scene with no date left is removed. Raises ValueError if the bbox overlaps no scene footprint
-        (an existing target is not touched), or if no scene is left. A repeat date too little overlapping the reference to
-        align (fewer xcorr patches than the fit needs) is not skipped: the call stops with a RuntimeError (see xcorr).
+        (an existing target is not touched), or if no scene is left. A repeat date that
+        the xcorr cannot align is stored at the position of its orbit, with a WARNING (see xcorr).
 
         Parameters
         ----------
@@ -1094,10 +1095,10 @@ class Stripmap_transform(Stripmap_align):
             Xcorr window (square patch) in pixels, as (height, width) or one int; the height sets the size.
             Default (256, 256). The grid covers the whole reference SLC file, every other window on each axis; each
             accepted patch is re-centred 3 times, and a patch whose re-centring stops early is skipped. The correction
-            is a constant shift (rank 1). When that area is too small for the window (fewer than 8 patches inside both
-            SLCs, or fewer than 8 accepted), the call stops with a RuntimeError naming the scene, the date and the counts:
-            use input files covering a larger area, a smaller xcorr window (xcorr=192 or xcorr=128), or leave this date
-            out. None disables the refinement: the geometry alone.
+            is a constant shift (rank 1). When fewer than 8 patches fit inside both SLCs, or fewer
+            than 8 are accepted, the date is stored at the position of its orbit, with a WARNING that names it:
+            its amplitude is good, check it before InSAR; the other dates are aligned. A smaller window (xcorr=192 or
+            xcorr=128) or input files covering a larger area can align it. None disables the refinement: the geometry alone.
         bbox : list | tuple | None, optional
             Bounding box [lon_min, lat_min, lon_max, lat_max] in WGS84 to crop
             output grid. Useful when input data was downloaded for a subregion.
@@ -1108,14 +1109,6 @@ class Stripmap_transform(Stripmap_align):
         overwrite : bool, optional
             Overwrite existing results. Default True: a completed target is removed and processed again, with a NOTE;
             overwrite=False keeps the completed target.
-        append : bool, optional
-            Append new scenes to existing results. Requires overwrite=True: the existing target is kept and extended
-            (the consolidated zarr.json is written again). Every scene, date and polarization of the call that
-            the target lacks is processed and added, the ones it holds are not processed again.
-            Only what has no folder in the target is added, and nothing stored is replaced or compared: ref, bbox, resolution,
-            epsg, DEM and the processing settings can differ between calls. What is added to a stored scene is on the grid of
-            this call, and the scene keeps its transform; without a valid output cell in this call it stays as it is, with a NOTE.
-            With overwrite=False an existing target is never modified and the call skips it, with or without append.
         n_jobs : int, optional
             Number of parallel workers of every internal step: the geocoding tiles, the alignment
             (SAT_llt2rat and xcorr) and the SLC chunks. None or -1 (default): all cores.
@@ -1138,7 +1131,6 @@ class Stripmap_transform(Stripmap_align):
         import os
         import shutil
         import warnings
-        from insardev_toolkit.utils_files import exists
 
         with warnings.catch_warnings():
             # zarr's 'Consolidated metadata is currently not part in the Zarr format 3 specification' (a ZarrUserWarning, zarr/api/
@@ -1155,6 +1147,8 @@ class Stripmap_transform(Stripmap_align):
             if epsg is not None and not isinstance(epsg, str) and epsg == 0:
                 raise ValueError("ERROR: epsg=0 (radar coordinates) is not supported, geocoding is always enabled. "
                                  "Use epsg='auto' (default) or an explicit EPSG code.")
+            from insardev_toolkit.utils_grid import check_epsg
+            check_epsg(epsg)
 
             # the bbox in its canonical frame, once (-180..180, or 0..360 across 180; any spelling, wrapped west > east too); the
             # error of no scene left names it as given
@@ -1200,13 +1194,14 @@ class Stripmap_transform(Stripmap_align):
                 refrep_dict = self.get_repref(ref=ref)
                 if bbox is not None:
                     # only the scenes whose footprint meets the bbox, as S1 bursts: the scan geometry of the reference record.
-                    # It is at one low height, and the image of higher terrain lies beyond it (FOOTPRINT_MARGIN)
+                    # It is at one low height, and the image of higher terrain lies beyond it (FOOTPRINT_MARGIN). A scene left
+                    # out is always named in a NOTE, as every scene and date skipped below
                     footprints = [self.get_record(refs[0][-1]).geometry.iloc[0] for refs, _ in refrep_dict.values()]
-                    refrep_dict = self._bbox_groups(refrep_dict, footprints, bbox, bbox_given, margin=FOOTPRINT_MARGIN, debug=debug)
+                    refrep_dict = self._bbox_groups(refrep_dict, footprints, bbox, bbox_given, margin=FOOTPRINT_MARGIN, debug=True)
                 refreps = [v for v in refrep_dict.values()]
 
                 assert not os.path.exists(target) or os.path.isdir(target)
-                # overwrite=False keeps an existing target as it is, with or without append: nothing is modified or processed
+                # overwrite=False keeps an existing target as it is: nothing is modified or processed
                 if os.path.exists(target) and not overwrite:
                     print(f'NOTE: target exists and overwrite=False: skipping, nothing is modified.')
                     return
@@ -1214,21 +1209,10 @@ class Stripmap_transform(Stripmap_align):
                 for scene_refs, scene_reps in refreps:
                     self._alignment_refs(scene_refs, scene_reps)
                 # an orbit that cannot be used raises before anything is removed or written
-                self._check_orbits(refreps, target, overwrite, append)
-                if overwrite and not append and os.path.exists(target):
+                self._check_orbits(refreps)
+                if os.path.exists(target):
                     print(f'NOTE: Removing all previous results (overwrite=True is the default now; overwrite=False keeps the target).')
                     shutil.rmtree(target)
-
-                metafile = os.path.join(target, 'zarr.json')
-                if os.path.exists(target):
-                    # append (overwrite=True) extends the existing target; an empty metadata file raises
-                    if not exists(metafile, again='run the processing'):
-                        print(f'NOTE: target processing is not completed. Continuing...')
-                # the records of every scene that the target lacks: all of them in a new target. An empty metadata file of a scene
-                # raises before any scene is processed. The metadata of the target lists its finished records until it is
-                # written again at the end
-                refreps = self._missing_records(refreps, target)
-                self._clean_other_groups(refreps, target)
 
                 def process_scene_sequential(scenes, target, debug=False):
                     """
@@ -1238,8 +1222,8 @@ class Stripmap_transform(Stripmap_align):
                     its own (loky_pool, n_jobs workers at most), its workers started for the pass and stopped at its end.
 
                     A scene whose output grid misses the bbox (NoOutputGridError) and a date with no valid output cell are
-                    skipped, each with a NOTE; a scene with no date left is removed. A repeat date too little overlapping the
-                    reference to align raises (its alignment task's RuntimeError): the call stops.
+                    skipped, each with a NOTE; a scene with no date left is removed. A repeat date that cannot be aligned to
+                    the reference keeps the position of its orbit, with a WARNING.
 
                     Returns
                     -------
@@ -1254,12 +1238,9 @@ class Stripmap_transform(Stripmap_align):
                     import pandas as pd
                     from insardev_toolkit.utils_pool import loky_pool
                     from .utils_satellite import NoOutputGridError
-                    scene_refs, scene_reps, missing = scenes
+                    scene_refs, scene_reps = scenes
                     sceneId = self.sceneId(scene_refs[0][-1])
-                    # a finished scene takes the records it lacks
-                    outdir = self._group_outdir(sceneId, missing, target)
-                    if outdir is None:
-                        return True  # Already done
+                    outdir = os.path.join(target, sceneId)
 
                     # Phase 1: Compute transform - cache PRMs
                     prm_cache = {}
@@ -1294,10 +1275,11 @@ class Stripmap_transform(Stripmap_align):
                                 native=self._native_geometry(prm_ref_main)
                             )
                         except NoOutputGridError:
-                            # the bbox misses the output grid: the scene is skipped, nothing of it is kept, and a finished one
-                            # stays as it is
+                            # the bbox misses the output grid: the scene is skipped, nothing of it is kept
                             print(f'NOTE: {sceneId} skipped: the bbox misses its output grid (no valid output cell).')
-                            return self._skip_group(outdir, missing)
+                            if os.path.isdir(outdir):
+                                shutil.rmtree(outdir)
+                            return False
 
                         # Pre-compute SC_height
                         sc_height_cache = {}
@@ -1320,9 +1302,6 @@ class Stripmap_transform(Stripmap_align):
                         # the group's defining item, its reference scene, its polarizations and its date, in all_dates order
                         infos = []
                         for group in all_dates:
-                            # a date is aligned on its co-pol, also when only its cross-pol is missing
-                            if not any(item in missing for item in group):
-                                continue
                             scene_item = group[0]
                             # the reference item of the group's defining polarization (the xcorr reads it on both dates)
                             is_reference = scene_item in scene_refs
@@ -1331,8 +1310,6 @@ class Stripmap_transform(Stripmap_align):
                             # the polarizations of the date: the SLC path and the record of each item
                             pols = []
                             for item in group:
-                                if item not in missing:
-                                    continue
                                 rec = self.get_record(item[-1])
                                 record_dict = {}
                                 record_reset = rec.reset_index()
@@ -1399,7 +1376,7 @@ class Stripmap_transform(Stripmap_align):
                                 joblib.delayed(_process_chunk_stripmap_worker)(a) for a in chunk_args)
                         del chunk_args
 
-                        # (date, its polarizations with their zarr groups, whether they hold a valid output cell) of every group
+                        # (date, the zarr groups of its polarizations, whether they hold a valid output cell) of every group
                         # written
                         written = []
                         for info in infos:
@@ -1410,7 +1387,7 @@ class Stripmap_transform(Stripmap_align):
                                 baseline=None if info['is_reference'] else info['baseline'],
                                 remove_topo_phase=remove_topo_phase, reference_height=reference_height,
                                 native_ref=self._native_geometry(prm_cache[info['scene_ref_name']]), debug=debug)
-                            written.append((info['date'], [(item['pol'], os.path.join(outdir, os.path.basename(item['scene_name'])))
+                            written.append((info['date'], [os.path.join(outdir, os.path.basename(item['scene_name']))
                                                            for item in info['pols']], has_valid))
                         del chunk_valid, infos
 
@@ -1422,7 +1399,7 @@ class Stripmap_transform(Stripmap_align):
                                 kept.append(date)
                                 continue
                             print(f'NOTE: {sceneId} {date} skipped: no valid output cell in the bbox (its radar data is NaN there).')
-                            for _, path in [p for d, paths, _ in written if d == date for p in paths]:
+                            for path in [p for d, paths, _ in written if d == date for p in paths]:
                                 shutil.rmtree(path)
                     finally:
                         # The radar-coordinate topo and the precise transform are temporary: only the dates above read them,
@@ -1433,17 +1410,18 @@ class Stripmap_transform(Stripmap_align):
 
                     # Cleanup and consolidate
                     del prm_cache
-                    # no date left (the reference included): the scene is removed, nothing of it is kept, and a finished one stays
-                    # as it is
+                    # no date left (the reference included): the scene is removed, nothing of it is kept
                     if not kept:
                         print(f'NOTE: {sceneId} skipped: no valid output cell in the bbox (its radar data is NaN there).')
-                        return self._skip_group(outdir, missing)
+                        if os.path.isdir(outdir):
+                            shutil.rmtree(outdir)
+                        return False
                     self.consolidate_metadata(outdir)
                     return True
 
                 n_scenes = len(refreps)
                 # the dates of the first scene: its date groups (the polarizations of a date are one group)
-                n_dates = len(self._date_groups(refreps[0][2], self.df))
+                n_dates = len(self._date_groups(refreps[0][1] + refreps[0][0], self.df))
 
                 # n_jobs of every internal step (tiles, alignment and xcorr, chunks); None or -1: all cores
                 if n_jobs is None or n_jobs == -1:

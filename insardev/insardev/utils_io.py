@@ -509,7 +509,9 @@ def save(*args, store, storage_options: dict[str, str] | None = None,
         One or two Batch/BatchComplex dicts to save. Each maps burst ID to Dataset.
         Two args = interleaved save (e.g., phase + correlation).
     store : str or zarr.storage.Store
-        Path to the store directory or a Zarr storage object.
+        Path to the store directory or a Zarr storage object: a folder or a cloud storage.
+        zarr.storage.MemoryStore is not intended for it and not supported: it belongs to the memory of one process, and the
+        dask workers are other processes.
     storage_options : dict[str, str], optional
         Storage options for cloud stores. Lazy data are written to s3:// and gs:// with the credentials of the environment: a
         key or a token among the options raises.
@@ -532,7 +534,8 @@ def save(*args, store, storage_options: dict[str, str] | None = None,
 
     A local store is written into a folder beside the old store and renamed over it when it is complete. The data may be
     read from the store they replace, and a failed or interrupted call leaves the old store as it was; both stores take
-    disk space meanwhile. An object store (s3://, gs://) and a Zarr storage object have no rename: the old store is
+    disk space meanwhile. A killed process (a restarted kernel) cannot remove its folder, '<store>.<id>.tmp': delete it by hand.
+    An object store (s3://, gs://) and a Zarr storage object have no rename: the old store is
     replaced at the start, so data read from it are lost and a failed call leaves an incomplete store.
     """
     return _save(*args, store=store, storage_options=storage_options, caption=caption, debug=debug,
@@ -769,8 +772,10 @@ def _write_store(*args, store, storage_options: dict[str, str] | None = None,
                 pbar.update(n)
             write(store_arr, count)
             del store_arr
-        # 2D chunks: batch by pairs, same pipeline as 1D per batch; a batch holds the sources that still have pairs there
-        batch_pairs = n_workers
+        # 2D chunks: batch by pairs, same pipeline as 1D per batch; a batch holds the sources that still have pairs there.
+        # A batch is made of whole chunks along the pairs: a chunk divided between batches is computed again in each of them
+        chunk_pairs = max((sources[i].chunksize[0] for i in idx_3d), default=1)
+        batch_pairs = -(-n_workers // chunk_pairs) * chunk_pairs
         pbar.total += (n_pairs + batch_pairs - 1) // batch_pairs
         for k in range(0, n_pairs, batch_pairs):
             idx = [i for i in idx_3d if sources[i].shape[0] > k]
@@ -835,7 +840,9 @@ def open(store: str, storage_options: dict[str, str] | None = None,
     Parameters
     ----------
     store : str | zarr.storage.Store
-        Path to the store (directory) or a Zarr storage object.
+        Path to the store (directory) or a Zarr storage object: a folder or a cloud storage.
+        zarr.storage.MemoryStore is not intended for it and not supported: it belongs to the memory of one process, and the
+        dask workers are other processes.
     storage_options : dict[str, str], optional
         Storage options for the store.
     caption : str, optional

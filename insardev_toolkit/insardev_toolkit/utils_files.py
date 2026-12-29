@@ -79,8 +79,9 @@ def _remove_stale(folder):
         pid = writer(name)
         if pid is not None and not psutil.pid_exists(pid):
             path = os.path.join(folder, name)
-            # another process may remove it at the same time
-            with contextlib.suppress(FileNotFoundError):
+            # another process may remove it at the same time; one that this user may not remove (another user's file in a
+            # shared folder) stays, and the write goes on
+            with contextlib.suppress(FileNotFoundError, PermissionError):
                 if time.time() - os.path.getmtime(path) > 3600:
                     os.remove(path)
 

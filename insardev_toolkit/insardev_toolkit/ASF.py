@@ -455,14 +455,13 @@ def _s1raw_aoi(geometry, km=S1RAW_AOI_KM):
         if part.is_empty:
             continue
         centre = part.centroid
-        crs = pyproj.CRS.from_proj4(f'+proj=aeqd +lat_0={centre.y} +lon_0={centre.x} +datum=WGS84 +units=m')
-        forward = pyproj.Transformer.from_crs('EPSG:4326', crs, always_xy=True).transform
-        inverse = pyproj.Transformer.from_crs(crs, 'EPSG:4326', always_xy=True).transform
-        plane = transform(forward, shapely.segmentize(part, 0.1)).buffer(radius, quad_segs=quad_segs)
+        # the bare projection of the part: making a pyproj.Transformer takes milliseconds, too long for thousands of parts
+        local = pyproj.Proj(f'+proj=aeqd +lat_0={centre.y} +lon_0={centre.x} +datum=WGS84 +units=m')
+        plane = transform(local, shapely.segmentize(shapely.force_2d(part), 0.1)).buffer(radius, quad_segs=quad_segs)
         plane = shapely.segmentize(plane, 5000.0)
 
-        def back(x, y, z=None, around=centre.x):
-            lon, lat = inverse(x, y)
+        def back(x, y, z=None, around=centre.x, local=local):
+            lon, lat = local(x, y, inverse=True)
             return unwrap_lon(lon, around), lat
         widened.append(transform(back, plane))
     widened = shapely.union_all(widened)
@@ -2139,7 +2138,8 @@ class ASF(progressbar_joblib):
         attempts of its reads (an origin's 404 included) or on a format error of its files is not stored and raises
         nothing: 'WARNING: <fileID> is not stored: <error>.', the others stored, then one line 'WARNING: <k> of <m>
         products (granules) are not stored: <fileIDs>. The next download fetches them.', and its own folder removed when
-        it holds nothing (ASF._download_alos1, ASF._download_alos2). The input checks raise before any download.
+        it holds nothing (ASF._download_alos1, ASF._download_alos2). NISAR granules are all tried too, but a call with
+        failed ones ends with one error that names them (ASF._nisar_each). The input checks raise before any download.
 
         Sentinel-1 bursts of subswaths IW1 and IW3 also get the annotation of the IW2 product of the scene, from the
         burst manifest, in the burst folder as annotation/<name>.xml, where <name> is the burst name with the subswath
@@ -4430,6 +4430,47 @@ class ASF(progressbar_joblib):
             out[path] = np.bytes_(text.encode())
         return out
 
+    @staticmethod
+    def _nisar_each(granules, download):
+        """
+        Download the NISAR granules of a call one after another: every one is tried, whatever happened to the others.
+
+        A granule that fails prints 'WARNING: <granule> is not stored: <error>.' and the next one is downloaded. After
+        the last one a RuntimeError names every granule that failed and its error; the files of the others are stored,
+        so the same call then downloads only the missing ones. The error of a call for one granule is raised as it is.
+
+        Parameters
+        ----------
+        granules : list of str
+            The granule IDs.
+        download : callable
+            download(granule) stores the files of one granule and returns their names (list of str).
+
+        Returns
+        -------
+        list of str
+            The names of the stored files, in the order of the granules.
+
+        Examples
+        --------
+        >>> ASF._nisar_each(['A', 'B'], lambda granule: [f'{granule}_HH.h5'])
+        ['A_HH.h5', 'B_HH.h5']
+        """
+        if len(granules) == 1:
+            return list(download(granules[0]))
+        files, failed = [], []
+        for granule in granules:
+            try:
+                files.extend(download(granule))
+            except Exception as e:
+                # only the text is kept: the exception holds the frames of the download with their buffers
+                failed.append(f'{granule}: {_redact(str(e)) or type(e).__name__}')
+                print(f'WARNING: {granule} is not stored: {failed[-1][len(granule) + 2:]}.')
+        if failed:
+            raise RuntimeError(f'ERROR: {len(failed)} of {len(granules)} NISAR granules are not stored. {"; ".join(failed)}. '
+                               f'The others are stored: the same call downloads only the missing ones.')
+        return files
+
     def _download_nisar(self, basedir, granules, polarizations, frequency, bbox, session,
                          n_jobs, joblib_backend, skip_exist, retries, timeout_second, min_rate, min_rate_window, debug,
                          origin=None, store=None, compress=False):
@@ -4859,10 +4900,8 @@ class ASF(progressbar_joblib):
 
         # Process granules one after another (n_jobs and debug do not change it): each read of a granule has its own
         # attempts, so a granule is not retried as a whole
-        all_downloaded = []
-        for granule in granules:
-            files = download_nisar_granule(granule, basedir, polarizations, skip_exist, debug)
-            all_downloaded.extend(files)
+        all_downloaded = ASF._nisar_each(granules, lambda granule: download_nisar_granule(granule, basedir, polarizations,
+                                                                                          skip_exist, debug))
 
         if all_downloaded:
             return pd.DataFrame({'file': all_downloaded})
@@ -5096,16 +5135,20 @@ class ASF(progressbar_joblib):
         from .HTTP import download_jobs
         jobs = None if n_jobs == 1 or debug else download_jobs(n_jobs)
 
-        all_downloaded = []
-
-        for gid in granule_ids:
+        def download_granule(gid):
+            """The product files of one granule, stored one polarization after another; their names."""
+            downloaded = []
 
             # 1. The metadata of this granule through a file object over it: its 64 MiB head, then pages on demand
             if debug:
                 print(f"Fetching metadata for {gid}...")
-            read_ranges, read_block, read_single = cache_reader(proxy, gid, lambda: remote.size, min_rate, min_rate_window,
+            # the readers take the size of the file from a list, not from the file object, which holds them: a cycle would keep the
+            # head and the connections of every granule in memory
+            size = []
+            read_ranges, read_block, read_single = cache_reader(proxy, gid, lambda: size[0], min_rate, min_rate_window,
                                                                 retries, timeout_second, plain, store, compress, jobs)
             remote = _NisarRemoteFile(read_ranges)
+            size.append(remote.size)
             if debug:
                 print(f"  Metadata head: {remote.bytes_read/(1024**2):.1f}MB")
 
@@ -5258,11 +5301,11 @@ class ASF(progressbar_joblib):
                     if store is not None:
                         # the metadata values, read as the product writer reads them on its exit (the same requests)
                         self._read_nisar_metadata_direct(pol, remote)
-                all_downloaded.append(out_name)
+                downloaded.append(out_name)
 
-            # the granule's metadata file object is released after all pols
-            del remote
+            return downloaded
 
+        all_downloaded = ASF._nisar_each(granule_ids, download_granule)
         if all_downloaded:
             return pd.DataFrame({'file': all_downloaded})
         return None
@@ -6137,7 +6180,7 @@ class ASF(progressbar_joblib):
             to _ALOS2_LINE_BLOCK lines and clipped to the frame, so a PRF change inside the frame moves no line; the
             other polarizations take the same lines, and so does a resumed download: the lines of an image of the
             product already stored (utils_alos2_ceos.crop_lines). A product it does not reach gets a WARNING and
-            nothing is stored (no folder is created). An L1.1 polarization added to a stored one takes the stored lines
+            nothing is stored (no folder is created). A polarization added to a stored one takes the stored lines
             when they hold the window, the zone check reading its prefixes from the stored file; else a ValueError names
             both line ranges (reported as above). A product whose image holds less than _MIN_CROP_PIXELS (512)
             lines or range samples of the bbox (utils_envisat.bbox_extent of the bbox clipped to the image, at the
@@ -6197,6 +6240,7 @@ class ASF(progressbar_joblib):
         >>> asf._download_alos1('data', ['ALPSRP131296360-L1.1'], None, None, None, True, 30, 3, '100KB', 60, False)
         >>> asf._download_alos1('data', ['ALPSRP055006360-L1.0'], ['HH'], (-72.27, -40.595, -72.03, -40.405), None, True, 30, 3, '100KB', 60, False)
         """
+        import math
         import os
         import re
         import zipfile
@@ -6208,7 +6252,7 @@ class ASF(progressbar_joblib):
         from itertools import chain
         from .utils_alos2_orbit import (led_orbit, led_sampling_rate, led_attitude, raw_doppler, raw_margin, raw_window,
                                         _record, _field, ALOS1_FRAME_END_SLACK)
-        from .utils_alos2_ceos import image_info, write_crop, select_lines, DESCRIPTOR, PREFIX_ALOS1
+        from .utils_alos2_ceos import image_info, line_seconds, write_crop, select_lines, DESCRIPTOR, PREFIX_ALOS1
         from .utils_grid import get_utm_epsg, transform_region, normalize_bbox, unwrap_lon
         from .utils_envisat import bbox_extent
 
@@ -6324,6 +6368,12 @@ class ASF(progressbar_joblib):
             # the lines of an image of the product already stored (and not written again)
             stored = None if store is not None else ASF._stored_lines(
                 [ASF._alos1_path(basedir, info, q) for q in available if q not in todo], image['lines'], record_length)
+
+            def stored_prefix(line):
+                # the 412-byte prefix of a line of the stored image, from its file
+                with open(stored[0], 'rb') as f:
+                    f.seek(DESCRIPTOR + (line - stored[1]) * record_length)
+                    return f.read(PREFIX_ALOS1)
             # a cropped L1.1 image of a compressed first polarization that is read: its window's records and the
             # prefixes of the zone check come from one decompression (below, in the loop)
             one_pass = False
@@ -6398,9 +6448,7 @@ class ASF(progressbar_joblib):
                     whose image is read (one_pass), only the prefixes the records of the first window do not give. A line
                     of a stored image of the product is read from its file."""
                     if stored is not None and stored[1] <= line < stored[2]:
-                        with open(stored[0], 'rb') as f:
-                            f.seek(DESCRIPTOR + (line - stored[1]) * record_length)
-                            return f.read(PREFIX_ALOS1)
+                        return stored_prefix(line)
                     first = DESCRIPTOR + line * record_length
                     offset, member = member_data(pols[0])
                     if member.compress_type == zipfile.ZIP_STORED:
@@ -6448,10 +6496,16 @@ class ASF(progressbar_joblib):
             else:
                 window = (0, image['lines'])
             if todo and stored is not None:
-                # a polarization added to a stored one takes its lines; those of a raw crop (window None) follow from
-                # them alone (the line tags of a PLR frame's VH and VV lie half a line period from HH and HV: their own
-                # selection can move the window by one block)
-                window = stored[1:] if window is None else ASF._added_window(window, stored)
+                # a polarization added to a stored one takes its lines
+                if window is None:
+                    # a raw crop: the lines of the time span, counted at the line rate from the time tags of the first and
+                    # last stored lines. A span reaches up to one line period past the lines selected for it, and half a
+                    # period more in the other channels of a PLR frame: two periods past the stored lines need no other line
+                    first, last = line_seconds(stored_prefix(stored[1]) + stored_prefix(stored[2] - 1), PREFIX_ALOS1,
+                                               image['date'])
+                    window = (max(0, stored[1] - math.ceil((first - span[0]) * rate) + 2),
+                              min(image['lines'], stored[2] + math.ceil((span[1] - last) * rate) - 2))
+                window = ASF._added_window(window, stored)
             # (one_pass: the window is printed after the zone check, in the loop)
             if debug and window is not None and not one_pass:
                 print(f"{fileID}: lines {window[0]}..{window[1]} of {image['lines']}, {record_length} bytes each")

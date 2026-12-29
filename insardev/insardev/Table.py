@@ -424,8 +424,11 @@ class Table:
             cols.update(seasonal_amplitude=np.abs(sea).astype(np.float32), seasonal_phase=phase)
         if dates is not None:
             own = planes['level'] < 2 if 'level' in planes else np.ones(n, bool)
+            # the series first: its working copy of the picks is freed before the full table of dates is allocated
+            series = Table._series(picks, {name: plane[own] for name, plane in planes.items()}, frame)
             values = np.full((len(dates), n), np.nan, np.float32)
-            values[:, own] = Table._series(picks, {name: plane[own] for name, plane in planes.items()}, frame)
+            values[:, own] = series
+            del series
             if 'rmse' in cols:
                 cols['rmse'] = Table._rmse(values, frame)
             cols.update({name: values[d] for d, name in enumerate(dates)})

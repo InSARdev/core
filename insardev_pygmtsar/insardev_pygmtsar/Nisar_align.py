@@ -229,22 +229,18 @@ def _xcorr_cache(shape: tuple, chunks: tuple, itemsize: int, patch_size: int, ba
     return nbytes, nslots
 
 
-def _xcorr_area_error(scene: str, start, patch_size: int, found: str) -> RuntimeError:
+def _xcorr_area_warning(scene: str, start, patch_size: int, found: str) -> str:
     """
-    The error of a repeat date whose SLC area is too small for the xcorr window: fewer patches inside both SLCs, or fewer
-    accepted patches, than the fit needs. The date cannot be aligned, so the call stops with it (no date is dropped).
-
-    It names the scene, its date and the counts found, and what the user can change: input files covering a larger area
-    (the patches cover the whole reference SLC file, and their positions need no DEM heights), a smaller xcorr window
-    (xcorr=192 or xcorr=128, those below the current one), or leaving this date out. When no smaller window is offered
-    it names the smallest one.
+    The WARNING of a repeat date that the correlation with the reference date cannot align: too few patches inside both SLCs, or
+    too few accepted ones (unrelated patches stay below the least response). The date is processed at the position of its orbit (as with xcorr=None): its
+    amplitude is good, its phase has to be checked. No date is dropped, and the other dates are aligned.
 
     Parameters
     ----------
     scene : str
         The repeat scene.
     start : str or datetime-like
-        The repeat scene's startTime (its record's); the error names its date.
+        The repeat scene's startTime (its record's); the text names its date.
     patch_size : int
         Edge length of the square xcorr window in pixels.
     found : str
@@ -252,24 +248,19 @@ def _xcorr_area_error(scene: str, start, patch_size: int, found: str) -> Runtime
 
     Returns
     -------
-    RuntimeError
-        The error, not raised.
+    str
+        One line.
 
     Examples
     --------
-    >>> _xcorr_area_error('ER2_399_2781_IS2_20020121_VV', '2002-01-21 18:36:05', 256, '7 of the 96 patches inside both SLCs are accepted (response > 0.2)')
+    >>> print(_xcorr_area_warning('ER2_399_2781_IS2_20020121_VV', '2002-01-21 18:36:05', 256, '7 of the 96 patches inside both SLCs are accepted (response > 0.2)'))
     """
     import pandas as pd
     from .utils_satellite import XCORR_MIN_PATCHES
     date = pd.Timestamp(start).strftime('%Y-%m-%d')
-    windows = (192, 128)
-    smaller = ' or '.join(f'xcorr={size}' for size in windows if size < patch_size)
-    options = (f'Use input files covering a larger area, a smaller xcorr window ({smaller}), or leave this date out'
-               if smaller else
-               f'Use input files covering a larger area, or leave this date out: xcorr={min(windows)} is the smallest '
-               f'window offered')
-    return RuntimeError(f'ERROR: {scene} ({date}) cannot be aligned with the xcorr window {patch_size}x{patch_size}: {found}, '
-                        f'at least {XCORR_MIN_PATCHES} are needed. {options}.')
+    return (f'WARNING: {scene} ({date}): not aligned by the correlation with the reference date (window {patch_size}x{patch_size}): '
+            f'{found}, at least {XCORR_MIN_PATCHES} are needed. The date is stored at the position of its orbit: use it for the '
+            f'amplitude, and check it before InSAR.')
 
 
 def _xcorr_rest(batch_results: list, fit: dict | None, debug: bool = False) -> list:
@@ -315,12 +306,14 @@ def _xcorr_rest(batch_results: list, fit: dict | None, debug: bool = False) -> l
     return [] if settled else fit['rest']
 
 
-def _xcorr_fit(batch_results: list, fit: dict, debug: bool = False) -> dict:
+def _xcorr_fit(batch_results: list, fit: dict, debug: bool = False) -> dict | None:
     """
     The xcorr correction of a repeat date from the results of its batches (the tasks of _xcorr_tasks, NISAR or stripmap).
 
     The accepted patches of the batches, in batch order, are fitted by utils_satellite.xcorr_fitoffset over the reference file's
-    extent. Fewer accepted patches than the fit needs raise the RuntimeError of _xcorr_area_error (the call stops).
+    extent. Fewer accepted patches than the fit needs give None with the WARNING of
+    _xcorr_area_warning: the date keeps its geometry. Patches that disagree, a standard error of the fit above
+    utils_satellite.XCORR_STDERR_WARNING, print a WARNING with the date; the alignment goes on with the fit.
 
     Parameters
     ----------
@@ -334,16 +327,18 @@ def _xcorr_fit(batch_results: list, fit: dict, debug: bool = False) -> dict:
 
     Returns
     -------
-    dict
+    dict or None
         The correction of the geometry offsets: ashift, stretch_a, a_stretch_a, rshift, stretch_r, a_stretch_r
-        (the stretches are 0 with rank 1).
+        (the stretches are 0 with rank 1), and stderr and patches of the fit (xcorr_fitoffset). None without
+        an alignment.
 
     Examples
     --------
     >>> _xcorr_fit(batch_results, dict(scene='AL2_129_4450_F4_20150516_HH', start='2015-05-16 03:26:38', patch_size=256,
     ...                                nx=5670, ny=16896, rank=1, n_patches=363, min_response=0.2))
     """
-    from .utils_satellite import xcorr_fitoffset, XCORR_MIN_PATCHES
+    import pandas as pd
+    from .utils_satellite import xcorr_fitoffset, XCORR_MIN_PATCHES, XCORR_STDERR_WARNING
 
     results = [r for batch, _ in batch_results for r in batch]
     stops = {k: sum(s[k] for _, s in batch_results) for k in ('gate', 'shift')}
@@ -355,13 +350,18 @@ def _xcorr_fit(batch_results: list, fit: dict, debug: bool = False) -> dict:
     # Use shared fitoffset function with full radar extent for normalization
     corrections = xcorr_fitoffset(results, nx=fit['nx'], ny=fit['ny'], rank=fit['rank'], debug=debug)
 
-    # a date that cannot be aligned stops the call (the transform too): the error names the scene, its date, the counts
-    if corrections is None and len(results) < XCORR_MIN_PATCHES:
-        raise _xcorr_area_error(fit['scene'], fit['start'], fit['patch_size'],
-                                f'{len(results)} of the {fit["n_patches"]} patches inside both SLCs are accepted '
-                                f'(response > {min_response})')
+    # a date without an alignment keeps its geometry: the warning names the scene, its date, the counts
     if corrections is None:
-        raise RuntimeError("Xcorr fitoffset failed - insufficient valid patches. Scene alignment cannot continue.")
+        if len(results) < XCORR_MIN_PATCHES:
+            found = f'{len(results)} of the {fit["n_patches"]} patches inside both SLCs are accepted (response > {min_response})'
+        else:
+            found = f'the offsets of the {len(results)} accepted patches (response > {min_response}) could not be fitted, not enough of them are valid'
+        print(_xcorr_area_warning(fit['scene'], fit['start'], fit['patch_size'], found))
+        return None
+    if corrections['stderr'] > XCORR_STDERR_WARNING:
+        print(f"WARNING: {fit['scene']} ({pd.Timestamp(fit['start']).strftime('%Y-%m-%d')}): the {corrections['patches']} accepted "
+              f"patches of the xcorr window {fit['patch_size']}x{fit['patch_size']} disagree, the alignment has a standard error of "
+              f"{corrections['stderr']:.2f} pixels. Check the coherence of this date, or leave it out.")
 
     if debug:
         print(f"Xcorr fitoffset result:")
@@ -400,9 +400,8 @@ def _align_finish(prm_rep: "PRM", prm_ref: "PRM", batch_results: list, fit: dict
     """
     import math
 
-    if fit is not None:
-        xcorr_corrections = _xcorr_fit(batch_results, fit, debug=debug)
-
+    xcorr_corrections = None if fit is None else _xcorr_fit(batch_results, fit, debug=debug)
+    if xcorr_corrections is not None:
         # Get geometry from prm_rep
         geom_ashift = prm_rep.get('ashift') + prm_rep.get('sub_int_a')
         geom_rshift = prm_rep.get('rshift') + prm_rep.get('sub_int_r')
@@ -567,9 +566,8 @@ class Nisar_align(Nisar_slc):
             frame on both axes) and a constant shift on a crop; on a crop every 4th patch on each axis is measured
             first, and the others only when these do not settle the shift.
             When the SLC area is too small for the window (fewer than 8 patches inside both SLCs, or fewer than 8
-            accepted), a RuntimeError names the scene, its date and the counts, and asks for input files covering a
-            larger area, a smaller xcorr window (xcorr=192 or xcorr=128), or this date left out; Nisar.transform stops
-            with it.
+            accepted), the date keeps the position of its orbit, with a WARNING that names it: its amplitude is good, check
+            it before InSAR. A smaller window (xcorr=192 or xcorr=128) or input files covering a larger area can align it.
             None disables the refinement: the geometry alone is not accurate for NISAR.
         n_jobs : int or None, optional
             Number of parallel workers of the geometry offsets (SAT_llt2rat) and the xcorr.
@@ -836,12 +834,13 @@ class Nisar_align(Nisar_slc):
             print(f"Valid patches: {len(patches)}")
 
         from .utils_satellite import XCORR_MIN_PATCHES
-        # a date that cannot be aligned stops the call (the transform too): the error names the scene, its date, the counts
+        # a date without an alignment keeps its geometry: the warning names the scene, its date, the counts
         start = self.get_record(scene_rep).startTime.iloc[0]
         if len(patches) < XCORR_MIN_PATCHES:
-            raise _xcorr_area_error(scene_rep, start, patch_size,
-                                    f'{len(patches)} of the {n_rows}x{n_cols} grid patches fit inside both SLCs '
-                                    f'({ny1}x{nx1} and {ny2}x{nx2})')
+            print(_xcorr_area_warning(scene_rep, start, patch_size,
+                                      f'{len(patches)} of the {n_rows}x{n_cols} grid patches fit inside both SLCs '
+                                      f'({ny1}x{nx1} and {ny2}x{nx2})'))
+            return [], None
 
         # The repeat's Doppler centroid at every repeat patch centre (the re-centring), one read of its LUT
         fdc = nisar_doppler_centroid(h5_path2, self.frequency, np.array([p['cy2'] - 0.5 for p in patches]),

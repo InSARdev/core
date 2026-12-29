@@ -107,7 +107,10 @@ def alos2_image(img_path: str) -> dict:
                              f'download it again')
         prefix_length = int(text)
         head += f.read(prefix_length)
-    info = image_info(head, prefix_length)
+    try:
+        info = image_info(head, prefix_length)
+    except ValueError as e:
+        raise ValueError(f'{img_path}: {e}') from None
     info['prefix'] = prefix_length
     size = os.path.getsize(img_path)
     lines, record_length = info['lines'], info['record_length']

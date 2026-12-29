@@ -8,18 +8,15 @@ import numpy as np
 import xarray as xr
 from scipy import sparse
 from scipy.linalg import eigh
-from scipy.sparse.linalg import lsqr
+from scipy.sparse.linalg import spsolve
 from scipy.sparse.csgraph import connected_components
 from .utils_circular import wrap_phase
 from .utils_dask import join_blocks
 
 MIN_OVERLAP_PIXELS = 50
-MIN_ROW_PIXELS = 10
-MIN_VALID_ROWS = 5
 MIN_INLIER_SAMPLES = 10
 MAD_OUTLIER_THRESHOLD = 2.5
-MIN_RAMP_WIDTH = 100  # m, the x range of the row centres a ramp of real phase needs
-MIN_RAMP_SHARE = 0.25  # of the burst width: the x extent at a given y a ramp of wrapped phase needs
+MIN_RAMP_SHARE = 0.25  # of the burst width: the x extent at a given y a ramp needs
 RAMP_CELLS = 64  # cells per axis of the ramp search
 OUTPUT_PRECISION = 3
 RAMP_PRECISION = 9
@@ -165,6 +162,8 @@ def nearest_cycles(first, second, diffs, weights, groups):
     weights : positive weight of each overlap
     groups : index arrays of the bursts joined by overlaps, one per connected component
 
+    Examples
+    --------
     >>> nearest_cycles([0, 1, 0], [1, 2, 2], [1.2, 1.2, 2.4 - 2 * np.pi], [2, 2, 1], [np.arange(3)])
     array([1.2, 1.2, 2.4])
     """
@@ -190,6 +189,9 @@ def solve_network(first, second, diffs, weights, n_bursts, circular):
     """Burst values x from the overlap differences x[second] - x[first] = diffs: one weighted least-squares solve, one anchor
     row (first burst = 0, weight 100 * sum of the weights) per connected component. Wrapped differences (circular) get their
     cycles from nearest_cycles() first.
+
+    The normal equations are solved directly: an iterative solver stops while the misfit of every single overlap is small, and
+    these misfits add up along a chain of bursts.
 
     Returns (x, groups): the value of every burst (float64, n_bursts) and the connected components of the overlap graph, a list
     of burst index arrays (a burst without an overlap is a group of its own, value 0). Each group is anchored on its own, so the
@@ -218,8 +220,8 @@ def solve_network(first, second, diffs, weights, n_bursts, circular):
     total = np.sum(weights)
     sqrt_W = np.sqrt(np.concatenate([weights, np.full(n_comp, total * 100 if total > 0 else 1e6)]))
     b = np.concatenate([diffs, np.zeros(n_comp)])
-    result = lsqr(sparse.diags(sqrt_W) @ sparse.vstack([A, anchors]).tocsr(), sqrt_W * b)
-    return result[0], groups
+    M = (sparse.diags(sqrt_W) @ sparse.vstack([A, anchors])).tocsc()
+    return spsolve((M.T @ M).tocsc(), M.T @ (sqrt_W * b)), groups
 
 
 def solve_offsets(rows, n_bursts):
@@ -274,8 +276,8 @@ def overlap_residual(diff, circular: bool):
     """One burst overlap's term of residuals(): (|median phase difference|, valid pixel count, median).
 
     `diff` is the overlap's phase difference, burst 2 minus burst 1; `circular` takes the median around the
-    circular mean, see _centred(). None when no pixel is valid. align() takes the same term from the overlaps its solve
-    already holds, so its 'residual' is this measure without a second pass over the grids.
+    circular mean, see _centred(). None when no pixel is valid. align() takes the same term after its solve, from the
+    blocks the solve has read, so its 'residual' is this measure and no block is read twice.
     """
     valid = np.asarray(diff).ravel()
     valid = valid[np.isfinite(valid)]
@@ -367,30 +369,31 @@ def _centred(diff, circular):
     return centre, about
 
 
-def overlap_ramp(diff, y_coords, x_coords, burst_width):
-    """The x slope (rad/m) of a wrapped overlap difference: a plane in y and x, so that a change along y in a tilted overlap is
-    not read as an x slope.
+def overlap_ramp(diff, y_coords, x_coords, burst_width, circular):
+    """The x slope (rad/m) of an overlap difference: a least-squares plane in y and x, so that a change along y in a tilted overlap
+    is not read as an x slope.
 
-    The plane may hold several cycles, where no single centre exists: the start is the peak of the 2-D spectrum of the unit
-    phasors, summed in up to RAMP_CELLS cells per axis and padded twofold, so it is within a quarter of a cycle over the overlap
-    in each axis. The rest of the ramp then fits in one cycle: it is fitted by least squares on the differences wrapped around
+    A plane of wrapped phase may hold several cycles, where no single centre exists: the start is the peak of the 2-D spectrum of
+    the unit phasors, summed in up to RAMP_CELLS cells per axis and padded twofold, so it is within a quarter of a cycle over the
+    overlap in each axis. The rest of the ramp then fits in one cycle: it is fitted by least squares on the differences wrapped around
     their circular mean, repeated because the wrapped tails of the noise take a part of each step.
 
     Parameters
     ----------
-    diff : wrapped phase difference (y, x), NaN where not valid
+    diff : phase difference (y, x), NaN where not valid
     y_coords, x_coords : regular coordinates of its rows and columns, m
     burst_width : x extent of the narrower of the two bursts, m
+    circular : the phase is wrapped
 
     Returns
     -------
     float or None
         None when the overlap is narrower in x at a given y than MIN_RAMP_SHARE of the burst width: in a thin tilted strip, as
         between the bursts of one path, x and y are nearly one coordinate, and its slope would be extrapolated over the burst.
-        None also when the spectral peak is not above trend2d's noise level for the searched ramps.
+        None also when the spectral peak of wrapped phase is not above trend2d's noise level for the searched ramps.
 
     >>> x = 100.0 * np.arange(80); y = 100.0 * np.arange(60)
-    >>> round(overlap_ramp(wrap_phase(2e-3 * x + 1e-3 * y[:, None]), y, x, 20e3), 6)
+    >>> round(overlap_ramp(wrap_phase(2e-3 * x + 1e-3 * y[:, None]), y, x, 20e3, True), 6)
     0.002
     """
     from . import utils_detrend
@@ -403,19 +406,21 @@ def overlap_ramp(diff, y_coords, x_coords, burst_width):
     if syy == 0 or 12 * (sxx - sxy * sxy / syy) / n < (MIN_RAMP_SHARE * burst_width)**2:
         return None
 
-    cells = [min(RAMP_CELLS, s) for s in diff.shape]
-    cell = (iy * cells[0] // diff.shape[0]) * cells[1] + ix * cells[1] // diff.shape[1]
-    grid = (np.bincount(cell, np.cos(phase), cells[0] * cells[1])
-            + 1j * np.bincount(cell, np.sin(phase), cells[0] * cells[1])).reshape(cells)
-    spectrum = np.abs(np.fft.fft2(grid, [2 * c for c in cells]))
-    peak = np.unravel_index(np.argmax(spectrum), spectrum.shape)
-    if not spectrum[peak] / n > utils_detrend.trend2d_noise_level(RAMP_CELLS, 2, n):
-        return None
-    slope_y, slope_x = (2 * np.pi * np.fft.fftfreq(2 * c)[k] * c / s / ((v[-1] - v[0]) / (s - 1))
-                        for c, k, s, v in zip(cells, peak, diff.shape, (y_coords, x_coords)))
+    slope_y = slope_x = 0.0
+    if circular:
+        cells = [min(RAMP_CELLS, s) for s in diff.shape]
+        cell = (iy * cells[0] // diff.shape[0]) * cells[1] + ix * cells[1] // diff.shape[1]
+        grid = (np.bincount(cell, np.cos(phase), cells[0] * cells[1])
+                + 1j * np.bincount(cell, np.sin(phase), cells[0] * cells[1])).reshape(cells)
+        spectrum = np.abs(np.fft.fft2(grid, [2 * c for c in cells]))
+        peak = np.unravel_index(np.argmax(spectrum), spectrum.shape)
+        if not spectrum[peak] / n > utils_detrend.trend2d_noise_level(RAMP_CELLS, 2, n):
+            return None
+        slope_y, slope_x = (2 * np.pi * np.fft.fftfreq(2 * c)[k] * c / s / ((v[-1] - v[0]) / (s - 1))
+                            for c, k, s, v in zip(cells, peak, diff.shape, (y_coords, x_coords)))
 
     for _ in range(20):
-        rest = _centred(wrap_phase(phase - slope_y * y - slope_x * x), True)[1]
+        rest = _centred(_maybe_wrap(phase - slope_y * y - slope_x * x, circular), circular)[1]
         ry, rx = y @ rest, x @ rest
         det = syy * sxx - sxy * sxy
         step_y, step_x = (sxx * ry - sxy * rx) / det, (syy * rx - sxy * ry) / det
@@ -428,9 +433,8 @@ def overlap_ramp(diff, y_coords, x_coords, burst_width):
 def row_offset(diff_np, y_coords, x_coords, degree, method, circular, burst_width):
     """Offset (and ramp for degree 1) of one overlap from its phase difference diff_np (y by x) and the coordinates of its rows
     and columns: row means around the centre of the overlap (_centred) with outlier rejection, their median or mean weighted by the
-    valid pixels. The ramp is overlap_ramp() for wrapped phase and the slope of the row means for real phase, whose rows need
-    MIN_ROW_PIXELS and the overlap MIN_VALID_ROWS of them. burst_width is the x extent of the narrower burst. Returns (offset, ramp,
-    x centroid, valid pixel count), or None for a too small overlap."""
+    valid pixels. The ramp is overlap_ramp(); burst_width is the x extent of the narrower burst. Returns (offset, ramp, x centroid,
+    valid pixel count), or None for a too small overlap."""
     if np.count_nonzero(np.isfinite(diff_np)) < MIN_OVERLAP_PIXELS:
         return None
 
@@ -438,7 +442,6 @@ def row_offset(diff_np, y_coords, x_coords, degree, method, circular, burst_widt
         return None
 
     centre, about = _centred(diff_np, circular)
-    row_ramp = degree == 1 and not circular
 
     # Row-wise processing
     row_phases = []
@@ -449,13 +452,10 @@ def row_offset(diff_np, y_coords, x_coords, degree, method, circular, burst_widt
         row = about[y_idx, :]
         valid_mask = np.isfinite(row)
         n_valid = np.sum(valid_mask)
-        if n_valid >= (MIN_ROW_PIXELS if row_ramp else 1):
+        if n_valid:
             row_phases.append(np.mean(row[valid_mask]))
             row_x_centroids.append(np.mean(x_coords[valid_mask]))
             row_weights.append(n_valid)
-
-    if row_ramp and len(row_phases) < MIN_VALID_ROWS:
-        return None
 
     a = np.array(row_phases)
     x_row = np.array(row_x_centroids)
@@ -485,18 +485,7 @@ def row_offset(diff_np, y_coords, x_coords, degree, method, circular, burst_widt
         offset = np.average(a, weights=weights)
 
     # Compute ramp if degree=1
-    ramp_val = None
-    if degree == 1 and circular:
-        ramp_val = overlap_ramp(diff_np, y_coords, x_coords, burst_width)
-    elif row_ramp:
-        x_centered = x_row - x_centroid
-        x_range = np.max(x_row) - np.min(x_row)
-        if x_range > MIN_RAMP_WIDTH:
-            residuals = a - offset
-            Swxx = np.sum(weights * x_centered**2)
-            Swxr = np.sum(weights * x_centered * residuals)
-            if Swxx > 1e-10:
-                ramp_val = Swxr / Swxx
+    ramp_val = overlap_ramp(diff_np, y_coords, x_coords, burst_width, circular) if degree == 1 else None
 
     return (_maybe_wrap(centre + offset, circular), ramp_val, x_centroid, n_valid)
 
@@ -619,7 +608,7 @@ def solve_coefficients(ids, pairs, one_path, n_pairs, has_pair_dim, degree, circ
                 _pbp[pair_idx].append((id1, id2, _off, _w))
             else:
                 measured |= _rv is not None
-                if _rv is None and circular and one_path[k]:
+                if _rv is None and one_path[k]:
                     # one pass has one ramp: where the strip between its bursts cannot show a difference, they share it
                     _rv = 0.0
                 if _rv is not None:

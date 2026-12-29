@@ -9,19 +9,20 @@
 # ----------------------------------------------------------------------------
 # Accuracy note: the S1 phase follows the simplified GMTSAR model and is evaluated at the
 # pixel the geocoding uses. The small difference it keeps from the exact geometry comes from
-# the approximations of the model (2-D triangle, Bx term, orbit curvature), not from a defect
-# of the port; it is not an error to fix.
+# the approximations of the model (2-D triangle, Bx term, orbit curvature) and of the alignment
+# (one plane in line and bin per date: no height or range curvature term, no along-track tide),
+# not from a defect of the port; it is not an error to fix.
 from .S1_align import S1_align
 from .Stripmap_transform import _date_groups
 from .utils_satellite import remap_radar_to_geo, s1_burst_half_window as _burst_half_window
 from insardev_toolkit.utils_S1 import measurement_path
-from insardev_toolkit.utils_files import exists
 from insardev_toolkit.utils_pool import release_workers, loky_pool
 
 # The time of a burst's common part (its geocoding transform, topography and alignment grid, computed once) over the time
 # of one date (its alignment and resampling). The common part solves the geometry of every output cell, a date only
-# resamples on it. The value is that of a whole burst: a small bbox has a lower one (a date still reads and aligns its
-# whole burst), but there both paths are short. Only the choice of the parallel path uses it, never the results.
+# resamples on it. The value is that of a whole burst: a small bbox has a higher one (a date reads and resamples
+# only the window of the output), but there both paths are short. Only the choice of the parallel path uses it, never
+# the results.
 _BURST_TO_DATE_TIME = 6
 
 
@@ -547,7 +548,6 @@ class S1_transform(S1_align):
                   alignment_spacing: float=12.0/3600,
                   bbox: list|tuple|None = None,
                   overwrite: bool=True,
-                  append: bool=False,
                   n_jobs: int|None=None,
                   scheduler: str|None=None,
                   debug: bool=False):
@@ -595,14 +595,6 @@ class S1_transform(S1_align):
         overwrite : bool, optional
             Overwrite existing results and process all bursts. Default True (it was False before): a completed
             target is removed and processed again, with a NOTE; overwrite=False keeps the completed target.
-        append : bool, optional
-            Append new bursts, dates and polarizations to the existing results. Requires overwrite=True: the
-            existing target is kept and extended (the consolidated zarr.json is written again). Every burst, date and
-            polarization of the call that the target lacks is processed and added, the ones it holds are not processed again.
-            Only what has no folder in the target is added, and nothing stored is replaced or compared: ref, bbox, resolution,
-            epsg, DEM and the processing settings can differ between calls. What is added to a stored burst is on the grid of
-            this call, and the burst keeps its transform; without a valid output cell in this call it stays as it is, with a NOTE.
-            With overwrite=False an existing target is never modified and the call skips it, with or without append.
         n_jobs : int, optional
             The number of jobs to run in parallel, for every internal step: the burst or date workers and the
             geocoding and alignment (satellite_llt2rat) workers, which share it inside a burst or date worker
@@ -635,6 +627,8 @@ class S1_transform(S1_align):
             if epsg is not None and not isinstance(epsg, str) and epsg == 0:
                 raise ValueError("ERROR: epsg=0 (radar coordinates) is not supported, geocoding is always enabled. "
                              "Use epsg='auto' (default) or an explicit EPSG code.")
+            from insardev_toolkit.utils_grid import check_epsg
+            check_epsg(epsg)
 
             # the bbox in its canonical frame, once (-180..180, or 0..360 across 180; any spelling, wrapped west > east too);
             # the messages name it as given
@@ -691,7 +685,7 @@ class S1_transform(S1_align):
 
                 # add asserts for the obvious expectations
                 assert not os.path.exists(target) or os.path.isdir(target), f'ERROR: target exists but is not a directory'
-                # overwrite=False keeps an existing target as it is, with or without append: nothing is modified or processed
+                # overwrite=False keeps an existing target as it is: nothing is modified or processed
                 if os.path.exists(target) and not overwrite:
                     print(f'NOTE: target exists and overwrite=False: skipping, nothing is modified.')
                     return
@@ -699,22 +693,11 @@ class S1_transform(S1_align):
                 for burst_refs, burst_reps in refreps:
                     self._alignment_refs(burst_refs, burst_reps)
                 # an orbit that cannot be used raises before anything is removed or written
-                self._check_orbits(refreps, target, overwrite, append)
-                if overwrite and not append and os.path.exists(target):
-                    # remove all previous results and process all bursts; append keeps the target and extends it
+                self._check_orbits(refreps)
+                if os.path.exists(target):
                     print(f'NOTE: Removing all previous results and processing all bursts (overwrite=True is the default now; overwrite=False keeps the target).')
                     shutil.rmtree(target)
-                # consolidated metadata file zarr.json is saved at the end of the processing
-                metafile = os.path.join(target, 'zarr.json')
-                assert not os.path.exists(metafile) or os.path.isfile(metafile), f'ERROR: target metadata is not a file'
-                # append (overwrite=True) extends the existing target; an empty metadata file raises, the bursts' before any
-                # processing. The metadata of the target lists its finished records until it is written again at the end
-                if os.path.exists(target):
-                    if not exists(metafile, again='run the processing'):
-                        print(f'NOTE: target processing is not completed before. Continuing...')
-                # the records of every burst that the target lacks: all of them in a new target
-                refreps = self._missing_records(refreps, target)
-                self._clean_other_groups(refreps, target)
+                # the consolidated metadata file zarr.json of the target is saved at the end of the processing
 
                 def process_burst_sequential(bursts, target, n_jobs_inner, debug=False):
                     """Process a single burst with dates processed sequentially (efficient - caches prm/transform).
@@ -730,12 +713,9 @@ class S1_transform(S1_align):
                                                 message='Consolidated metadata is currently not part in the Zarr format 3 specification',
                                                 category=UserWarning)
 
-                        burst_refs, burst_reps, missing = bursts
+                        burst_refs, burst_reps = bursts
                         fullBurstId = self.fullBurstId(burst_refs[0][-1])
-                        # a finished burst takes the records it lacks
-                        outdir = self._group_outdir(fullBurstId, missing, target)
-                        if outdir is None:
-                            return True  # Already done
+                        outdir = os.path.join(target, fullBurstId)
 
                         # Phase 1: Compute transform - cache PRMs (computed once, reused)
                         prm_cache = {}
@@ -756,16 +736,13 @@ class S1_transform(S1_align):
                         try:
                             topo, transform = compute_transform_inverse(prm_ref_main, dem, self.DEM, scale_factor=1/dem_vertical_accuracy, epsg=burst_epsg, resolution=resolution, bbox=bbox, compute_topo=remove_topo_phase, n_jobs=n_jobs_inner, debug=debug, datum=self.dem_datum())
                         except NoOutputGridError:
-                            # the bbox meets the footprint but not the output grid: nothing is written for this burst, and a
-                            # finished one stays as it is
+                            # the bbox meets the footprint but not the output grid: nothing is written for this burst
                             print(f'NOTE: {fullBurstId} skipped: the bbox meets its footprint but not its output grid (no valid output cell).')
-                            return self._skip_group(outdir, missing)
+                            return False
                         del dem
 
                         # Save transform to zarr
-                        # a finished burst keeps its stored transform
-                        if not os.path.exists(os.path.join(outdir, 'zarr.json')):
-                            save_transform(transform, outdir, scale_factor=1/dem_vertical_accuracy)
+                        save_transform(transform, outdir, scale_factor=1/dem_vertical_accuracy)
 
                         if not remove_topo_phase:
                             # flat-earth reference: the WGS84 ellipsoid at reference_height per radar pixel, referenced to the
@@ -797,7 +774,7 @@ class S1_transform(S1_align):
                             topo_llt_cache[burst_ref[-1]] = self._get_topo_llt(burst_ref[-1], degrees=alignment_spacing)
 
                         # Phase 2: Process dates sequentially (efficient - reuses cached data)
-                        all_dates = missing
+                        all_dates = burst_reps + burst_refs
                         alignment_refs = self._alignment_refs(burst_refs, burst_reps)
                         valid_dates = []
                         for burst_item in all_dates:
@@ -837,11 +814,11 @@ class S1_transform(S1_align):
                                                     reference_height=ref_height))
                             del slc
 
-                        # no valid output cell in any date (the radar data is NaN in the bbox): the burst is skipped, nothing is kept,
-                        # and a finished one stays as it is
+                        # no valid output cell in any date (the radar data is NaN in the bbox): the burst is skipped, nothing is kept
                         if not any(valid_dates):
                             print(f'NOTE: {fullBurstId} skipped: no valid output cell in the bbox (its radar data is NaN there).')
-                            return self._skip_group(outdir, missing)
+                            shutil.rmtree(outdir)
+                            return False
                         # Cleanup and consolidate
                         del topo, transform, prm_cache
                         self.consolidate_metadata(outdir)
@@ -852,12 +829,9 @@ class S1_transform(S1_align):
                     import numpy as np
                     import xarray as xr
 
-                    burst_refs, burst_reps, missing = bursts
+                    burst_refs, burst_reps = bursts
                     fullBurstId = self.fullBurstId(burst_refs[0][-1])
-                    # a finished burst takes the records it lacks
-                    outdir = self._group_outdir(fullBurstId, missing, target)
-                    if outdir is None:
-                        return True  # Already done
+                    outdir = os.path.join(target, fullBurstId)
 
                     # Phase 1: Compute transform inline (same as process_burst_sequential)
                     prm_cache = {}
@@ -877,15 +851,13 @@ class S1_transform(S1_align):
                     try:
                         topo, transform = compute_transform_inverse(prm_ref_main, dem, self.DEM, scale_factor=1/dem_vertical_accuracy, epsg=burst_epsg, resolution=resolution, bbox=bbox, compute_topo=remove_topo_phase, n_jobs=n_jobs_inner, debug=debug, datum=self.dem_datum())
                     except NoOutputGridError:
-                        # the bbox meets the footprint but not the output grid: nothing is written for this burst, and a
-                        # finished one stays as it is
+                        # the bbox meets the footprint but not the output grid: nothing is written for this burst
                         print(f'NOTE: {fullBurstId} skipped: the bbox meets its footprint but not its output grid (no valid output cell).')
-                        return self._skip_group(outdir, missing)
+                        return False
                     del dem
 
-                    # a finished burst keeps its stored transform
-                    if not os.path.exists(os.path.join(outdir, 'zarr.json')):
-                        save_transform(transform, outdir, scale_factor=1/dem_vertical_accuracy)
+                    # Save transform to zarr
+                    save_transform(transform, outdir, scale_factor=1/dem_vertical_accuracy)
 
                     if not remove_topo_phase:
                         from .utils_satellite import reference_surface_topo
@@ -913,7 +885,7 @@ class S1_transform(S1_align):
                         topo_llt_cache[burst_ref[-1]] = self._get_topo_llt(burst_ref[-1], degrees=alignment_spacing)
 
                     # Phase 2: Build worker args and process dates in parallel
-                    all_dates = missing
+                    all_dates = burst_reps + burst_refs
                     prm_ref_df = prm_cache[ref_burst_name].df
                     prm_ref_orbit_df = prm_cache[ref_burst_name].orbit_df
                     topo_llt = topo_llt_cache.get(ref_burst_name)
@@ -963,7 +935,8 @@ class S1_transform(S1_align):
                     # as in process_burst_sequential
                     if not any(has_valid for _, has_valid in valid_dates):
                         print(f'NOTE: {fullBurstId} skipped: no valid output cell in the bbox (its radar data is NaN there).')
-                        return self._skip_group(outdir, missing)
+                        shutil.rmtree(outdir)
+                        return False
 
                     # Cleanup and consolidate
                     del topo, transform, prm_cache
@@ -981,13 +954,13 @@ class S1_transform(S1_align):
                         print(f'NOTE: n_jobs=1, auto-selecting scheduler="sequential" for lowest memory usage.')
                         print(f'      Use scheduler="loky" or "threading" to override if needed.')
 
-                # the bursts that lack no record return at once: only the others count
-                lacking = [bursts for bursts in refreps if bursts[2]]
-                n_bursts = max(1, len(lacking))
-                # n_dates is total dates to process, n_rep_dates is repeat dates only (excluding reference)
-                n_dates = len(lacking[0][2]) if lacking else 1
+                n_bursts = max(1, len(refreps))
+                # n_dates is total dates to process, n_rep_dates is repeat dates only (excluding reference). The bursts can have
+                # different numbers of dates: the one with the most of them takes the longest
+                largest = max(refreps, key=lambda bursts: len(bursts[0]) + len(bursts[1]), default=None)
+                n_dates = len(largest[0]) + len(largest[1]) if refreps else 1
                 # Only repeat dates matter for parallelization comparison
-                n_rep_dates = n_dates - (not lacking or any(item in lacking[0][0] for item in lacking[0][2]))
+                n_rep_dates = n_dates - 1
 
                 # Force sequential scheduler for debug mode
                 if debug and scheduler is None:

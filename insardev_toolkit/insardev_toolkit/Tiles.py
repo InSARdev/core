@@ -280,7 +280,7 @@ class Tiles(datagrid, progressbar_joblib):
     def download(self, base_url, path_id, tile_id, archive, filetype,
                   geometry, file_id=None, filename=None, product='1s',
                   n_jobs=4, joblib_backend='loky', skip_exist=True, retries=30, timeout_second=3,
-                  units=None, nodata=None, min_rate='100KB', min_rate_window=60, debug=False, crs=None):
+                  units=None, nodata=None, min_rate='100KB', min_rate_window=60, debug=False, crs=None, margin=0.0):
         """
         Download the tiles covering a geometry.
 
@@ -350,6 +350,9 @@ class Tiles(datagrid, progressbar_joblib):
             reach. Default '100KB'.
         min_rate_window : float, optional
             Seconds over which the rate is averaged. Default 60.
+        margin : float, optional
+            Metres on the ground by which the bounds are widened on every side to select the tiles stored in a file
+            (utils_grid.widen_bbox); the returned grid is cropped to the geometry itself, and one in memory only takes no margin. Default 0.
 
         Returns
         -------
@@ -371,6 +374,7 @@ class Tiles(datagrid, progressbar_joblib):
         import joblib
         from . import utils_tiles
         from .utils_files import exists
+        from .utils_grid import widen_bbox
 
         assert product in ['1s', '3s'], f'ERROR: product name is invalid: {product}. Expected names are "1s", "3s".'
 
@@ -390,14 +394,16 @@ class Tiles(datagrid, progressbar_joblib):
         # WGS84 bounds in the AOI's canonical frame (west <= east, a point or a line has zero size): -180..180, or
         # 0..360 across 180 degrees
         bounds = self.get_bounds(geometry)
+        # the bounds of the tiles
+        area = widen_bbox(bounds, margin) if margin and filename is not None else bounds
         # the frame of the VRT and of the crop: its west end
-        frame = 0.0 if bounds[2] > 180.0 else -180.0
+        frame = 0.0 if area[2] > 180.0 else -180.0
 
         # it produces 4 tiles for cases like (39.5, 39.5, 40.0, 40.0)
         #left, right = int(np.floor(lon_start)), int(np.floor(lon_end))
         #bottom, top = int(np.floor(lat_start)), int(np.floor(lat_end))
         # enhancement to produce a single tile for cases like (39.5, 39.5, 40.0, 40.0)
-        lon_start, lat_start, lon_end, lat_end = bounds
+        lon_start, lat_start, lon_end, lat_end = area
         left = np.floor(min(lon_start, lon_end))
         right = np.ceil(max(lon_start, lon_end)) - 1
         bottom = np.floor(min(lat_start, lat_end))
@@ -475,8 +481,11 @@ class Tiles(datagrid, progressbar_joblib):
                       f'{", ".join(os.path.basename(p) for p in skipped)}')
             utils_tiles.write_vrt(vrt, tiles, crs=crs, frame=frame)
 
-            crop = (min(lon_start, lon_end), min(lat_start, lat_end), max(lon_start, lon_end), max(lat_start, lat_end))
-            da = utils_tiles.crop(utils_tiles.open_dem(vrt), crop)
+            da = utils_tiles.crop(utils_tiles.open_dem(vrt), bounds)
+            # the longitudes in the AOI's frame: the tiles of its margin can cross 180 degrees where it does not
+            turns = np.round((float(da.lon.mean()) - 0.5 * (bounds[0] + bounds[2])) / 360.0) if da.lon.size else 0.0
+            if turns:
+                da = da.assign_coords(lon=da.lon.copy(data=da.lon.values - 360.0 * turns))
             if filename is None:
                 da = da.load()
                 # the tiles are removed below, the grid in memory has no file
@@ -562,6 +571,7 @@ class Tiles(datagrid, progressbar_joblib):
         Tiles().download_dem_glo(S1.scan_slc(DATADIR), 'dem.vrt')
         """
         assert product in ['1s', '3s'], f'ERROR: product name is invalid: {product} for Copernicus GLO DEM. Expected names are "1s", "3s".'
+        from .utils_grid import TILE_MARGIN
         return self.download(
                          #base_url       = 'https://copernicus-dem-{resolution}m.s3.amazonaws.com',
                          base_url       = 'https://copernicusdem{product1}s.insar.dev',
@@ -570,6 +580,7 @@ class Tiles(datagrid, progressbar_joblib):
                          archive        = None,
                          filetype       = 'geotif',
                          geometry       = geometry,
+                         margin         = TILE_MARGIN,
                          filename       = filename,
                          product        = product,
                          skip_exist     = skip_exist,
@@ -602,6 +613,7 @@ class Tiles(datagrid, progressbar_joblib):
         Tiles().download_dem_srtm(S1.scan_slc(DATADIR), 'dem.vrt')
         """
         assert product in ['1s'], f'ERROR: only product="1s" is supported for NASA SRTM DEM.'
+        from .utils_grid import TILE_MARGIN
         return self.download(
                          #base_url       = 'https://s3.amazonaws.com/elevation-tiles-prod/skadi',
                          base_url       = 'https://srtmdem1s.insar.dev',
@@ -610,6 +622,7 @@ class Tiles(datagrid, progressbar_joblib):
                          archive        = 'gz',
                          filetype       = 'geotif',
                          geometry       = geometry,
+                         margin         = TILE_MARGIN,
                          filename       = filename,
                          product        = product,
                          skip_exist     = skip_exist,
@@ -643,6 +656,7 @@ class Tiles(datagrid, progressbar_joblib):
             Tiles().download_dem_alos(AOI, filename='dem.vrt').plot.imshow(cmap='terrain')
             """
             assert product in ['1s'], f'ERROR: only product="1s" is supported for JAXA ALOS DEM.'
+            from .utils_grid import TILE_MARGIN
             return self.download(
                              #base_url       = 'https://www.eorc.jaxa.jp/ALOS/aw3d30/data/release_v2404/',
                              base_url       = 'https://alosdem1s.insar.dev',
@@ -652,6 +666,7 @@ class Tiles(datagrid, progressbar_joblib):
                              archive        = 'zip',
                              filetype       = 'geotif',
                              geometry       = geometry,
+                             margin         = TILE_MARGIN,
                              filename       = filename,
                              product        = product,
                              skip_exist     = skip_exist,
@@ -679,6 +694,8 @@ class Tiles(datagrid, progressbar_joblib):
         ----------
         geometry : object
             The Shapely geometry or GeoPandas object or Xarray object for which to download the DEM.
+            With a filename the tiles are those of its bounds widened by 10 km on every side (utils_grid.TILE_MARGIN):
+            high ground at the edge of a scene lies outside its footprint.
         filename : str or None, optional
             'dem.vrt' stores the downloaded tiles in the folder 'dem/' next to it with the VRT index over them;
             'dem.nc' is replaced by 'dem.vrt' with a warning; None returns the grid in memory only.

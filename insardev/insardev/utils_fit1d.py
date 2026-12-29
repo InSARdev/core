@@ -3514,7 +3514,12 @@ def _1d_ps_attach(scenes, q, nodes, date_values, *, spacing, bperp=None,
     # writes it. This is the reach a per-block network cannot offer: without
     # it a DS near a chunk edge is judged on the handful of nodes its own
     # chunk happens to contain.
+    # A PIXEL OF THE BLOCK WITHOUT DATA ON EVERY DATE IS NOT ITS PIXEL: the
+    # node was measured in the burst that overlaps this one there, and is
+    # written in that burst only.
     _own = (iy >= 0) & (iy < ny) & (ix >= 0) & (ix < nx)
+    _amp = np.abs(S[:, iy[_own], ix[_own]])
+    _own[_own] = (np.isfinite(_amp) & (_amp > 0)).all(axis=0)
     _oy, _ox = iy[_own], ix[_own]
     lab_out[_oy, _ox] = lab_all[_own]
     vel_out[_oy, _ox] = vel[_own].astype(np.float32)           # rad/yr
@@ -4648,7 +4653,9 @@ def _fit1d_select_ps(parts, kw, threads):
         out.update(U=np.zeros((n, 0), np.complex64),
                    iy=np.zeros(0, np.int64), ix=np.zeros(0, np.int64))
         return out
-    out.update(U=np.ascontiguousarray(U[:, sel[has]]), iy=wiy[sel].astype(np.int64), ix=wix[sel].astype(np.int64))
+    # the matrix of all the winners is freed before the certified ones are copied row-major, as the network reads them
+    U = U[:, sel[has]]
+    out.update(U=np.ascontiguousarray(U), iy=wiy[sel].astype(np.int64), ix=wix[sel].astype(np.int64))
     return out
 
 
@@ -4788,12 +4795,13 @@ def _fit1d_attach_memory(source, ranks, net):
              pixels with a rank in the rank pieces `ranks` of the whole burst) and either the arrays they are formed
              from, together three times the candidates' series, or the arcs of its bands. An arc takes its place in the
              arrays of a batch and three series while it is fitted; a batch is cut to the band's budget, so one band holds at
-             most four times its budget while it ranks a batch, and the others, which rank theirs at other times, three times;
+             most four times its budget while it ranks a batch, and the others, which rank theirs at other times, three times.
+             Nothing at `level` 0, which writes the nodes and attaches no candidate;
     out      the planes of a chunk, as the bands return them and as one array.
 
     >>> import dask.array as da
     >>> s = _TileSource([da.zeros((10, 100, 200), chunks=(10, 100, 200), dtype=np.complex64)], (0, 0), (1, 1), (0, 0), 1,
-    ...                 {'budget': 1, 'window': (10, 20)}, 't')
+    ...                 {'budget': 1, 'window': (10, 20), 'level': 1}, 't')
     >>> m = _fit1d_attach_memory(s, [((0, 100, 0, 200), np.full((100, 200), np.nan, np.float32))], None)
     >>> m['chunks'], m['tables'], m['out'], m['need']
     (3200000, 0, 1920000, 5120000)
@@ -4810,7 +4818,7 @@ def _fit1d_attach_memory(source, ranks, net):
         rank = _fit1d_rank(box, ranks)
         series = pixel * int(np.isfinite(rank).sum())
         arcs = min(batches, _fit1d_arcs(rank, iy - box[0], ix - box[2], source.kw['window']) * (128 + 6 * pixel))
-        tables = int(max(3 * series, series + arcs))
+        tables = int(max(3 * series, series + arcs)) if source.kw['level'] else 0
         now = dict(chunks=2 * pixel * n, tables=tables, out=96 * n, need=pixel * n + max(pixel * n, tables) + 96 * n)
         memory.update({k: max(memory[k], v) for k, v in now.items()})
     return memory
@@ -5268,11 +5276,8 @@ def _fit1d_network_model(ds, da_xr, both):
 
 
 def _fit1d_check_dates(dates):
-    """Raise where the bursts of one scene cannot be combined date by date.
-
-    The network joins the bursts by the POSITION of a date. So every burst holds the same number of dates, and bursts of
-    one path hold the same acquisitions at every position: a pass images them seconds to minutes apart, stamps more
-    than an hour apart are two passes. Bursts of different paths have their own days and are not compared.
+    """Raise where the bursts of one scene cannot be combined date by date: the network joins them by the POSITION of a date, so
+    every burst holds the same number of dates.
 
     Parameters
     ----------
@@ -5282,9 +5287,8 @@ def _fit1d_check_dates(dates):
     Examples
     --------
     >>> days = np.array(['2024-01-01', '2024-01-13'], dtype='datetime64[ns]')
-    >>> _fit1d_check_dates({'123_262885_IW2': days, '123_262886_IW2': days + np.timedelta64(3, 's'), '21_44000_IW1': days + np.timedelta64(5, 'D')})
+    >>> _fit1d_check_dates({'123_262885_IW2': days, '21_44000_IW1': days + np.timedelta64(5, 'D')})
     """
-    from .Stack import _burst_path
     counts = {}
     for burst, own in dates.items():
         counts.setdefault(len(own), []).append(str(burst))
@@ -5292,13 +5296,6 @@ def _fit1d_check_dates(dates):
         raise ValueError('fit1d_network(): the bursts have different numbers of dates: ' + '; '.join(
             f"{n} in {', '.join(names[:3])}" + (f' and {len(names) - 3} more' if len(names) > 3 else '')
             for n, names in counts.items()))
-    first = {}
-    for burst, own in dates.items():
-        burst0, own0 = first.setdefault(_burst_path(burst), (burst, own))
-        apart = np.flatnonzero(np.abs(own - own0) > np.timedelta64(1, 'h'))
-        if len(apart):
-            i = apart[0]
-            raise ValueError(f'fit1d_network(): date {i} is {str(own0[i])[:10]} in burst {burst0} and {str(own[i])[:10]} in burst {burst}')
 
 
 def _fit1d_setup(self, threshold, window, cell, baseline, level,
