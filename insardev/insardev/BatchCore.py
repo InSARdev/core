@@ -67,7 +67,8 @@ def _nodata_of(dtype):
     """THE NODATA VALUE OF A MERGED GRID, by its dtype (to_dataset()): NaN for float and
     complex grids, -1 for signed integers (fit1d_network level and conncomp), 0 for unsigned
     integers (unwrap2d conncomp: 0 is no component) and False for bool. Not the dtype's
-    maximum: 0 and -1 are the values a plot and a colormap handle easily."""
+    maximum: 0 and -1 are the values a plot and a colormap handle easily. For a grid of bytes
+    (fit3d_network fit) every byte is 0x80, -128 as a signed one."""
     dtype = np.dtype(dtype)
     if dtype.kind in 'fc':
         return np.nan
@@ -77,7 +78,17 @@ def _nodata_of(dtype):
         return 0
     if dtype.kind == 'b':
         return False
+    if dtype.kind == 'V' and dtype.names is None:
+        return np.void(b'\x80' * dtype.itemsize)
     raise TypeError(f'ERROR: to_dataset() cannot merge a {dtype} grid. Convert it to a number first.')
+
+
+def _where(a, cond, other, **kwargs):
+    """a.where(cond, other) of a DataArray, or of every variable of a Dataset. A grid of bytes
+    (fit3d_network fit) has no NaN and no number: it takes its own nodata (_nodata_of)."""
+    if isinstance(a, xr.Dataset):
+        return a.assign({v: _where(a[v], cond, other, **kwargs) for v in a.data_vars})
+    return a.where(cond, _nodata_of(a.dtype) if a.dtype.kind == 'V' else other, **kwargs)
 
 
 def _warn_int_nodata(who, dtypes):
@@ -93,11 +104,13 @@ def _warn_int_nodata(who, dtypes):
 def _skip_nodata(value):
     """An integer or bool grid's nodata (_nodata_of: -1, 0, False) as NaN, the way the
     exports skip it as to_dataset() does: to_geojson() leaves it
-    out, plot() and to_vtk() do not draw it. Float and complex grids as they are."""
+    out, plot() and to_vtk() do not draw it. Float and complex grids as they are. A grid of
+    bytes (fit3d_network fit) has no value to draw: a Dataset leaves it out."""
     def skip(a):
         return a.where(a != _nodata_of(a.dtype)) if a.dtype.kind in 'biu' else a
     if isinstance(value, xr.DataArray):
         return skip(value)
+    value = value.drop_vars([v for v in value.data_vars if value[v].dtype.kind == 'V'])
     return value.assign({v: skip(value[v]) for v in value.data_vars if value[v].dtype.kind in 'biu'})
 
 
@@ -1410,10 +1423,11 @@ class BatchCore(dict):
             if isinstance(other, xr.Dataset):
                 return BatchCore._binary_vars(other, ds, lambda a, b: op(b, a))
             return op(ds, other)
-        grids = BatchCore._grid_vars(ds)
+        # a grid of bytes is not a number (fit3d_network fit): it passes through too
+        grids = [v for v in BatchCore._grid_vars(ds) if ds[v].dtype.kind != 'V']
         rhs = other
         if isinstance(other, xr.Dataset):
-            ogrids = BatchCore._grid_vars(other)
+            ogrids = [v for v in BatchCore._grid_vars(other) if other[v].dtype.kind != 'V']
             if not set(grids) & set(ogrids):
                 BatchCore._no_common_grids(grids, ogrids)
             rhs = other[ogrids]
@@ -1890,7 +1904,7 @@ class BatchCore(dict):
                         mask_da = mask_obj[var]
                         BatchCore._mask_extra_dims(mask_da, ds[var], 'where')
                         mask_da = BatchCore._mask_on(mask_da, ds[var])
-                        new_ds[var] = ds[var].where(mask_da, other, **kwargs)
+                        new_ds[var] = _where(ds[var], mask_da, other, **kwargs)
                     out[k] = new_ds
                     continue
                 elif isinstance(ds, xr.Dataset):
@@ -1918,7 +1932,7 @@ class BatchCore(dict):
                     new_ds = ds.copy()
                     for var in ds.data_vars:
                         if 'y' in ds[var].dims and 'x' in ds[var].dims:
-                            new_ds[var] = ds[var].where(BatchCore._mask_on(mask_da, ds[var]), other, **kwargs)
+                            new_ds[var] = _where(ds[var], BatchCore._mask_on(mask_da, ds[var]), other, **kwargs)
                     out[k] = new_ds
                 else:
                     out[k] = ds.where(BatchCore._mask_on(mask_da, ds), other, **kwargs)
@@ -1938,13 +1952,13 @@ class BatchCore(dict):
             # it: no name compared (_mask_of_dataarray); several variables RAISE
             for da_ in self.values():
                 BatchCore._mask_of_dataarray(cond, da_, 'where')
-            return self.map_da(lambda da: da.where(BatchCore._mask_of_dataarray(cond, da, 'where'),
-                                                   other, **kwargs), **kwargs)
+            return self.map_da(lambda da: _where(da, BatchCore._mask_of_dataarray(cond, da, 'where'),
+                                                 other, **kwargs), **kwargs)
         # fallback: single scalar or DataArray broadcast
         # DataArray case seems not usefull because Batch datasets differ in shape
         # EVERY grid is masked, whatever its dtype, as a Batch mask masks it: the numeric-only map
         # helpers pass a boolean grid through, so it came back unmasked
-        return self._result(self._map_grids(lambda da: da.where(cond, other, **kwargs), _numeric_only=False, **kwargs))
+        return self._result(self._map_grids(lambda da: _where(da, cond, other, **kwargs), _numeric_only=False, **kwargs))
 
     def combine_first(self, other: 'BatchCore') -> 'BatchCore':
         """
@@ -2135,7 +2149,7 @@ class BatchCore(dict):
                 if isinstance(ds, xr.DataArray):
                     ds = ds.where(inside_of(ds), other)
                 else:
-                    ds = ds.assign({name: var.where(inside_of(var), other) for name, var in ds.data_vars.items()
+                    ds = ds.assign({name: _where(var, inside_of(var), other) for name, var in ds.data_vars.items()
                                     if 'y' in var.dims and 'x' in var.dims})
                 out[key] = ds
             if not out:
@@ -2201,7 +2215,7 @@ class BatchCore(dict):
                 masked = ds.copy()
                 for v in names:
                     BatchCore._mask_extra_dims(masks[v], ds[v], 'mask')
-                    masked[v] = ds[v].where(_on(masks[v], ds[v]), other)
+                    masked[v] = _where(ds[v], _on(masks[v], ds[v]), other)
                 out[key] = masked
                 continue
             if isinstance(ds, xr.DataArray):
@@ -2219,7 +2233,7 @@ class BatchCore(dict):
             for v in _grids:
                 BatchCore._mask_extra_dims(mask, ds[v], 'mask')
             # each grid keeps its own chunks: the mask takes them
-            out[key] = ds.assign({v: ds[v].where(_on(mask, ds[v]), other) for v in _grids})
+            out[key] = ds.assign({v: _where(ds[v], _on(mask, ds[v]), other) for v in _grids})
         return type(self)(out)
 
 
@@ -3106,7 +3120,14 @@ class BatchCore(dict):
                       for k, ds in self.items() if k in other})
 
     def reindex(self, **kw):
-        return type(self)({k: ds.reindex(**kw) for k, ds in self.items()})
+        def fill(ds):
+            # a grid of bytes takes its own nodata, as in where(); every other variable the call's fill_value
+            given = kw.get('fill_value', xr.core.dtypes.NA)
+            if isinstance(ds, xr.DataArray):
+                return _nodata_of(ds.dtype) if ds.dtype.kind == 'V' else given
+            own = {v: _nodata_of(ds[v].dtype) for v in ds.data_vars if ds[v].dtype.kind == 'V'}
+            return {**(given if isinstance(given, dict) else {v: given for v in ds.variables}), **own} if own else given
+        return type(self)({k: ds.reindex(**{**kw, 'fill_value': fill(ds)}) for k, ds in self.items()})
 
     def interp(self, **kw):
         """xarray's interp() of every burst, the interpolated dims first merged into one chunk (the merge xarray's
@@ -4212,6 +4233,9 @@ class BatchCore(dict):
         # If both scale factors are 1, no downsampling needed - return as is
         if yscale == 1 and xscale == 1:
             return self
+        packed = sorted({str(v) for ds in self.values() for v, a in BatchCore._grids_of(ds).items() if a.dtype.kind == 'V'})
+        if packed:
+            raise TypeError(f"ERROR: downsample(): {', '.join(packed)} has no mean: use drop_vars({packed}).")
         if debug:
             print (f'DEBUG: cell size in meters: y={dy:.1f}, x={dx:.1f} -> y={new_spacing[0]:.1f}, x={new_spacing[1]:.1f}')
 
@@ -4451,6 +4475,9 @@ class BatchCore(dict):
         stack_of = {}
         for pol in polarizations:
             pdims = datas_by_pol[pol][0].dims
+            if datas_by_pol[pol][0].dtype.kind == 'V' and len({str(d.attrs.get('dates')) for d in datas_by_pol[pol]}) > 1:
+                # the bytes of a pixel are read on the dates of their own stack: one grid cannot hold two stacks'
+                raise ValueError(f'ERROR: to_dataset(): {pol} is on different dates in the bursts: use drop_vars({pol!r}).')
             if len(pdims) > 2:
                 stack_of[pol] = (pdims[0], datas_by_pol[pol][0][pdims[0]].values)
                 # combined by position: a burst with fewer or more slices has no place for them

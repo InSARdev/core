@@ -8,7 +8,7 @@
 # See the LICENSE file in the insardev directory for license terms.
 # Professional use requires an active per-seat subscription at: https://pechnikov.dev/membership
 # ----------------------------------------------------------------------------
-"""The time axes of the phase model, in years: from the epoch of a stack (the velocity term) and on the calendar (the annual and the acceleration)."""
+"""The time axes of the phase model, in years: from the epoch of a stack (the velocity term) and on the calendar (the movement around the rate)."""
 import numpy as np
 
 
@@ -37,13 +37,10 @@ def model_time(days, t0):
 
 def calendar_years(days):
     """
-    Calendar years of a day count: (days since 1970-01-01) / 365.25, the time axis of the annual term.
+    Calendar years of a day count: (days since 1970-01-01) / 365.25, the time axis of the movement a model's `fit` holds.
 
-    The one calendar time of the fit and of predict(): the annual columns of the pair fit and the annual term of
-    predict_dates() and predict_pairs() are built on it, so they are exact inverses and a fitted seasonal phase
-    means the same on every stack, whatever date the stack starts on. A phase phi peaks phi / (2 pi) of a year
-    after 1 January, to within a day. The velocity term keeps its own time (the years from the stack's origin
-    date, or t_rep - t_ref of a pair); this one carries no origin.
+    It carries no origin, so a path fitted on one stack is read on any other. The velocity term keeps its own time (the years
+    from the stack's origin date, or t_rep - t_ref of a pair).
 
     Parameters
     ----------

@@ -1177,8 +1177,7 @@ class Batches(tuple):
         Returns
         -------
         Batch
-            The model: velocity, height, coherence, rmse, and `seasonal` from
-            the variants that fit an annual term. Identical in name and unit to
+            The model: velocity, height, coherence and rmse. Identical in name and unit to
             fit1d_network()'s, so predict() consumes either.
         """
         phase = self[0]

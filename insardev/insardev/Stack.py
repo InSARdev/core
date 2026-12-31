@@ -694,39 +694,48 @@ class Stack:
             *vars, transform=self.transform() if transform is None else transform, **kwargs))
     trend2d.__doc__ = BatchComplex.trend2d.__doc__
 
-    def to_table(self, model, dates: bool = False) -> 'Table':
+    def to_table(self, model, dates: bool = False, compact: bool = False) -> 'Table':
         """
         The solved pixels of a model as a table of points, lazy: one row per pixel of a burst whose `velocity` is a number.
 
         Works with the model of fit3d_network(), fit1d_network() and fit1d(), on the grid of this stack. The columns:
         `y`, `x`, `burst`, then what the model has: `level`, `label` (its `conncomp`), `velocity` (rad/yr), `height` (rad
-        per unit ele2phase), `coherence`, `rmse`, `acceleration` (rad/yr^2), `seasonal_amplitude` (rad) and
-        `seasonal_phase` (rad in [0, 2 pi): the annual maximum falls at seasonal_phase / 2 pi of a year after 1 January),
+        per unit ele2phase), `coherence`, `rmse`
         and the point `geometry` at the pixel's centre. Radians in the model's sign; Table.displacement_los() converts them
         and moves every point to its scatterer's place.
 
         dates=False (default) reads the model and the geometry numbers of the stack's bursts, never its phases.
-        dates=True adds one float32 column per date of this stack, named by the ISO date (radians): the model's trend from
-        the first date (rate, acceleration and annual; no height) plus what the pixel's own phase leaves around the model,
-        wrapped to (-pi, pi] around the pixel's mean (the residual of mix()). The value is the pixel's alone: nothing of
-        its neighbours enters, so a filter is applied to the stack before the call. The stack may be another one than the
-        fit's (other dates, another polarisation) on the same grid; it holds one polarisation (stack.drop_vars('VH')).
-        Pixels of level 2 cover a map and have no series: their dates and `rmse` are NaN.
+        dates=True needs the model of fit3d_network(), the one with the movement on every date (`fit`): the models of
+        fit1d_network() and fit1d() hold a rate only, and a ValueError says so. It adds one float32 column per date of the model,
+        named as TRE names them, `d` and YYYYMMDD (d20181017), radians. What they hold is chosen by `compact`:
+
+        - compact=False (default): the date values, the model's movement from the first date (rate and `fit`; no height) plus what
+          the fit left of the pixel's own phase around it (the model's `phase`), in (-pi, pi]: a date is never farther than half a
+          cycle from the model. The residual phase that the PS of a network share on a date is not in the values: the fit solved
+          it and took it off. The first date is not zero.
+        - compact=True: the model's movement alone, the rate and the `fit` from the first date, where it is zero. It holds none of
+          the noise of the dates and is the line to draw through them.
+
+        The model holds where its line stands from the phase of the reference date (the smallest baseline). The dates and their
+        values are the model's own: this stack is the one the model was solved from, it gives the grid and the chunks and its
+        phases are not read; a stack of other dates is a ValueError. Pixels of level 2 cover a map and have no series: their
+        dates are NaN, and their height is the one of the pixel they resemble.
 
         `rmse` is the model's without dates: the phase noise that the coherence of the pixel's arcs stands for. With dates=True
-        it is measured on the pixel's own series: sqrt(sum r^2 / (dates - 1)), r what a line and an annual fitted to the date
-        columns leave. It says how noisy the series is; a step or an acceleration of the ground is in it too. NaN for 4 dates
-        or fewer.
+        it is measured on the pixel's own series, whatever `compact` is: sqrt(sum r^2 / (dates - 1)), r what a line fitted to the
+        date values leaves after the model's `fit` is taken out. It says how noisy the series is. NaN for 2 dates or fewer, and at level 2.
 
-        A partition of the table is one chunk of a burst of this stack; each stack chunk is read once and only its solved
-        pixels are kept.
+        A partition of the table is one chunk of a burst of this stack, and only its solved pixels are kept.
 
         Parameters
         ----------
         model : Batch
             The model: `velocity`, `height` and what else the fit wrote.
         dates : bool, optional
-            Add the date columns and make `rmse` the scatter of every pixel's own series. Default False.
+            Add a column per date. Default False.
+        compact : bool, optional
+            With dates=True, what the date columns hold: False (default) the pixel's own date values, True the model's
+            movement alone. `rmse` is the scatter of the pixel's own date values in both.
 
         Returns
         -------
@@ -737,10 +746,11 @@ class Stack:
         --------
         >>> table = stack.to_table(model)
         >>> stack.to_table(model).displacement_los(units='mm').to_geopackage('insardev.gpkg')
-        >>> table = stack.drop_vars('VH').to_table(model, dates=True).compute()
+        >>> dots = stack.to_table(model, dates=True).compute()
+        >>> line = stack.to_table(model, dates=True, compact=True).compute()
         """
         from .Table import Table
-        return Table._from_model(self, model, dates)
+        return Table._from_model(self, model, dates, compact)
 
     def predict(self, model, baseline: 'str | None' = 'BPR', ref=None, vars=None, strict: bool = True) -> 'Batch':
         # an insardev_polsar trend3d() FIELD is evaluated by its predict3d() at the stack's pixels and elevation,

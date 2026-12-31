@@ -700,7 +700,6 @@ class Batch(BatchCore):
 
     def fit1d(self, threshold: float = 0.0, weight=None, baseline: str = 'BPR',
               max_dh: float = 30.0,
-              max_seasonal: float = 0.0,
               debug: bool = False) -> 'Batch':
         """
         Full per-pixel model on UNWRAPPED per-PAIR phase: the line over the dates.
@@ -716,10 +715,9 @@ class Batch(BatchCore):
         same absolute-time model differenced at two epochs,
 
             phi_p = -velocity * dt_p - height * ele2phase_p
-                    - Re(seasonal) * dcos_p - Im(seasonal) * dsin_p
 
-        with dt = t_rep - t_ref, ele2phase_p = dBPR_p / median(R sin(incidence)),
-        and dcos_p = cos(2 pi t_rep) - cos(2 pi t_ref). Per pixel, the pairs are
+        with dt = t_rep - t_ref, ele2phase_p = dBPR_p / median(R sin(incidence)).
+        Per pixel, the pairs are
         first solved into a per-date series (weighted least squares of the pairs
         on their dates), and the model is fitted to that series with every date
         weighted equally, as BatchComplex.fit1d() and fit1d_network() weight
@@ -764,8 +762,8 @@ class Batch(BatchCore):
         ----------
         threshold : float
             Gate on `coherence`, the NETWORK temporal coherence of the pairs a pixel uses (MintPy's
-            temporalCoherence, Pepe and Lanari 2006): a pixel below it has velocity, height and
-            seasonal NaN, `coherence` and `rmse` kept. The default 0 is no gate: every fitted pixel
+            temporalCoherence, Pepe and Lanari 2006): a pixel below it has velocity and
+            height NaN, `coherence` and `rmse` kept. The default 0 is no gate: every fitted pixel
             within the bounds is returned with its `coherence` (fit1d is the fast estimator; gate
             per case with a threshold, or use fit1d_network() for gated, precise work).
 
@@ -797,12 +795,10 @@ class Batch(BatchCore):
             Pass None to ask for that fit deliberately -- which is only right
             when the topographic phase is already removed -- and `height` then
             comes back NaN.
-        max_dh, max_seasonal : float
-            In metres and in mm of LOS half-amplitude. BOTH ENTER THE FIT, which
-            is why they are arguments: `max_dh` sets the shrinkage prior on the
-            DEM-error column -- sigma_dh = max_dh/3, a property of the terrain
-            model -- and `max_seasonal=0` leaves the annual out of the design
-            entirely rather than filtering it afterwards.
+        max_dh : float
+            In metres. IT ENTERS THE FIT, which is why it is an argument: it
+            sets the shrinkage prior on the DEM-error column -- sigma_dh =
+            max_dh/3, a property of the terrain model.
 
             `max_dh` GATES THE PRIOR, NOT THE ANSWER, which is the distinction
             that decides what belongs in this signature. A height solving beyond
@@ -817,23 +813,17 @@ class Batch(BatchCore):
             solved answer. `model.velocity.where(...)` does that at the call
             site, where it cannot silently empty a subsiding scene.
 
-            Neither is a search range: the objective is convex on unwrapped
+            It is not a search range: the objective is convex on unwrapped
             phase, so there is no lattice to size and no guard band to keep a
             peak off a boundary -- which is why step_dh and step_dv have no
             counterpart in this signature either. Nothing is clipped; a height
             outside `max_dh` is reported as NaN, not pinned to the edge.
-
-            The annual is identifiable only when the pairs sample different
-            times of year. Over a span well short of one, the annual columns
-            collapse onto the rate column; the design report below states by
-            how much rather than letting the split look decided.
         debug : bool
             Print the design report of every burst: the pair and parameter
             counts and the per-radian sigma_velocity and sigma_height, once
             per radian of per-date noise and once per radian of pair-only
             (closure) noise. Without it the report is printed only when
-            sigma_velocity is not finite or
-            the annual inflates the rate by more than x3. Default False.
+            sigma_velocity is not finite. Default False.
 
         Returns
         -------
@@ -843,30 +833,23 @@ class Batch(BatchCore):
 
               `velocity`   rad/yr
               `height`     rad per unit ele2phase, NaN with no baseline
-              `seasonal`   complex rad, 0 when max_seasonal=0
               `coherence`  network temporal coherence of the pairs (see `threshold`), 0..1
               `rmse`       residual of the reported linear model over the pairs kept, radians, n/(n-k) inflated
 
-            The model carries no epoch. Rate and height need none (a pair is a
-            difference), and the annual is built on CALENDAR time: its columns
-            run on years = (days since 1970-01-01) / 365.25, so `seasonal` has
-            the phase of the calendar year whatever date the pair set starts
-            on, and a model fitted on one stack is removed from another with no
-            origin to agree on. The phase phi of seasonal = |s| exp(i phi) puts
-            the peak of the annual |s| cos(2 pi t - phi) phi / (2 pi) of a year
-            after 1 January, to within a day.
+            The model carries no epoch: rate and height need none (a pair is a
+            difference).
 
             The model keeps the data's (y, x) chunks: one task per block holds all its pairs; chunk2d() sizes the blocks.
 
             NO `conncomp`: every pixel is solved alone.
 
-            A pixel refused by `max_dh` or by `threshold` has velocity, height and seasonal NaN
+            A pixel refused by `max_dh` or by `threshold` has velocity and height NaN
             while `coherence` and `rmse` survive, which is _1d_arc_fit()'s
             convention: they describe the fit that was attempted, and a caller
             diagnosing why a pixel was refused needs them.
 
             A pixel the cycle check leaves with no more kept pairs than k has
-            velocity, height, seasonal and rmse NaN and keeps `coherence`: its
+            velocity, height and rmse NaN and keeps `coherence`: its
             pairs are coherent, a skipped pair left too few to fit, and the
             count of such pixels is the count of coherent pixels it degraded.
 
@@ -922,9 +905,8 @@ class Batch(BatchCore):
             pd_ = (np.asarray(pd.to_datetime(da_.coords['rep'].values).values)
                    .astype('datetime64[D]').astype(np.float64))
             # the rate time: years about the median acquisition (utils_fit1d.pair_time_origin;
-            # t_rep - t_ref needs no origin). The annual runs on calendar years instead
+            # t_rep - t_ref needs no origin)
             t0_day, t_ref, t_rep = utils_fit1d.pair_time_origin(rd, pd_)
-            cal_ref, cal_rep = utils_calendar.calendar_years(rd), utils_calendar.calendar_years(pd_)
             # the pairs' date indices: the network the coherence is taken over
             pair_dates = utils_fit1d.fit1d_pair_dates(rd, pd_)
             n_pairs_, rank_, n_dates_ = utils_fit1d.fit1d_closed_loops(pair_dates)
@@ -990,7 +972,7 @@ class Batch(BatchCore):
             # THE PAIR CONVENTION, which is this method's own -- pairs are not
             # a per-date stack and this fit is not BatchComplex.fit1d.
             #
-            #   phi_p = +velocity*dt - height*ele2phase_p + annual
+            #   phi_p = +velocity*dt - height*ele2phase_p
             #
             # `velocity` is the rate of LOS displacement expressed in radians
             # (utils_fit1d.fit1d_pair_design): the sense lstsq() works in, and the
@@ -999,10 +981,9 @@ class Batch(BatchCore):
             # everything else -- radians per unit ele2phase -- and the metres only
             # ever appear in the diagnostic printed below.
             has_h = e2p is not None
-            fit_seasonal = bool(max_seasonal and max_seasonal > 0)
-            A = utils_fit1d.fit1d_pair_design(e2p, t_ref, t_rep, fit_seasonal, cal_ref, cal_rep)
+            A = utils_fit1d.fit1d_pair_design(e2p, t_ref, t_rep)
             # the same columns per date: the model is fitted over the dates (utils_fit1d.fit1d_pairs)
-            G = utils_fit1d.fit1d_date_design(e2p, rd, pd_, t0_day, fit_seasonal)
+            G = utils_fit1d.fit1d_date_design(e2p, rd, pd_, t0_day)
             k = A.shape[1]
             if A.shape[0] < k + 1:
                 raise ValueError(
@@ -1011,17 +992,14 @@ class Batch(BatchCore):
             # HOW WELL THE DATES DETERMINE EACH PARAMETER, decided once, because
             # the network and the design are the same for every pixel (equal
             # weights). This is not the residual -- `rmse` is that, and the two
-            # are independent. A short stack fitted with an annual returns an
-            # UNBIASED rate with a huge variance while the fit looks excellent:
-            # the rate is meaningless and no residual statistic can say so.
+            # are independent.
             # The factor depends on the noise (utils_fit1d.fit1d_precision):
             # noise independent per pair gives Var(theta) = sigma^2 M M', noise
             # shared by every pair of a date (atmosphere) gives
             # sigma^2 (Gc' Gc)^-1, and the network moves the two apart in
             # either direction, so both are printed, each named by its noise.
-            s_v, s_h, vif, d_v, d_h = utils_fit1d.fit1d_precision(pair_dates, G, has_h, fit_seasonal, meter2rad)
-            terms = 'velocity' + (', height' if has_h else '') \
-                + (', seasonal' if fit_seasonal else '')
+            s_v, s_h, d_v, d_h = utils_fit1d.fit1d_precision(pair_dates, G, has_h, meter2rad)
+            terms = 'velocity' + (', height' if has_h else '')
             msg = (f"fit1d('{key}'): {A.shape[0]} pairs, {k} parameters "
                    f"({terms})\n"
                    f"  per radian of per-date noise the design gives "
@@ -1029,17 +1007,9 @@ class Batch(BatchCore):
                    + (f", sigma_height {d_h:.3f} m" if has_h else "")
                    + f"\n  per radian of pair-only (closure) noise the design gives "
                    f"sigma_velocity {s_v:.3f} mm/yr"
-                   + (f", sigma_height {s_h:.3f} m" if has_h else "")
-                   + (f"; the annual inflates the rate by x{vif:.2f}"
-                      if fit_seasonal else ""))
-            if debug or not np.isfinite(s_v) or vif > 3.0:
+                   + (f", sigma_height {s_h:.3f} m" if has_h else ""))
+            if debug or not np.isfinite(s_v):
                 print(msg, flush=True)
-            if vif > 3.0:
-                print("  the annual is NOT separable from the rate on this "
-                      "pair set -- too short a span for them to differ. The "
-                      "rate stays unbiased but its error grows by that factor; "
-                      "pass max_seasonal=0 if the annual is not wanted.",
-                      flush=True)
 
             # the data's chunks as given: no tiles of the library's own (the user's chunking decides)
             d_in = da_.data.chunks
@@ -1058,14 +1028,14 @@ class Batch(BatchCore):
 
             # the per-block kernel is utils_fit1d.fit1d_pairs_planes; the defaults
             # bind this key's values now, the graph runs later
-            def _blk(b, wb=None, _A=A, _G=G, _hh=has_h, _se=fit_seasonal, _m2r=meter2rad,
-                     _mh=max_dh, _ms=max_seasonal, _thr=threshold, _pd=pair_dates):
-                return utils_fit1d.fit1d_pairs_planes(b, _A, _G, wb, _hh, _se, _mh, _ms, _m2r, _thr, _pd)
+            def _blk(b, wb=None, _A=A, _G=G, _hh=has_h, _m2r=meter2rad,
+                     _mh=max_dh, _thr=threshold, _pd=pair_dates):
+                return utils_fit1d.fit1d_pairs_planes(b, _A, _G, wb, _hh, _mh, _m2r, _thr, _pd)
 
             # ONE TASK PER (y, x) BLOCK OF THE DATA, its pairs contracted inside (as BatchComplex.fit1d): the model keeps the data's (y, x) chunks.
             # The pair blocks of a chunk reach the task as lists (concatenate=False) and are never joined: a joined copy would hold the pairs of the chunk twice
             args = (d_dask, 'pyx') if w_dask is None else (d_dask, 'pyx', w_dask, 'pyx')
-            res = da.blockwise(_blk, 'nyx', *args, new_axes={'n': 5}, concatenate=False, dtype=np.complex64,
+            res = da.blockwise(_blk, 'nyx', *args, new_axes={'n': 4}, concatenate=False, dtype=np.complex64,
                                meta=np.empty((0, 0, 0), np.complex64))
 
             coords = {kk: vv for kk, vv in da_.coords.items()
@@ -1073,9 +1043,8 @@ class Batch(BatchCore):
             mvars = {}
             for nm_, arr_ in (('velocity', res[0].real.astype(np.float32)),
                               ('height', res[1].real.astype(np.float32)),
-                              ('seasonal', res[2].astype(np.complex64)),
-                              ('coherence', res[3].real.astype(np.float32)),
-                              ('rmse', res[4].real.astype(np.float32))):
+                              ('coherence', res[2].real.astype(np.float32)),
+                              ('rmse', res[3].real.astype(np.float32))):
                 mvars[nm_] = xr.DataArray(arr_, dims=('y', 'x'), coords=coords)
             mds = xr.Dataset(mvars, attrs=ds.attrs)
             if 'spatial_ref' in ds.coords:
@@ -1102,28 +1071,20 @@ class Batch(BatchCore):
         A PAIRS batch gets PER-PAIR phase, rebuilt in the pair convention the
         model is published in, so it subtracts from the pairs directly:
 
-            phi_p = velocity*dt_p - height*ele2phase_p
-                    + Re(seasonal)*dcos_p + Im(seasonal)*dsin_p
-                    + acceleration/2*dq_p
+            phi_p = velocity*dt_p - height*ele2phase_p + dpath_p
 
-        The acceleration term is there when the model has the variable (a
-        fit3d_network() model): dq_p is the difference of the fit's curve
-        between the pair's dates (per date: its value), rebuilt on any date
-        from the two attributes the fit wrote on the variable, `centre` and
-        `slope` (utils_fit1d.acceleration_curve). A model without the variable
-        predicts as before.
+        dpath_p is the difference of
+        the movement the model's `fit` holds around the mean rate, between the
+        pair's dates (per date: its value; utils_fit1d.movement_path). A model
+        without `fit` predicts without it.
 
-        A per-DATE batch gets per-date phase, which runs OPPOSITE in velocity
-        and seasonal -- an SLC phase is -(4pi/lambda)r while a pair
-        ref*conj(rep) carries +m2r*dr -- and identical in height, whose
-        per-date term +height*ele2phase_d already differences to
-        -height*ele2phase_p. That asymmetry is why no global sign converts one
-        into the other.
+        A per-DATE batch gets velocity * t_d - height * ele2phase_d + path_d,
+        the phase of a pair of the origin date and the date: the difference of
+        two dates is their pair's. The phase of the stack's own dates (an SLC
+        phase is -(4pi/lambda)r) runs opposite to it.
 
-        The model carries no epoch, and none is needed. The annual term runs on
-        CALENDAR time, (days since 1970-01-01) / 365.25, the time of the fit's
-        annual columns, so a model fitted on one stack is removed from any other
-        with the same phase. A pair prediction uses no origin at all (the rate
+        The model carries no epoch, and none is needed. The movement of `fit` runs on
+        CALENDAR time, so a model fitted on one stack is removed from any other. A pair prediction uses no origin at all (the rate
         is t_rep - t_ref). A per-date prediction takes the origin of its velocity
         term from the predicted stack: the date of the smallest |BPR| of the
         stack, whatever `baseline` says, the first date without BPR; it sets the
@@ -1134,7 +1095,7 @@ class Batch(BatchCore):
         Parameters
         ----------
         model : Batch
-            Output of fit1d() or fit1d_network(): `velocity`, `height`, `seasonal`.
+            Output of fit1d() or fit1d_network(): `velocity`, `height`.
         baseline : str
             Per-pair or per-date perpendicular baseline, default 'BPR'. None
             drops the height term -- a prediction of the deformation alone,
@@ -1211,7 +1172,7 @@ class Batch(BatchCore):
                       .astype('datetime64[D]').astype(np.float64))
                 pd_ = (np.asarray(pd.to_datetime(da_.coords['rep'].values).values)
                        .astype('datetime64[D]').astype(np.float64))
-                # a pair needs no origin: the rate is t_rep - t_ref and the annual is calendar time
+                # a pair needs no origin: the rate is t_rep - t_ref and the path is on calendar time
                 t_ref = utils_calendar.calendar_years(rd)
                 t_rep = utils_calendar.calendar_years(pd_)
             else:
@@ -1242,22 +1203,13 @@ class Batch(BatchCore):
 
             vel = mds['velocity'].data
             hgt = mds['height'].data
-            # OPTIONAL: fit1d_network() fits an annual term and fit1d() does not, and
-            # a model without the variable HAS none rather than an unknown one.
-            sea = mds['seasonal'].data if 'seasonal' in mds else None
-            # OPTIONAL as the annual: only fit3d_network() fits an acceleration, on a curve its two attributes rebuild
-            acc = curve = None
-            if 'acceleration' in mds:
-                acc = mds['acceleration'].data
-                _at = mds['acceleration'].attrs
-                curve = lambda cal: utils_fit1d.acceleration_curve(cal, _at['centre'], _at['slope'])
+            # OPTIONAL: the movement around the rate
+            path = dict(fit=mds['fit'].data, at=utils_fit1d.movement_dates(mds['fit'])) if 'fit' in mds else {}
             if per_pair:
-                # t_ref, t_rep are calendar years: the annual runs on them as they are
-                pred = (utils_fit1d.predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p) if acc is None else
-                        utils_fit1d.predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p, acc=acc, q_ref=curve(t_ref), q_rep=curve(t_rep)))
+                # t_ref, t_rep are calendar years: the path is read on them as they are
+                pred = utils_fit1d.predict_pairs(vel, hgt, t_ref, t_rep, e2p, **path)
             else:
-                pred = (utils_fit1d.predict_dates(vel, hgt, sea, t_d, e2p, t_cal) if acc is None else
-                        utils_fit1d.predict_dates(vel, hgt, sea, t_d, e2p, t_cal, acc=acc, q=curve(t_cal)))
+                pred = utils_fit1d.predict_dates(vel, hgt, t_d, e2p, t_cal, **path)
             if ref is not None:
                 if per_pair:
                     raise TypeError(
@@ -1368,7 +1320,7 @@ class Batch(BatchCore):
         Parameters
         ----------
         model : Batch
-            Output of fit1d() or fit1d_network(): `velocity`, `height`, `seasonal`.
+            Output of fit1d() or fit1d_network(): `velocity`, `height`.
         baseline : str or None
             Per-pair perpendicular baseline carrying the height term. Default
             'BPR'. Pass None when topography is already gone from these pairs,
@@ -1397,7 +1349,7 @@ class Batch(BatchCore):
                     f"by construction -- a per-date complex stack wants "
                     f"BatchComplex.mix(), which removes a per-pixel constant "
                     f"this form has no need of.")
-        # the rate, the annual and the acceleration are in both predictions and cancel: the phase and the height term are
+        # the rate and the path are in both predictions and cancel: the phase and the height term are
         # left (utils_fit1d.mix_pairs()). predict() gives the grid and the coordinates, its planes are not in the graph
         import numpy as np
         from . import utils_dask, utils_fit1d
@@ -1417,8 +1369,7 @@ class Batch(BatchCore):
                 e2p = utils_fit1d.elevation_to_phase(bp, float(np.asarray(ds['radar_wavelength'].values).ravel()[0]), _ep_all[key])
             if da_.chunks and mds['velocity'].chunks and mds['velocity'].chunks != da_.chunks[1:]:
                 moved.append('model')
-            mixed = utils_fit1d.mix_pairs(da_.data, mds['velocity'].data, mds['height'].data,
-                                          mds['acceleration'].data if 'acceleration' in mds else None, e2p)
+            mixed = utils_fit1d.mix_pairs(da_.data, mds['velocity'].data, mds['height'].data, e2p)
             res = BatchCore._form(disp[key], {pol: vars_[pol].copy(data=mixed)},
                                   attrs=disp[key].attrs)
             # the coordinates the operands carry and the disp does not (BPR, the baselines and
@@ -1468,7 +1419,7 @@ class Batch(BatchCore):
 
         `{burst_id: value}`, and it reads NO radar grids. `azi`, `rng` and `ele` are the special rasters
         `transform()` carries; a caller turning an ARGUMENT LIMIT into phase -- a height bound in metres into a
-        lattice step (`err_dh`, `max_dh`, `step_dh` and the height floor of `fit3d_network()`), the baseline into
+        lattice step (`max_dh` and `step_dh` of `fit3d_network()`), the baseline into
         the height column of `fit1d()` -- must not depend on them, and PAIR data does not have them at all.
         Results are a different matter: they come out in radians and `displacement_los()` converts them with the
         full pixelwise geometry.
@@ -1762,7 +1713,7 @@ class Batch(BatchCore):
             raise KeyError('Missing radar_wavelength in transform')
         return wavelength
 
-    def displacement_los(self, transform: 'Batch | Stack', units: str = 'm') -> 'Batch':
+    def displacement_los(self, transform: 'Batch | Stack', units: str = 'm', offset: float = 0.0) -> 'Batch':
         """Compute line-of-sight displacement from unwrapped phase.
 
         Every grid is multiplied by one scale: right for a phase and for one plane of a model such as
@@ -1776,18 +1727,22 @@ class Batch(BatchCore):
             or a Stack (will call .transform() internally).
         units : str, optional
             'm' (default) for meters or 'mm' for millimeters.
+        offset : float, optional
+            A constant rate added to the `velocity` of a model, in `units` per year, as in
+            `stack.to_table(model).displacement_los()`. Only for `velocity`: any other grid raises a ValueError. Default 0.
 
         Returns
         -------
         Batch
             LOS displacement grids (in units), lazily scaled by the mission wavelength. A complex grid
-            (a fit's `seasonal`) stays complex: both its parts are scaled.
+            stays complex: both its parts are scaled.
 
         Examples
         --------
         >>> disp_los = unwrapped.displacement_los(stack)
         >>> disp_los = unwrapped.displacement_los(stack.transform())
         >>> disp_mm = unwrapped.displacement_los(stack, units='mm')
+        >>> velocity = model[['velocity']].displacement_los(stack, units='mm', offset=-4)
         """
         import os
         import warnings
@@ -1815,10 +1770,14 @@ class Batch(BatchCore):
             grids = BatchCore._grid_vars(phase_ds) if isinstance(phase_ds, xr.Dataset) else None
             # a Dataset's variables, or a DataArray as its own one
             for var_name, data in BatchCore._vars_of(phase_ds).items():
-                if grids is not None and var_name not in grids:
+                if grids is not None and (var_name not in grids or data.dtype.kind == 'V'):
                     disp_vars[var_name] = data
                     continue
                 disp_vars[var_name] = ug.phase_to_los(data, wavelength, units)
+                if offset:
+                    if var_name != 'velocity':
+                        raise ValueError(f'displacement_los(): offset is a rate, for velocity only; got {var_name}')
+                    disp_vars[var_name] = (disp_vars[var_name] + offset).astype(disp_vars[var_name].dtype)
             # a DataArray in, a DataArray out
             out[key] = BatchCore._form(phase_ds, disp_vars, coords=phase_ds.coords, attrs=phase_ds.attrs)
 

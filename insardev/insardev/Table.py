@@ -21,7 +21,7 @@ _FOOTPRINT_HEIGHT = 1000.0
 _DATES_MB = 4
 
 # the model's variables that become columns as they are, in the table's order
-_PLANES = ('level', 'conncomp', 'velocity', 'height', 'coherence', 'rmse', 'acceleration')
+_PLANES = ('level', 'conncomp', 'velocity', 'height', 'coherence', 'rmse')
 
 
 class _Rows:
@@ -285,22 +285,19 @@ class Table:
     @staticmethod
     def _meta(planes, dates, crs):
         """The empty GeoDataFrame of the table: its columns, in order, and their dtypes. `planes` is {name: dtype} of the
-        model's variables, `dates` the names of the date columns (float32), `crs` anything geopandas takes.
+        model's variables, `dates` the names of the columns per date (float32), `crs` anything geopandas takes.
 
         `y`, `x` (float64), `burst` (text), then what the model has of `level` and `label` (its `conncomp`), `velocity`,
-        `height`, `coherence`, `rmse`, `acceleration`, and `seasonal_amplitude`, `seasonal_phase` (float32) of its
-        `seasonal`; the date columns; the point `geometry`.
+        `height`, `coherence`, `rmse`; the columns per date; the point `geometry`.
 
-        >>> m = Table._meta({'velocity': 'float32', 'conncomp': 'int8', 'seasonal': 'complex64'}, ['2018-10-17'], 'EPSG:32633')
+        >>> m = Table._meta({'velocity': 'float32', 'conncomp': 'int8'}, ['d20181017'], 'EPSG:32633')
         >>> list(m.columns)
-        ['y', 'x', 'burst', 'label', 'velocity', 'seasonal_amplitude', 'seasonal_phase', '2018-10-17', 'geometry']
+        ['y', 'x', 'burst', 'label', 'velocity', 'd20181017', 'geometry']
         """
         import geopandas as gpd
         import pandas as pd
         cols = [('y', np.float64), ('x', np.float64), ('burst', str)]
         cols += [('label' if name == 'conncomp' else name, planes[name]) for name in _PLANES if name in planes]
-        if 'seasonal' in planes:
-            cols += [('seasonal_amplitude', np.float32), ('seasonal_phase', np.float32)]
         cols += [(name, np.float32) for name in dates]
         df = pd.DataFrame({name: pd.Series(dtype=dtype) for name, dtype in cols})
         return gpd.GeoDataFrame(df, geometry=gpd.GeoSeries([], crs=crs), crs=crs)
@@ -311,73 +308,75 @@ class Table:
         return np.isfinite(velocity)
 
     @staticmethod
-    def _measured(mask, level):
-        """The solved pixels of a block (`mask`) that have a series of their own: levels 0 and 1. A pixel of level 2 holds the
-        rate of the solved pixel it resembles, for the coverage of a map."""
-        return mask & (level < 2)
+    def _rows(mask, planes):
+        """The values of the pixels of `mask` of one block of the model: {name: (pixels,)}."""
+        return {name: np.asarray(plane)[mask] for name, plane in planes.items()}
 
     @staticmethod
-    def _pick(block, mask):
-        """The series of the pixels of `mask` of one block of the stack, (dates of the block, pixels) in row-major order."""
-        return block[:, mask]
+    def _dated(names):
+        """{name: its date} of the names of date columns among `names`: `d` and YYYYMMDD of a calendar date, as TRE names them.
 
-    @staticmethod
-    def _series(picks, planes, frame):
-        """The date values (dates, pixels) of the solved pixels, float32 radians in the model's sign: the model's trend from
-        the first date plus what the pixel's own phase leaves around the model.
-
-        `picks` are the pixels' series a block of dates each ((dates, pixels) complex, the stack's phase), `planes` the
-        model's values at the pixels ({name: (pixels,)}: `velocity`, `height` and what it has of `acceleration` and
-        `seasonal`) and `frame` the stack's dates: `dt` years since the first date, `e2p` the height-to-phase factor per
-        date, `car` exp(2j pi calendar years), and with an acceleration its curve `q`
-        (utils_fit1d.acceleration_curve). value[d] = trend[d] - angle(r[d] conj(mean_d r)), with
-        trend[d] = velocity dt[d] + acceleration / 2 (q[d] - q[0]) + Re(seasonal conj(car[d] - car[0])) and
-        r[d] = phase[d] exp(1j model[d]), the model with its height term -height e2p[d]: the residual of BatchComplex.mix(),
-        wrapped to (-pi, pi], around the pixel's mean phasor. A NaN height or seasonal contributes nothing, as in predict().
-        The pixels are computed a block at a time (`_DATES_MB`): the float64 arrays exist for one block.
-
-        >>> f = dict(dt=np.array([0., .5]), e2p=np.array([0., 1.]), car=np.ones(2, np.complex128))
-        >>> p = dict(velocity=np.array([2.], np.float32), height=np.array([0.], np.float32))
-        >>> Table._series([np.exp(-1j * np.array([[0.1], [1.2]])).astype(np.complex64)], p, f).round(3).tolist()
-        [[-0.05], [1.05]]
+        >>> Table._dated(['velocity', 'd20181017', 'd20181345', 'dates'])
+        {'d20181017': np.datetime64('2018-10-17')}
         """
-        series = picks[0] if len(picks) == 1 else np.concatenate(picks, axis=0)
-        dt, e2p, car = (np.asarray(frame[name])[:, None] for name in ('dt', 'e2p', 'car'))
-        dcar = np.conj(car - car[0])
-        q = np.asarray(frame['q'], np.float64)[:, None] if 'acceleration' in planes else None
-        out = np.empty(series.shape, np.float32)
-        step = max(1, int(_DATES_MB * 1024 * 1024 // (8 * max(1, series.shape[0]))))
-        for c0 in range(0, series.shape[1], step):
-            sl = slice(c0, c0 + step)
-            trend = np.asarray(planes['velocity'][sl], np.float64)[None] * dt
-            model = trend - np.nan_to_num(np.asarray(planes['height'][sl], np.float64))[None] * e2p
-            if q is not None:
-                half = 0.5 * np.asarray(planes['acceleration'][sl], np.float64)[None]
-                trend, model = trend + half * (q - q[0]), model + half * q
-            if 'seasonal' in planes:
-                sea = np.nan_to_num(np.asarray(planes['seasonal'][sl], np.complex128))[None]
-                trend, model = trend + np.real(sea * dcar), model + np.real(sea * np.conj(car))
-            r = series[:, sl] * np.exp(1j * model)
-            out[:, sl] = trend - np.angle(r * np.conj(np.nanmean(r, axis=0)))
+        import datetime
+        out = {}
+        for name in names:
+            if isinstance(name, str) and len(name) == 9 and name[0] == 'd' and name[1:].isdigit():
+                try:
+                    out[name] = np.datetime64(datetime.date(int(name[1:5]), int(name[5:7]), int(name[7:9])))
+                except ValueError:
+                    pass
         return out
 
     @staticmethod
+    def _series(planes, frame):
+        """(values, movement), (dates, pixels) float32 radians in the model's sign: the date values of the solved pixels and the movement
+        of the model from the first date, movement[d] = velocity dt[d] + path[d] - path[0] (the path of the model's `fit`,
+        utils_fit1d.movement_path()). A value is the movement and what the pixel's own phase leaves around the model on the date
+        (the model's `phase`, its bytes read as the path's are: utils_spiht.spiht_series()).
+
+        `planes` are the model's values at the pixels ({name: (pixels,)}) and `frame` its dates: `dt` years since the first one, `fit`
+        those of the `fit`. The pixels are computed a block at a time (`_DATES_MB`): the float64 arrays exist for one block.
+
+        >>> from insardev.utils_spiht import spiht_write
+        >>> f, c = dict(dt=np.array([0., .5]), fit=np.array([0., .5])), np.zeros(10, np.uint8)
+        >>> spiht_write(np.array([0., .1]), c)
+        >>> p = dict(velocity=np.array([2.], np.float32), fit=np.zeros(1, 'V10'), phase=c.view('V10'))
+        >>> values, movement = Table._series(p, f)
+        >>> values.round(3).tolist(), movement.round(3).tolist()
+        ([[0.0], [1.100000023841858]], [[0.0], [1.0]])
+        """
+        from . import utils_fit1d
+        from .utils_spiht import spiht_series
+        n, pixels = len(frame['dt']), len(planes['velocity'])
+        out, moved = np.empty((n, pixels), np.float32), np.empty((n, pixels), np.float32)
+        step = max(1, int(_DATES_MB * 1024 * 1024 // (8 * max(1, n))))
+        for c0 in range(0, pixels, step):
+            sl = slice(c0, c0 + step)
+            path = utils_fit1d.movement_path(planes['fit'][sl], frame['fit'], frame['dt'], constant=True)
+            trend = np.asarray(planes['velocity'][sl], np.float64)[None] * np.asarray(frame['dt'])[:, None] + path - path[0]
+            codes = np.ascontiguousarray(planes['phase'][sl])
+            out[:, sl], moved[:, sl] = trend + spiht_series(codes.view(np.uint8).reshape(len(codes), -1), n), trend
+        return out, moved
+
+    @staticmethod
     def _rmse(values, frame):
-        """The scatter of every series of `values` (dates, pixels) around its own line and annual, float32 in their units:
-        sqrt(sum of the squared residuals / (dates - 1)). Around a least-squares fit of a constant, a rate and an annual, the
-        same for every pixel: the acceleration, a step and all the noise of the pixel stay in it. The dates are those the series
-        has; NaN for 4 of them or fewer (the fit is exact). `frame` as in `_series`.
+        """The scatter of every series of `values` (dates, pixels) around its own line, float32 in their units:
+        sqrt(sum of the squared residuals / (dates - 1)). Around a least-squares fit of a constant and a rate, the same for
+        every pixel: a step and all the noise of the pixel stay in it. The dates are those the series
+        has; NaN for 2 of them or fewer (the fit is exact). `frame` as in `_series`.
 
         >>> dt = np.arange(8) / 8
-        >>> f = dict(dt=dt, car=np.exp(2j * np.pi * dt))
-        >>> v = 3 * dt + np.cos(2 * np.pi * dt) + 0.1 * np.array([1, -1, 1, -1, 1, -1, 1, -1])
-        >>> Table._rmse(np.stack([v, v * np.nan], 1), f).round(3).tolist()
-        [0.099, nan]
+        >>> f = dict(dt=dt)
+        >>> v = 3 * dt + 0.1 * np.array([1, -1, 1, -1, 1, -1, 1, -1])
+        >>> Table._rmse(np.stack([v, v * np.nan], 1), f).astype(float).round(3).tolist()
+        [0.104, nan]
         >>> Table._rmse(np.stack([np.where(dt == 0.5, np.nan, 3 * dt)], 1), f).round(3).tolist()
         [0.0]
         """
-        dt, car = np.asarray(frame['dt'], np.float64), np.asarray(frame['car'])
-        basis = np.stack([np.ones_like(dt), dt, car.real, car.imag], axis=1)
+        dt = np.asarray(frame['dt'], np.float64)
+        basis = np.stack([np.ones_like(dt), dt], axis=1)
         out = np.full(values.shape[1], np.nan, np.float32)
         step = max(1, int(_DATES_MB * 1024 * 1024 // (8 * len(dt))))
         for c0 in range(0, values.shape[1], step):
@@ -388,56 +387,57 @@ class Table:
             for k in range(patterns.shape[1]):
                 at = np.flatnonzero(which.ravel() == k)
                 on = held[:, at[0]]
-                if on.sum() > 4:
+                if on.sum() > 2:
                     r = v[np.ix_(on, at)]
                     r -= basis[on] @ (np.linalg.pinv(basis[on]) @ r)
                     out[c0 + at] = np.sqrt((r * r).sum(axis=0) / (on.sum() - 1))
         return out
 
     @staticmethod
-    def _part(i, key, y, x, crs, mask, planes, dates=None, frame=None, picks=None):
+    def _part(i, key, y, x, crs, mask, rows, dates=None, frame=None, compact=False):
         """Partition `i` of the table: the solved pixels (`mask`) of one chunk of burst `key`, one row each in row-major order,
-        as `_meta` describes it, with its row index. `y`, `x` are the chunk's coordinate values, `planes` the model's blocks
-        of the chunk ({name: (y, x)}), and for the date columns `dates` their names, `frame` the stack's dates and `picks`
-        the series of the pixels of `_measured` (`_series`): the dates of the others are NaN. With the dates `rmse` is the
-        scatter of the row's own series (`_rmse`) in place of the model's.
+        as `_meta` describes it, with its row index. `y`, `x` are the chunk's coordinate values, `rows` the model's values at
+        these pixels (`_rows`), and for the columns per date `dates` their names and `frame` the model's dates (`_series`):
+        the pixels of level 2 have no series of their own, their dates are NaN. The date columns hold the pixel's own date
+        values, with `compact` the movement of the model alone; in both `rmse` is the scatter of the pixel's own series (`_rmse`)
+        around its `fit`, in place of the model's.
 
-        >>> pl = dict(velocity=np.array([[1., np.nan], [3., 4.]], np.float32), seasonal=np.array([[3 - 4j, 0], [-2j, 1 - 1e-12j]], np.complex64))
-        >>> t = Table._part(2, 'A', np.array([10., 9.]), np.array([5., 6.]), 'EPSG:32633', np.isfinite(pl['velocity']), pl)
-        >>> t.index.tolist(), t[['y', 'x', 'burst', 'velocity', 'seasonal_amplitude']].values.tolist()
-        ([2000000000, 2000000001, 2000000002], [[10.0, 5.0, 'A', 1.0, 5.0], [9.0, 5.0, 'A', 3.0, 2.0], [9.0, 6.0, 'A', 4.0, 1.0]])
-        >>> t['seasonal_phase'].round(3).tolist()
-        [5.356, 4.712, 0.0]
+        >>> pl = dict(velocity=np.array([[1., np.nan], [3., 4.]], np.float32))
+        >>> ok = np.isfinite(pl['velocity'])
+        >>> t = Table._part(2, 'A', np.array([10., 9.]), np.array([5., 6.]), 'EPSG:32633', ok, Table._rows(ok, pl))
+        >>> t.index.tolist(), t[['y', 'x', 'burst', 'velocity']].values.tolist()
+        ([2000000000, 2000000001, 2000000002], [[10.0, 5.0, 'A', 1.0], [9.0, 5.0, 'A', 3.0], [9.0, 6.0, 'A', 4.0]])
         """
         import geopandas as gpd
         import pandas as pd
+        from . import utils_fit1d
         iy, ix = np.nonzero(mask)
         n = len(iy)
-        planes = {name: np.asarray(plane)[iy, ix] for name, plane in planes.items()}
+        planes = rows
         py, px = np.asarray(y, np.float64)[iy], np.asarray(x, np.float64)[ix]
         cols = dict(y=py, x=px, burst=pd.Series(np.full(n, key, object), dtype=str))
         cols.update({'label' if name == 'conncomp' else name: planes[name] for name in _PLANES if name in planes})
-        if 'seasonal' in planes:
-            sea = planes['seasonal'].astype(np.complex128)
-            phase = np.mod(np.angle(sea), 2.0 * np.pi).astype(np.float32)
-            phase[phase == np.float32(2.0 * np.pi)] = 0.0  # an angle just below zero rounds up to float32(2 pi): the same angle as 0, kept inside [0, 2 pi)
-            cols.update(seasonal_amplitude=np.abs(sea).astype(np.float32), seasonal_phase=phase)
         if dates is not None:
-            own = planes['level'] < 2 if 'level' in planes else np.ones(n, bool)
-            # the series first: its working copy of the picks is freed before the full table of dates is allocated
-            series = Table._series(picks, {name: plane[own] for name, plane in planes.items()}, frame)
+            own = planes['level'] < 2
+            # the series first: its working arrays are freed before the full table of dates is allocated
+            series, moved = Table._series({name: plane[own] for name, plane in planes.items()}, frame)
             values = np.full((len(dates), n), np.nan, np.float32)
             values[:, own] = series
             del series
             if 'rmse' in cols:
-                cols['rmse'] = Table._rmse(values, frame)
+                around = values - utils_fit1d.movement_path(planes['fit'], frame['fit'], frame['dt'])
+                cols['rmse'] = Table._rmse(around, frame)
+                del around
+            if compact:
+                values[:, own] = moved
+            del moved
             cols.update({name: values[d] for d, name in enumerate(dates)})
         part = gpd.GeoDataFrame(pd.DataFrame(cols), geometry=gpd.points_from_xy(px, py), crs=crs)
         # the index is unnamed: a named index would be written to a file as a column
         return part.set_axis(pd.RangeIndex(i * _ROWS, i * _ROWS + n))
 
     @staticmethod
-    def _from_model(stack, model, dates) -> Table:
+    def _from_model(stack, model, dates, compact=False) -> Table:
         """Stack.to_table(), which see."""
         import dask
         import dask.array as da
@@ -451,34 +451,30 @@ class Table:
         geometry = Table._stack_geometry(stack, keys)
         data = BatchComplex(stack)
         crs = geometry[keys[0]]['crs']
-        solved, measured, pick, part = (dask.delayed(f, pure=True) for f in (Table._solved, Table._measured, Table._pick, Table._part))
-        parts, boxes, meta = [], [], None
+        solved, part, rows_of = (dask.delayed(f, pure=True) for f in (Table._solved, Table._part, Table._rows))
+        boxes, meta, parts = [], None, []
         for key in keys:
             mds, ds = model[key], data[key]
             if not (np.array_equal(mds['y'].values, ds['y'].values) and np.array_equal(mds['x'].values, ds['x'].values)):
                 raise ValueError(f'ERROR: to_table(): the model and the stack have different grids in burst {key}')
+            missing = [name for name in ('fit', 'phase', 'level', 'conncomp') if name not in mds]
+            if dates and missing:
+                raise ValueError(f'ERROR: to_table(dates=True) needs the model of fit3d_network(), {key} has no {missing[0]}')
             pols = {name: a for name, a in BatchCore._vars_of(ds).items() if a.dtype.kind == 'c' and set(a.dims) == {'date', 'y', 'x'}}
-            if dates and len(pols) != 1:
-                others = list(pols)[1:]
-                raise ValueError(f'ERROR: to_table(dates=True) takes one polarisation, {key} has {len(pols)}: '
-                                 f'use stack.drop_vars({others[0] if len(others) == 1 else others!r})')
-            phase = utils_fit1d._asdask(next(iter(pols.values())).transpose('date', 'y', 'x').data)
-            chunks = phase.chunks[1:]
-            names = [name for name in _PLANES + ('seasonal',) if name in mds]
-            names_dates, frame, blocks = None, None, None
+            chunks = utils_fit1d._asdask(next(iter(pols.values())).transpose('date', 'y', 'x').data).chunks[1:]
+            names = [name for name in _PLANES + ('fit', 'phase') if name in mds and (dates or name not in ('fit', 'phase'))]
+            names_dates, frame = None, None
             if dates:
-                days = np.asarray(ds['date'].values).astype('datetime64[D]')
-                names_dates = [str(d) for d in days]
+                # the dates and their values are the model's own: the stack it was solved from is expected
+                days = np.array(mds['phase'].attrs['dates'], 'datetime64[D]')
+                if not np.array_equal(days, np.asarray(ds['date'].values).astype('datetime64[D]')):
+                    raise ValueError(f'ERROR: to_table(dates=True): the dates of the stack are not the dates of the model in burst {key}')
+                names_dates = ['d' + str(d).replace('-', '') for d in days]
                 cal = utils_calendar.calendar_years(days.astype(np.float64))
-                baseline = np.asarray(ds['BPR'].values, dtype=np.float64)
-                frame = dict(dt=cal - cal[0], car=np.exp(2j * np.pi * cal),
-                             e2p=utils_fit1d.elevation_to_phase(baseline, geometry[key]['values']['radar_wavelength'], geometry[key]['centre']))
-                if 'acceleration' in mds:
-                    attrs = mds['acceleration'].attrs
-                    frame['q'] = utils_fit1d.acceleration_curve(cal, attrs['centre'], attrs['slope'])
-                blocks = phase.to_delayed()
+                frame = dict(dt=cal - cal[0])
+                frame['fit'] = utils_fit1d.movement_dates(mds['fit']) - cal[0]
             if meta is None:
-                meta = Table._meta({name: mds[name].dtype for name in names}, names_dates or [], crs)
+                meta = Table._meta({name: mds[name].dtype for name in names}, names_dates if dates else [], crs)
             planes = {}
             for name in names:
                 plane = mds[name].transpose('y', 'x').data
@@ -491,31 +487,31 @@ class Table:
             for a, (ya, yb) in enumerate(zip(y1 - chunks[0], y1)):
                 for b, (xa, xb) in enumerate(zip(x1 - chunks[1], x1)):
                     mask = solved(planes['velocity'][a, b])
-                    picks = None
-                    if dates:
-                        own = measured(mask, planes['level'][a, b]) if 'level' in planes else mask
-                        picks = [pick(blocks[d, a, b], own) for d in range(blocks.shape[0])]
-                    parts.append(part(len(parts), key, yv[ya:yb], xv[xa:xb], crs, mask, {name: planes[name][a, b] for name in names},
-                                      names_dates, frame, picks))
+                    rows = rows_of(mask, {name: planes[name][a, b] for name in names})
+                    parts.append(part(len(parts), key, yv[ya:yb], xv[xa:xb], crs, mask, rows, names_dates, frame, bool(compact)))
                     # the rectangle that covers every pixel of the chunk: each row's point lies inside it
                     boxes.append(box(xv[xa:xb].min() - hx, yv[ya:yb].min() - hy, xv[xa:xb].max() + hx, yv[ya:yb].max() + hy))
         divisions = tuple(i * _ROWS for i in range(len(parts) + 1))
         return Table(Table._lazy(parts, meta, gpd.GeoSeries(boxes, crs=crs), divisions), geometry)
 
     @staticmethod
-    def _to_los(table, units, geometry):
+    def _to_los(table, units, geometry, offset=0.0):
         """One part of the table (radians) as line-of-sight displacement, its points moved by their heights: see
         displacement_los(). `geometry` is {burst: (its radar geometry, the constant its fit took for elevation_phase())}."""
         import geopandas as gpd
+        from . import utils_calendar
         from . import utils_geometry as ug
-        from .utils_export import _tre_name
 
+        # the years of every date column since the first one, as the model counts them
+        dated = Table._dated(table.columns)
+        years = utils_calendar.calendar_years(np.array(list(dated.values()), 'datetime64[D]').astype(np.float64)) if dated else np.zeros(0)
+        years = dict(zip(dated, years - years.min(initial=np.inf)))
         columns = {}
         for name in table.columns:
             column = table[name]
-            if name in ('velocity', 'acceleration') or _tre_name(name) != name:
-                los = ug.phase_to_los(column, Table._wavelength(geometry), units)
-            elif name in ('rmse', 'seasonal_amplitude'):
+            if name == 'velocity' or name in years:
+                los = ug.phase_to_los(column, Table._wavelength(geometry), units) + offset * years.get(name, 1.0)
+            elif name == 'rmse':
                 # a magnitude: the minus sign of the LOS scale is undone
                 los = ug.phase_to_los(-column, Table._wavelength(geometry), units)
             elif name == 'height':
@@ -527,9 +523,6 @@ class Table:
                     los[rows] *= centre / ug.elevation_phase_points(geo, y[rows], x[rows])
                     y[rows], x[rows] = ug.height_shift(geo, y[rows], x[rows], los[rows].to_numpy())
                 columns.update(y=y, x=x, geometry=gpd.points_from_xy(x, y, crs=table.crs))
-            elif name == 'seasonal_phase':
-                # the minus sign turns the annual maximum into a minimum: half a year
-                los = np.mod(column.astype(np.float64) + np.pi, 2 * np.pi)
             else:
                 continue
             columns[name] = los.astype(column.dtype)
@@ -559,14 +552,13 @@ class Table:
         return gpd.GeoSeries([box(a - reach[0], b - reach[1], c + reach[0], d + reach[1]) for a, b, c, d in bounds],
                              index=footprints.index, crs=footprints.crs)
 
-    def displacement_los(self, units: str = 'm') -> Table:
+    def displacement_los(self, units: str = 'm', offset: float = 0.0) -> Table:
         """
         Convert the table from phase to line-of-sight displacement, positive toward the satellite.
 
         The one place that converts a model's values, of every fit (fit3d_network, fit1d_network, fit1d). The input is in
-        radians in the model's sign (positive away from the satellite). `velocity`, `acceleration` and the date columns
-        change sign and are in units; `rmse` and `seasonal_amplitude` are magnitudes in units; `seasonal_phase` (radians)
-        moves by half a year. Everything else is unchanged. A lazy table stays lazy. A converted table raises: it is not
+        radians in the model's sign (positive away from the satellite). `velocity` and the columns per date
+        change sign and are in units; `rmse` is a magnitude in units. Everything else is unchanged. A lazy table stays lazy. A converted table raises: it is not
         converted twice.
 
         `height` is always in metres above the DEM, positive up, by the exact geometry of every pixel. The points (`y`,
@@ -578,6 +570,10 @@ class Table:
         ----------
         units : str, optional
             'm' (default) for meters or 'mm' for millimeters; the rates are per year.
+        offset : float, optional
+            A constant rate added to the whole table, in `units` per year, positive toward the satellite: the velocities of a
+            model are relative, and it ties them to a stable area or an external reference. `velocity` takes it, and every
+            date column the motion it makes since the first date. Default 0.
 
         Returns
         -------
@@ -587,6 +583,7 @@ class Table:
         Examples
         --------
         >>> table = stack.to_table(model).displacement_los(units='mm')
+        >>> table = stack.to_table(model, dates=True).displacement_los(units='mm', offset=-4)
         """
         from . import utils_geometry as ug
 
@@ -598,9 +595,9 @@ class Table:
         ug.phase_to_los(np.zeros(0), Table._wavelength(geometry), units)
         frame = self._frame
         if not self._is_lazy():
-            return Table(Table._to_los(frame, units, geometry), self._geometry, units)
+            return Table(Table._to_los(frame, units, geometry, offset), self._geometry, units)
         footprints = frame.spatial_partitions
-        frame = frame.map_partitions(Table._to_los, units, geometry, meta=frame._meta)
+        frame = frame.map_partitions(Table._to_los, units, geometry, offset, meta=frame._meta)
         if footprints is not None:
             frame.spatial_partitions = Table._footprints_to_los(footprints, geometry) if 'height' in frame.columns else footprints
         return Table(frame, self._geometry, units)
@@ -608,10 +605,10 @@ class Table:
     def to_geopackage(self, filename: str, crs: str | int | None = 4326, layer: str | None = None,
                       overwrite: bool = True) -> None:
         """
-        Write the table to a GeoPackage as ONE layer, with the TRE column names.
+        Write the table to a GeoPackage as ONE layer.
 
-        The columns named by an ISO date become d + YYYYMMDD (2018-10-17 becomes d20181017); the other columns keep their
-        names. The points are reprojected to crs. A lazy table is computed.
+        Every column keeps its name: the date columns are named as TRE names them already (d20181017). The points are
+        reprojected to crs. A lazy table is computed.
 
         Parameters
         ----------

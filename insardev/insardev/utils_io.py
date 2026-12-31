@@ -33,6 +33,11 @@ _DATA_VARS_ATTR = '__data_vars__'
 # dtype ('datetime64[ns]' or 'timedelta64[ns]'); open() restores them from their int64 nanoseconds and removes it
 _TIME_ATTRS = '__time_attrs__'
 
+# the reserved variable attribute save() writes on a grid of bytes (dtype V<n>, fit3d_network fit): Zarr v3 has no type for it, so the
+# store holds a uint8 array with the bytes along the first dimension, without a compressor: the bytes are a compressed code
+# already; open() restores the grid and removes the attribute
+_BYTES_ATTR = '__bytes__'
+
 # the root attributes of a stored Table: the number of its parts, the divisions of its index, the footprints of the parts
 # and the radar geometry of its bursts, and the units of its values
 _TABLE_ATTR = '__table__'
@@ -84,6 +89,37 @@ def _json_attrs(attrs):
     if time_attrs:
         out[_TIME_ATTRS] = time_attrs
     return out
+
+
+def _bytes_split(block):
+    """A block (y, x) of V<n> as its bytes, uint8 (n, y, x).
+
+    >>> b = _bytes_split(np.array([[b'ab', b'cd']], 'S2').view('V2')); b.shape, b[:, 0, 1].tolist(), bool((_bytes_join(b) == np.array([[b'ab', b'cd']], 'S2').view('V2')).all())
+    ((2, 1, 2), [99, 100], True)
+    """
+    block = np.ascontiguousarray(block)
+    return np.moveaxis(block.view(np.uint8).reshape(block.shape + (-1,)), -1, 0)
+
+
+def _bytes_join(block):
+    """The inverse of _bytes_split(): uint8 (n, y, x) as (y, x) of V<n>."""
+    return np.ascontiguousarray(np.moveaxis(block, 0, -1)).view(f'V{len(block)}')[..., 0]
+
+
+def _bytes_stored(a, name):
+    """The variable save() writes for the grid of bytes `a`: its bytes along a first dimension of one chunk."""
+    import xarray as xr
+    n, data = a.dtype.itemsize, a.data
+    data = data.map_blocks(_bytes_split, dtype=np.uint8, new_axis=0, chunks=((n,),) + data.chunks) if hasattr(data, 'dask') else _bytes_split(data)
+    return xr.Variable((f'{name}_byte',) + a.dims, data, attrs={**a.attrs, _BYTES_ATTR: n})
+
+
+def _bytes_opened(a):
+    """The grid of bytes of a stored variable of _bytes_stored()."""
+    import xarray as xr
+    n = a.attrs[_BYTES_ATTR]
+    data = a.data.rechunk({0: -1}).map_blocks(_bytes_join, dtype=f'V{n}', drop_axis=0) if hasattr(a.data, 'dask') else _bytes_join(np.asarray(a.data))
+    return xr.Variable(a.dims[1:], data, attrs={k: v for k, v in a.attrs.items() if k != _BYTES_ATTR})
 
 
 def _zarr_fill_value(da):
@@ -581,6 +617,11 @@ def _write_store(*args, store, storage_options: dict[str, str] | None = None,
     if not datas:
         raise ValueError('save: the batch holds no bursts')
 
+    for grp, ds in datas.items():
+        packed = {v: _bytes_stored(ds[v], v) for v in ds.data_vars if ds[v].dtype.kind == 'V'} if isinstance(ds, xr.Dataset) else {}
+        if packed:
+            datas[grp] = ds.assign(packed)
+
     # THE LAZY STRINGS OF AN OPENED STORE (burst, startTime, ...), read here in one compute. The lazy variables
     # are written through TensorStore, which has no string type; these are written directly, as the first save
     # wrote them.
@@ -657,7 +698,7 @@ def _write_store(*args, store, storage_options: dict[str, str] | None = None,
                         dtype=da_xr.dtype,
                         dimension_names=dim_names,
                         overwrite=True,
-                        compressors=compressors,
+                        compressors=None if _BYTES_ATTR in da_xr.attrs else compressors,
                         fill_value=0 if fill_value is None else fill_value,
                     )
                     # THE VARIABLE'S OWN ATTRIBUTES: the metadata pass below
@@ -687,7 +728,7 @@ def _write_store(*args, store, storage_options: dict[str, str] | None = None,
                         chunks=da_xr.shape,
                         dimension_names=dim_names,
                         overwrite=True,
-                        compressors=compressors,
+                        compressors=None if _BYTES_ATTR in da_xr.attrs else compressors,
                         **({} if fill_value is None else {'fill_value': fill_value}),
                     )
                     if da_xr.attrs:
@@ -728,6 +769,10 @@ def _write_store(*args, store, storage_options: dict[str, str] | None = None,
         # TensorStore handles exactly this, so with a path store nothing needs
         # locking whatever the rank.
         _lock = bool(is_store_object)
+        if idx_merged:
+            # ONE PASS FOR BOTH GROUPS: the grids without dates can come from the same calculation as the ones of one chunk along dates
+            # (the planes and `fit` of one model), which two passes would run twice
+            idx_2d, idx_merged = [], sorted(idx_2d + idx_merged)
         if idx_2d:
             # HANDED OVER AS BUILT. `dask.optimize` rewrites each
             # collection into a self-contained graph, and a layer feeding
@@ -937,6 +982,9 @@ def open(store: str, storage_options: dict[str, str] | None = None,
         for attrs in [ds.attrs, *[ds.variables[v].attrs for v in ds.variables]]:
             for name, dtype in attrs.pop(_TIME_ATTRS, {}).items():
                 attrs[name] = np.array(attrs[name], dtype=np.int64).astype(dtype)[()]
+        packed = {v: _bytes_opened(ds.variables[v]) for v in ds.data_vars if _BYTES_ATTR in ds.variables[v].attrs}
+        if packed:
+            ds = ds.assign(packed)
         # the variable order save() wrote; a store saved before it has none and keeps the listing order
         order = ds.attrs.pop(_DATA_VARS_ATTR, None)
         note = None

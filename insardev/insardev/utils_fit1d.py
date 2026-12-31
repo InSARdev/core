@@ -17,6 +17,7 @@ import warnings
 from .BatchCore import BatchCore
 from . import utils_xarray
 from .utils_calendar import calendar_years
+from .utils_spiht import spiht_series, spiht_size, spiht_write
 from .utils_circular import wrap_phase
 from .utils_dask import graph_check, keep_after
 from .utils_sweep import _TileSource, _sweep_check, _tile_close, _tile_limit, _tile_read, _tile_window
@@ -808,37 +809,6 @@ def fit1d_pairs(data, A, dates, G, weight=None, dh_prior=None, dh_col=None):
     return th, rmse
 
 
-def acceleration_curve(cal, centre, slope):
-    """
-    The curve of the acceleration term on calendar years: (cal - centre)^2 - slope * (cal - centre), years^2.
-
-    A model's acceleration a (radians per year^2) adds the phase a / 2 * curve. `centre` and `slope` are the two
-    attributes of the model's `acceleration` variable, written by the fit: the mean of the fit's dates in calendar
-    years (calendar_years()) and the slope of the least-squares line the fit took out of its parabola, so the curve
-    is the fit's own on any date, less one constant. The constant cancels in every difference of two dates.
-
-    Parameters
-    ----------
-    cal : np.ndarray
-        Calendar years of the dates, calendar_years() of the day counts.
-    centre : float
-        The model's `acceleration` attribute `centre`, calendar years.
-    slope : float
-        The model's `acceleration` attribute `slope`, years.
-
-    Returns
-    -------
-    np.ndarray
-        Float64, years^2.
-
-    Examples
-    --------
-    >>> q = acceleration_curve(calendar_years(np.array([19000.0, 19365.25])), 52.5, 0.0)
-    """
-    tt = np.asarray(cal, dtype=np.float64) - float(centre)
-    return tt * tt - float(slope) * tt
-
-
 def elevation_to_phase(baseline, wavelength, fac):
     """
     Perpendicular baseline to the height-to-phase factor: baseline / ((4 pi / wavelength) / fac).
@@ -870,114 +840,133 @@ def _asdask(a):
     return a if isinstance(a, da.Array) else da.asarray(a)
 
 
-def _unpack(blocks, use_hgt, use_sea, use_acc):
-    """The model's blocks of one YX block: vel, then hgt, sea and acc where they are used."""
-    vel = blocks[0]
-    i = 1
-    hgt = sea = acc = None
-    if use_hgt:
-        hgt = blocks[i]
-        i += 1
-    if use_sea:
-        sea = blocks[i]
-        i += 1
-    if use_acc:
-        acc = blocks[i]
-    return vel, hgt, sea, acc
+def movement_path(fit, at, dt, constant=False):
+    """
+    The movement of the pixels around their mean rate on the dates dt, from a model's `fit`.
 
+    `fit` holds each pixel's path around the model's `velocity`, radians, in a byte a date and 8 bytes (utils_spiht). Its zero is the pixel's own
+    phase on the reference date of the fit's stack: with `constant` it is returned so, else less its mean, the movement alone.
+    Between the dates `at` the path is a straight line, before the first and after the last it stays.
 
-def _predict_dates_block(*blocks, t, e2p, use_hgt, use_sea, t_cal=None, use_acc=False, q=None):
-    """All dates of one YX block: the dates looped in numpy inside the one task. The annual term runs on t_cal (t when None),
-    the acceleration term on the curve q (acceleration_curve())."""
-    vel, hgt, sea, acc = _unpack(blocks, use_hgt, use_sea, use_acc)
-    if sea is not None:
-        # seasonal is NaN where its fit was not solved; as for height, a NaN contributes nothing instead of poisoning the pixel
-        sea = np.nan_to_num(sea)
-    out = np.empty((len(t),) + vel.shape, dtype=np.float32)
-    for i in range(len(t)):
-        phi = vel * float(t[i])
-        if acc is not None:
-            phi = phi + acc * float(0.5 * q[i])
-        if e2p is not None:
-            # height is NaN where no baseline was available; a NaN would poison the whole date
-            phi = phi - np.nan_to_num(hgt) * float(e2p[i])
-        if sea is not None:
-            car = np.exp(2j * np.pi * float((t if t_cal is None else t_cal)[i]))
-            phi = phi + (sea.real * car.real + sea.imag * car.imag)
-        out[i] = phi
+    Parameters
+    ----------
+    fit : np.ndarray
+        Bytes (pixels,), dtype V<spiht_size(dates)>; all 0 is a path of zeros, the bytes 0x80 are no solution, a zero path.
+    at : np.ndarray
+        Years of the fit's own dates (the attribute `dates` of the model's `fit`), float64.
+    dt : np.ndarray
+        Years of the dates to return, from the same origin, float64 (n,).
+    constant : bool
+        Whether the path keeps its place from the phase of the reference date.
+
+    Returns
+    -------
+    np.ndarray
+        Float64 (n, pixels), radians in the model's sign.
+
+    Examples
+    --------
+    >>> x, code, at = np.array([0.0] * 10 + [8.0] * 10), np.zeros((3, spiht_size(20)), np.uint8), np.arange(20.)
+    >>> spiht_write(x, code[0]); code[2] = 128; f = code.view('V28')[:, 0]
+    >>> movement_path(f, at, at)[[0, 9, 10, 19]].round().T.tolist()
+    [[-4.0, -4.0, 4.0, 4.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+    >>> (movement_path(f, at, np.array([9.5, 30])).round() + 0.0).T.tolist()
+    [[0.0, 4.0], [0.0, 0.0], [0.0, 0.0]]
+    >>> movement_path(f[:0], at, at).shape
+    (20, 0)
+    """
+    def lerp(rows, x):
+        # the rows at the fractional row numbers x, on the straight line between two rows
+        q = np.clip(x.astype(np.int64), 0, max(0, len(rows) - 2))
+        f = (x - q)[:, None]
+        return rows[q] * (1 - f) + rows[np.minimum(q + 1, len(rows) - 1)] * f
+    at, dt = np.asarray(at, np.float64), np.asarray(dt, np.float64)
+    code = np.ascontiguousarray(fit).view(np.uint8).reshape(len(fit), np.asarray(fit).dtype.itemsize)
+    out = np.zeros((len(dt), len(code)))
+    held = np.flatnonzero((code[:, 0] != 0) & (code[:, 0] != 128))
+    if len(held):
+        path = spiht_series(code[held], len(at))
+        if not constant:
+            path -= path.mean(axis=0)
+        out[:, held] = path if np.array_equal(at, dt) else lerp(path, np.interp(dt, at, np.arange(len(at))))
     return out
 
 
-def _predict_pairs_block(*blocks, t_ref, t_rep, e2p, use_hgt, use_sea, cal_ref=None, cal_rep=None, use_acc=False, q_ref=None, q_rep=None):
-    """All pairs of one YX block: the pairs looped in numpy inside the one task. The annual terms run on cal_ref, cal_rep (t_ref, t_rep when None),
-    the acceleration term on the difference of the curves q_rep - q_ref (acceleration_curve())."""
-    vel, hgt, sea, acc = _unpack(blocks, use_hgt, use_sea, use_acc)
-    if sea is not None:
-        # seasonal is NaN where its fit was not solved; as for height, a NaN contributes nothing instead of poisoning the pixel
-        sea = np.nan_to_num(sea)
-    out = np.empty((len(t_rep),) + vel.shape, dtype=np.float32)
+def movement_dates(fit):
+    """Calendar years of the dates a model's `fit` was made on, from its attribute `dates`."""
+    return calendar_years(np.array(fit.attrs['dates'], 'datetime64[D]').astype(np.float64))
+
+
+def _add_path(out, fit, at, dt, dt0=None):
+    """Adds to the planes `out` (n, y, x), in place, the path of `fit` (y, x) on the dates dt, less the one on dt0 for pairs."""
+    fit, flat = fit.reshape(-1), out.reshape(len(out), -1)
+    size = max(1, (4 << 20) // (8 * max(1, len(out))))         # 4 MB of path at a time
+    for a in range(0, len(fit), size):
+        path = movement_path(fit[a:a + size], at, dt)
+        flat[:, a:a + size] += path if dt0 is None else path - movement_path(fit[a:a + size], at, dt0)
+
+
+def _predict_dates_block(*blocks, t, e2p, t_cal=None, at=None):
+    """All dates of one YX block: the dates looped in numpy inside the one task. The blocks are vel, hgt with e2p, and with `at` a model's `fit` on its dates `at`, read on t_cal (movement_path())."""
+    vel, out = blocks[0], np.empty((len(t),) + blocks[0].shape, dtype=np.float32)
+    for i in range(len(t)):
+        phi = vel * float(t[i])
+        if e2p is not None:
+            # height is NaN where no baseline was available; a NaN would poison the whole date
+            phi = phi - np.nan_to_num(blocks[1]) * float(e2p[i])
+        out[i] = phi
+    if at is not None:
+        _add_path(out, blocks[-1], at, t_cal)
+    return out
+
+
+def _predict_pairs_block(*blocks, t_ref, t_rep, e2p, cal_ref=None, cal_rep=None, at=None):
+    """All pairs of one YX block: the pairs looped in numpy inside the one task. The blocks are vel, hgt with e2p, and with `at` a model's `fit` on its dates `at`, read on cal_ref, cal_rep (t_ref, t_rep when None; movement_path())."""
+    vel, out = blocks[0], np.empty((len(t_rep),) + blocks[0].shape, dtype=np.float32)
     for i in range(len(t_rep)):
         # the pair convention, exactly fit1d's columns
         phi = vel * float(t_rep[i] - t_ref[i])
-        if acc is not None:
-            phi = phi + acc * float(0.5 * (q_rep[i] - q_ref[i]))
         if e2p is not None:
-            phi = phi - np.nan_to_num(hgt) * float(e2p[i])
-        if sea is not None:
-            a_ref = (t_ref if cal_ref is None else cal_ref)[i]
-            a_rep = (t_rep if cal_rep is None else cal_rep)[i]
-            dcos = float(np.cos(2 * np.pi * a_rep) - np.cos(2 * np.pi * a_ref))
-            dsin = float(np.sin(2 * np.pi * a_rep) - np.sin(2 * np.pi * a_ref))
-            phi = phi + (sea.real * dcos + sea.imag * dsin)
+            phi = phi - np.nan_to_num(blocks[1]) * float(e2p[i])
         out[i] = phi
+    if at is not None:
+        _add_path(out, blocks[-1], at, t_rep if cal_rep is None else cal_rep, t_ref if cal_ref is None else cal_ref)
     return out
 
 
-def _model_blockwise(kernel, n, vel, hgt, sea, acc, use_hgt, use_sea, **kw):
+def _model_blockwise(kernel, n, vel, hgt, fit=None, **kw):
     """One kernel per YX block of the model, its chunks as they are; the n dates or pairs are one date block."""
     import dask.array as da
-    arrays = [_asdask(vel)]
-    if use_hgt:
-        arrays.append(_asdask(hgt))
-    if use_sea:
-        arrays.append(_asdask(sea))
-    if acc is not None:
-        arrays.append(_asdask(acc))
     args = []
-    for a in arrays:
-        args += [a, 'yx']
-    return da.blockwise(kernel, 'zyx', *args, new_axes={'z': n}, dtype=np.float32,
-                        use_hgt=use_hgt, use_sea=use_sea, use_acc=acc is not None, **kw)
+    for a in (vel, hgt, fit):
+        if a is not None:
+            args += [_asdask(a), 'yx']
+    return da.blockwise(kernel, 'zyx', *args, new_axes={'z': n}, dtype=np.float32, **kw)
 
 
-def predict_dates(vel, hgt, sea, t, e2p, t_cal=None, acc=None, q=None):
+def predict_dates(vel, hgt, t, e2p, t_cal=None, fit=None, at=None):
     """
-    Modelled phase per DATE, one plane per date: vel*t - hgt*e2p + the annual term + acc/2*q.
+    Modelled phase per DATE, one plane per date: vel*t - hgt*e2p + the path.
 
     The per-date series of predict(), published as master*conj(date) so that it is the same radians
-    displacement_los() converts: an SLC phase runs opposite to a pair in velocity and seasonal, and
-    identical in height, whose per-date term +height*e2p already differences to -height*e2p per pair.
-    The annual term is Re(seasonal*conj(car)) with car = exp(2j*pi*t_cal), on calendar years (calendar_years()).
+    displacement_los() converts: the difference of two dates is their pair's, and the SLC phase of a date runs opposite to it.
 
     Parameters
     ----------
     vel : dask array or np.ndarray
         Velocity per pixel, radians per year, (y, x).
     hgt : dask array or np.ndarray or None
-        Height per pixel, metres, (y, x); used only with e2p.
-    sea : dask array or np.ndarray or None
-        Complex annual term per pixel, (y, x); None when the model has none.
+        Height per pixel, radians per unit e2p (metres x 4 pi / wavelength), (y, x); used only with e2p.
     t : np.ndarray
         Years of each date from the stack's origin date (the zero-baseline date), float64 (n,); the velocity term.
     e2p : np.ndarray or None
         Height-to-phase factor per date (n,); None leaves the height term out.
     t_cal : np.ndarray or None
-        Calendar years of each date, calendar_years() of the day counts, float64 (n,); the annual term. None: the annual
-        runs on t, right only where t is already calendar years.
-    acc : dask array or np.ndarray or None
-        Acceleration per pixel, radians per year^2, (y, x); None when the model has none.
-    q : np.ndarray or None
-        The acceleration's curve per date, acceleration_curve() of the calendar years, float64 (n,); with acc.
+        Calendar years of each date, calendar_years() of the day counts, float64 (n,): the time of `fit`.
+    fit : dask array or np.ndarray or None
+        The movement around the rate per pixel, bytes (y, x), read by movement_path() on t_cal; None when the model has none.
+    at : np.ndarray or None
+        Calendar years of the fit's own dates, movement_dates(); with fit.
 
     Returns
     -------
@@ -986,34 +975,28 @@ def predict_dates(vel, hgt, sea, t, e2p, t_cal=None, acc=None, q=None):
 
     Examples
     --------
-    >>> planes = predict_dates(vel, hgt, sea, t, e2p)
-    >>> planes = predict_dates(vel, hgt, sea, t, e2p, t_cal=calendar_years(np.array([0.0, 365.25])))
-    >>> planes = predict_dates(vel, hgt, sea, t, e2p, acc=acc, q=acceleration_curve(calendar_years(np.array([0.0, 365.25])), 0.5, 0.0))
+    >>> planes = predict_dates(vel, hgt, t, e2p)
+    >>> planes = predict_dates(vel, hgt, t, e2p, t_cal=calendar_years(np.array([0.0, 365.25])))
     """
     t = np.asarray(t, dtype=np.float64)
     e2p = None if e2p is None else np.asarray(e2p)
     t_cal = None if t_cal is None else np.asarray(t_cal, dtype=np.float64)
-    q = None if acc is None else np.asarray(q, dtype=np.float64)
-    return _model_blockwise(_predict_dates_block, len(t), vel, hgt, sea, acc, e2p is not None, sea is not None,
-                            t=t, e2p=e2p, t_cal=t_cal, q=q)
+    return _model_blockwise(_predict_dates_block, len(t), vel, None if e2p is None else hgt, fit=fit, at=None if fit is None else at, t=t, e2p=e2p, t_cal=t_cal)
 
 
-def predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p, cal_ref=None, cal_rep=None, acc=None, q_ref=None, q_rep=None):
+def predict_pairs(vel, hgt, t_ref, t_rep, e2p, cal_ref=None, cal_rep=None, fit=None, at=None):
     """
-    Modelled phase per PAIR, one plane per pair: vel*(t_rep - t_ref) - hgt*e2p + the annual difference + acc/2*(q_rep - q_ref).
+    Modelled phase per PAIR, one plane per pair: vel*(t_rep - t_ref) - hgt*e2p + the path's difference.
 
     The pair convention of fit1d(): the columns of its design, so the prediction subtracts from the
-    pairs directly. The annual term is Re(seasonal)*dcos + Im(seasonal)*dsin, with the cosine and sine
-    differences of the two epochs on calendar years (calendar_years()).
+    pairs directly.
 
     Parameters
     ----------
     vel : dask array or np.ndarray
         Velocity per pixel, radians per year, (y, x).
     hgt : dask array or np.ndarray or None
-        Height per pixel, metres, (y, x); used only with e2p.
-    sea : dask array or np.ndarray or None
-        Complex annual term per pixel, (y, x); None when the model has none.
+        Height per pixel, radians per unit e2p (metres x 4 pi / wavelength), (y, x); used only with e2p.
     t_ref : np.ndarray
         Years of each pair's reference date, float64 (n,); the velocity term uses t_rep - t_ref, so no origin enters.
     t_rep : np.ndarray
@@ -1021,13 +1004,10 @@ def predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p, cal_ref=None, cal_rep=None, 
     e2p : np.ndarray or None
         Height-to-phase factor per pair (n,); None leaves the height term out.
     cal_ref, cal_rep : np.ndarray or None
-        Calendar years of each pair's reference and repeat date, calendar_years() of the day counts, float64 (n,); the
-        annual term. None: the annual runs on t_ref, t_rep, right only where those are already calendar years.
-    acc : dask array or np.ndarray or None
-        Acceleration per pixel, radians per year^2, (y, x); None when the model has none.
-    q_ref, q_rep : np.ndarray or None
-        The acceleration's curve at each pair's reference and repeat date, acceleration_curve() of the calendar years,
-        float64 (n,); with acc.
+        Calendar years of each pair's reference and repeat date, calendar_years() of the day counts, float64 (n,): the
+        time of `fit`. None: t_ref, t_rep, right only where those are already calendar years.
+    fit, at : optional
+        As in predict_dates(): the path's difference between the pair's dates.
 
     Returns
     -------
@@ -1036,18 +1016,15 @@ def predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p, cal_ref=None, cal_rep=None, 
 
     Examples
     --------
-    >>> planes = predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p)
-    >>> planes = predict_pairs(vel, hgt, sea, t_ref, t_rep, e2p, cal_ref=calendar_years(np.array([0.0])), cal_rep=calendar_years(np.array([365.25])))
+    >>> planes = predict_pairs(vel, hgt, t_ref, t_rep, e2p)
+    >>> planes = predict_pairs(vel, hgt, t_ref, t_rep, e2p, cal_ref=calendar_years(np.array([0.0])), cal_rep=calendar_years(np.array([365.25])))
     """
     t_ref = np.asarray(t_ref, dtype=np.float64)
     t_rep = np.asarray(t_rep, dtype=np.float64)
     e2p = None if e2p is None else np.asarray(e2p)
     cal_ref = None if cal_ref is None else np.asarray(cal_ref, dtype=np.float64)
     cal_rep = None if cal_rep is None else np.asarray(cal_rep, dtype=np.float64)
-    q_ref = None if acc is None else np.asarray(q_ref, dtype=np.float64)
-    q_rep = None if acc is None else np.asarray(q_rep, dtype=np.float64)
-    return _model_blockwise(_predict_pairs_block, len(t_rep), vel, hgt, sea, acc, e2p is not None, sea is not None,
-                            t_ref=t_ref, t_rep=t_rep, e2p=e2p, cal_ref=cal_ref, cal_rep=cal_rep, q_ref=q_ref, q_rep=q_rep)
+    return _model_blockwise(_predict_pairs_block, len(t_rep), vel, None if e2p is None else hgt, fit=fit, at=None if fit is None else at, t_ref=t_ref, t_rep=t_rep, e2p=e2p, cal_ref=cal_ref, cal_rep=cal_rep)
 
 
 def reference_plane(planes, index):
@@ -1073,7 +1050,7 @@ def reference_plane(planes, index):
     return planes - planes[index]
 
 
-def _mix_pairs_block(unw, vel, hgt, acc, e2p):
+def _mix_pairs_block(unw, vel, hgt, e2p):
     """One block of mix_pairs(): the pairs of unw with their height term taken out, e2p the factors of these pairs."""
     out = np.array(unw, dtype=np.result_type(unw, np.float32))
     if e2p is not None:
@@ -1081,18 +1058,17 @@ def _mix_pairs_block(unw, vel, hgt, acc, e2p):
         hgt = np.nan_to_num(hgt)
         for i in range(len(e2p)):
             out[i] += hgt * float(e2p[i])
-    out[:, np.isnan(vel) if acc is None else np.isnan(vel) | np.isnan(acc)] = np.nan
+    out[:, np.isnan(vel)] = np.nan
     return out
 
 
-def mix_pairs(unw, vel, hgt, acc, e2p):
+def mix_pairs(unw, vel, hgt, e2p):
     """
     Per-pair displacement mixed with the unwrapped residual (Batch.mix()): the pairs with the height term of the model taken out.
 
-    The prediction without the height term plus the residual against the prediction with it. The rate, the annual and the
-    acceleration are in both predictions and cancel, so unw + hgt*e2p is left (the height term of predict_pairs() is
-    -hgt*e2p) and no prediction is built. NaN where the model holds no solution: a NaN velocity or acceleration; a NaN
-    height adds nothing.
+    The prediction without the height term plus the residual against the prediction with it. The rate and the path are
+    in both predictions and cancel, so unw + hgt*e2p is left (the height term of predict_pairs() is -hgt*e2p) and no
+    prediction is built. NaN where the model holds no solution, a NaN velocity; a NaN height adds nothing.
 
     Parameters
     ----------
@@ -1101,9 +1077,7 @@ def mix_pairs(unw, vel, hgt, acc, e2p):
     vel : dask array or np.ndarray
         Velocity per pixel, (y, x).
     hgt : dask array or np.ndarray or None
-        Height per pixel, metres, (y, x); used only with e2p.
-    acc : dask array or np.ndarray or None
-        Acceleration per pixel, (y, x); None when the model has none.
+        Height per pixel, radians per unit e2p (metres x 4 pi / wavelength), (y, x); used only with e2p.
     e2p : np.ndarray or None
         Height-to-phase factor per pair (n,); None returns the phase, NaN where the model holds no solution.
 
@@ -1115,13 +1089,13 @@ def mix_pairs(unw, vel, hgt, acc, e2p):
 
     Examples
     --------
-    >>> out = mix_pairs(unw, vel, hgt, None, e2p)
+    >>> out = mix_pairs(unw, vel, hgt, e2p)
     """
     import dask.array as da
     from dask.base import tokenize
     from dask.highlevelgraph import HighLevelGraph
     unw = _asdask(unw)
-    model = [None if a is None else _asdask(a).rechunk(unw.chunks[1:]) for a in (vel, None if e2p is None else hgt, acc)]
+    model = [None if a is None else _asdask(a).rechunk(unw.chunks[1:]) for a in (vel, None if e2p is None else hgt)]
     e2p = None if e2p is None else np.asarray(e2p)
     inputs = [unw] + [a for a in model if a is not None]
     name = 'mix-pairs-' + tokenize(*(a.name for a in inputs), e2p)
@@ -1453,7 +1427,7 @@ def _1d_lattice_response(hh, tt, step_h, step_v):
 
 
 def _1d_arc_fit(arc, ele2phase, t, meter2rad, max_dh=25.0, max_dv=25.0,
-                step_dh=8.0, step_dv=2.0, budget=None, max_seasonal=0.0,
+                step_dh=8.0, step_dv=2.0, budget=None,
                 iterations=8, seed_th=None, threshold=None):
     """Joint (height, velocity) fit on many arcs at once, WITHOUT priors.
 
@@ -1475,8 +1449,6 @@ def _1d_arc_fit(arc, ele2phase, t, meter2rad, max_dh=25.0, max_dv=25.0,
     iterations : 0 stops at the lattice argmax -- enough to RANK candidates,
               which is what the shortlist stages ask for. Any positive value
               runs the zoom below; the count itself no longer means anything.
-    max_seasonal : must be 0. The annual term is not fitted by this kernel and
-              a positive bound raises ValueError -- see the end of this note.
     seed_th : (n_arcs, 2) prior solutions in radians. The lattice is skipped
               and the zoom runs around the seed inside a fixed physical
               tolerance -- see UNRESOLVABLE ARCS.
@@ -1537,19 +1509,11 @@ def _1d_arc_fit(arc, ele2phase, t, meter2rad, max_dh=25.0, max_dv=25.0,
     lost this: np.angle(0) is 0 and np.exp(1j.0) is 1, which silently turned
     every masked date into a perfectly coherent observation.
 
-    Returns (gamma, height_rad, velocity_rad_yr, seasonal_rad), each (n_arcs,).
+    Returns (gamma, height_rad, velocity_rad_yr), each (n_arcs,).
     Height is radians per unit ele2phase and rate is radians per year: the
     library works in phase throughout and only displacement_los()
     converts to a length. `max_dh`/`max_dv` remain physical, since they
     state what the caller wants bounded.
-
-    `seasonal_rad` is zeros, complex: the model holds no annual term, which
-    is a value and not an absence. `max_seasonal > 0` raises ValueError. The
-    annual was fitted here once, as one complex amplitude against the yearly
-    carrier with its own lattice of sidebands; on the arcs this kernel serves
-    it read as noise, and the freedom to fit it cost the rate more than the
-    term returned. It comes back when a stack with a real annual signal
-    exists to design it against.
     """
     arc = np.asarray(arc)
     if not np.iscomplexobj(arc):
@@ -1559,11 +1523,6 @@ def _1d_arc_fit(arc, ele2phase, t, meter2rad, max_dh=25.0, max_dv=25.0,
     if not (step_dh > 0 and step_dv > 0 and max_dh > 0 and max_dv > 0):
         raise ValueError('max_dh, max_dv, step_dh, step_dv must all be > 0, '
                          f'got {max_dh}, {max_dv}, {step_dh}, {step_dv}')
-    if max_seasonal and max_seasonal > 0:
-        raise ValueError(
-            f'max_seasonal={max_seasonal}: the annual term is not supported by '
-            'the arc kernel; pass max_seasonal=0. It returns when a stack with '
-            'a real annual signal exists to design it against.')
     n, m = arc.shape
 
     # SCAN 10% WIDER than the caller asked for, and reject what lands outside
@@ -1623,16 +1582,14 @@ def _1d_arc_fit(arc, ele2phase, t, meter2rad, max_dh=25.0, max_dv=25.0,
         gs = np.empty(m, np.float32)
         hs = np.empty(m)
         vs = np.empty(m)
-        ss = np.empty(m, np.complex128)
         for s0 in range(0, m, step):
             sl = slice(s0, min(s0 + step, m))
-            gs[sl], hs[sl], vs[sl], ss[sl] = _1d_arc_fit(
+            gs[sl], hs[sl], vs[sl] = _1d_arc_fit(
                 arc[:, sl], ele2phase, t, meter2rad, max_dh, max_dv,
-                step_dh, step_dv, budget, max_seasonal,
-                iterations,
+                step_dh, step_dv, budget, iterations,
                 seed_th=None if seed_th is None else seed_th[sl],
                 threshold=threshold)
-        return gs, hs, vs, ss
+        return gs, hs, vs
 
     A = np.abs(arc)
     Z = np.where(A > 0, arc / np.where(A > 0, A, 1.0), 0).astype(np.complex64)
@@ -1802,9 +1759,6 @@ def _1d_arc_fit(arc, ele2phase, t, meter2rad, max_dh=25.0, max_dv=25.0,
         edge = edge | (np.abs(dh) > max_dh_r)
     bad = (nv < 1) | edge | seed_edge
     gam = np.where(bad, np.nan, gam).astype(np.float32)
-    # no annual in the model is a value and not an absence: zero, where NaN
-    # would claim it could not be assessed
-    seas = np.zeros(m, dtype=np.complex128)
     # RADIANS OUT. The gates above run in the units the ARGUMENTS are stated in
     # -- max_dh in metres, max_dv in mm/yr -- because that is what the caller
     # asked to bound. Everything downstream works in phase, so the conversion
@@ -1813,8 +1767,7 @@ def _1d_arc_fit(arc, ele2phase, t, meter2rad, max_dh=25.0, max_dv=25.0,
     # produced.
     return (gam,
             np.where(bad, np.nan, dh),                 # rad per unit ele2phase
-            np.where(bad, np.nan, dv),                 # rad/yr
-            np.where(bad, np.nan, seas))               # rad, complex
+            np.where(bad, np.nan, dv))                 # rad/yr
 
 
 def _1d_gemm_rows(Z, C):
@@ -1864,12 +1817,6 @@ def _1d_arc_batch(Us, Ut, src, tgt, ele2phase, t, meter2rad, max_dh, max_dv,
                   threads=1, threshold=None):
     """Fit every (src, tgt) arc between two phasor sets, in budgeted batches.
 
-    NO DIFFERENTIAL ANNUAL. Both callers attach a pixel to a neighbour tens of
-    metres away, and there is no seasonal GRADIENT at that scale: stratified
-    and thermal delay vary with elevation and over kilometres, not across a
-    courtyard. Fitting one is fitting noise, and two free parameters on a
-    marginal arc buy enough coherence to carry the rate a whole sideband away.
-
     threads : arcs are independent, so slices of them fit concurrently; the
     GEMMs and ufuncs release the GIL. Only a caller that OWNS the host may
     raise it -- the fit1d_network gate does, a per-chunk dask task must not.
@@ -1880,7 +1827,6 @@ def _1d_arc_batch(Us, Ut, src, tgt, ele2phase, t, meter2rad, max_dh, max_dv,
     n = Us.shape[0]
     ga = np.empty(len(src), np.float32)
     dha = np.empty(len(src)); dva = np.empty(len(src))
-    dsa = np.empty(len(src), np.complex128)
     _th = max(1, int(threads))
     if _th > 1 and len(src) > _th:
         from concurrent.futures import ThreadPoolExecutor
@@ -1889,14 +1835,14 @@ def _1d_arc_batch(Us, Ut, src, tgt, ele2phase, t, meter2rad, max_dh, max_dv,
 
         def _slice(i):
             sl = slice(bnd[i], bnd[i + 1])
-            ga[sl], dha[sl], dva[sl], dsa[sl] = _1d_arc_batch(
+            ga[sl], dha[sl], dva[sl] = _1d_arc_batch(
                 Us, Ut, src[sl], tgt[sl], ele2phase, t, meter2rad, max_dh,
                 max_dv, step_dh, step_dv, _mb, iterations,
                 seed_th=None if seed_th is None else seed_th[sl],
                 threshold=threshold)
         with ThreadPoolExecutor(_th) as ex:
             list(ex.map(_slice, range(_th * 4)))
-        return ga, dha, dva, dsa
+        return ga, dha, dva
     # arcs within ONE set are formed lower column first, as _1d_ps_network
     # forms them, so the same arc has the same bytes whoever enumerated it
     src = np.asarray(src); tgt = np.asarray(tgt)
@@ -1911,15 +1857,15 @@ def _1d_arc_batch(Us, Ut, src, tgt, ele2phase, t, meter2rad, max_dh, max_dv,
     for b0 in range(0, len(src), step):
         sl = slice(b0, min(b0 + step, len(src)))
         arc = _1d_arc_product(Us[:, src[sl]], Ut[:, tgt[sl]])
-        ga[sl], dha[sl], dva[sl], dsa[sl] = _1d_arc_fit(
+        ga[sl], dha[sl], dva[sl] = _1d_arc_fit(
             arc, ele2phase, t, meter2rad, max_dh, max_dv, step_dh, step_dv,
-            budget, 0.0, iterations=iterations,
+            budget, iterations=iterations,
             seed_th=None if seed_th is None else seed_th[sl],
             threshold=threshold)
     if _neg.any():
         dha[_neg] = -dha[_neg]
         dva[_neg] = -dva[_neg]
-    return ga, dha, dva, dsa
+    return ga, dha, dva
 
 
 def _1d_ds_solve(n_ds, ei, ep, e_dv, e_dh, e_g, ps_vel, ps_hgt, err_v,
@@ -2105,7 +2051,7 @@ def _1d_shortlist_ds_ps(Us, Ut, base_lab, nsrc, ele2phase, t, meter2rad,
     the datums rather than its own value. The best arc names the component,
     and only that component's arcs are ranked and kept.
 
-    Returns (ksrc, ktgt, ga, dha, dva, dsa, good), aligned, grouped by
+    Returns (ksrc, ktgt, ga, dha, dva, good), aligned, grouped by
     candidate with the best arc first. Every arc that leaves clears
     `threshold` and belongs to its candidate's component, so `good` is True
     throughout; it is returned because the callers' contract names it.
@@ -2148,7 +2094,7 @@ def _1d_shortlist_ds_ps(Us, Ut, base_lab, nsrc, ele2phase, t, meter2rad,
     _lb = np.asarray(base_lab, np.int64)
     _multi = len(np.unique(_lb)) > 1
     # A RANGE IS AS MANY CANDIDATES AS `budget` HOLDS ARCS FOR. The range's
-    # aligned arrays -- two indices, coherence, height, rate, seasonal, the
+    # aligned arrays -- two indices, coherence, height, rate, the
     # ranking permutation and its gathers -- are of order a hundred bytes per
     # arc, so this keeps a range's working set at the budget; the fit inside
     # sizes its own transients against the same number.
@@ -2165,7 +2111,7 @@ def _1d_shortlist_ds_ps(Us, Ut, base_lab, nsrc, ele2phase, t, meter2rad,
         if not _cnt[c_prev:c1].sum():
             continue
         ksr, ktr = _partners(c_prev, c1)
-        ga_r, dha_r, dva_r, dsa_r = _1d_arc_batch(
+        ga_r, dha_r, dva_r = _1d_arc_batch(
             Us, Ut, ksr, ktr, ele2phase, t, meter2rad, max_dh, max_dv,
             step_dh, step_dv, budget, iterations, threads=threads,
             threshold=_thr)
@@ -2192,24 +2138,23 @@ def _1d_shortlist_ds_ps(Us, Ut, base_lab, nsrc, ele2phase, t, meter2rad,
                  - np.repeat(np.r_[0, np.cumsum(_cg)[:-1]], _cg))
         _keep = _o[_gi[_rank < _cap]]
         outs.append((ksr[_keep], ktr[_keep], ga_r[_keep], dha_r[_keep],
-                     dva_r[_keep], dsa_r[_keep]))
-        del ksr, ktr, ga_r, dha_r, dva_r, dsa_r, _o, ks_o, good_o, good_r
+                     dva_r[_keep]))
+        del ksr, ktr, ga_r, dha_r, dva_r, _o, ks_o, good_o, good_r
     if outs:
-        ksrc, ktgt, ga, dha, dva, dsa = (np.concatenate(z) for z in zip(*outs))
+        ksrc, ktgt, ga, dha, dva = (np.concatenate(z) for z in zip(*outs))
     else:
         ksrc = np.empty(0, np.int64)
         ktgt = np.empty(0, np.int64)
         ga = np.empty(0, np.float32)
         dha = np.empty(0)
         dva = np.empty(0)
-        dsa = np.empty(0, np.complex128)
     good = np.ones(len(ksrc), dtype=bool)
     if stats is not None:
         stats[prefix + 'ranked_arcs'] = 0
         stats[prefix + 'searched_arcs'] = _total
         stats[prefix + 'kept_arcs'] = int(len(ksrc))
         stats[prefix + 'provisional'] = int(np.count_nonzero(_cnt))
-    return ksrc, ktgt, ga, dha, dva, dsa, good
+    return ksrc, ktgt, ga, dha, dva, good
 
 
 @_numba.njit(nogil=True, cache=True)
@@ -2398,10 +2343,7 @@ def _1d_fit_frame(date_values, bperp, geometry, n):
     each has to rebuild the same frame; deriving it twice from the same inputs
     is exact, while passing it between tasks would let the two drift.
 
-    The last value, `car`, is exp(2j*pi*t) on the master-relative t and is not used:
-    the network fits no annual term. An annual term built from this frame must run
-    on calendar_years() of the day counts, not on t, or its phase would depend on
-    the stack's start (the pair fit and predict() build it that way).
+    Returns (t, ele2phase, meter2rad).
     """
     t = np.asarray(date_values)
     if t.dtype.kind == 'M':
@@ -2420,8 +2362,7 @@ def _1d_fit_frame(date_values, bperp, geometry, n):
     wavelength, r_sin = geometry
     meter2rad = 4.0 * np.pi / wavelength
     ele2phase = B / r_sin
-    car = np.exp(2j * np.pi * t)
-    return t, ele2phase, meter2rad, car
+    return t, ele2phase, meter2rad
 
 
 # THE NETWORK'S LEAST SQUARES ARE A LAPLACIAN SOLVE. Every solve of the
@@ -2649,7 +2590,7 @@ def _1d_arc_cap(ai, aj, gk):
 def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
                    threshold=0.5, geometry, budget=None, consensus,
                    iterations=8, max_dh=25.0, max_dv=25.0, step_dh=8.0,
-                   step_dv=2.0, max_seasonal=5.0, err_dh=4.0, err_dv=1.0,
+                   step_dv=2.0, err_dh=4.0, err_dv=1.0,
                    threads=None, debug=False, arcs=None):
     """The network over the nodes ALONE -- no raster, so no scene in memory.
 
@@ -2678,7 +2619,7 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
     _mark = time.monotonic()
     if n < 2 or len(iy) < 2:
         return None
-    t, ele2phase, meter2rad, car = _1d_fit_frame(date_values, bperp,
+    t, ele2phase, meter2rad = _1d_fit_frame(date_values, bperp,
                                                  geometry, n)
     # THE BOUNDS ARE STATED IN METRES AND MM/YR AND USED IN RADIANS. A metre of
     # height and a mm/yr of rate carry different amounts of phase, so the two
@@ -2706,11 +2647,11 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
     # arcs left is the cap over all of them.
     hy, hx = max(pey // 2, 1), max(pex // 2, 1)
     _thr = float(threshold)
-    # a batch's own arrays -- two indices, coherence, height, rate, seasonal
-    # -- are of order sixty bytes per arc; the fit sizes its own transients
+    # a batch's own arrays -- two indices, coherence, height, rate
+    # -- are of order fifty bytes per arc; the fit sizes its own transients
     # against the same budget inside
     _B = max(_nth * 4, int(_1d_budget_mb(budget) * 1024 * 1024 // 64))
-    _acc = {k: [] for k in ('i', 'j', 'g', 'dh', 'dv', 'ds')}
+    _acc = {k: [] for k in ('i', 'j', 'g', 'dh', 'dv')}
     _n_fit = _n_good = _held = 0
     _hold = _most = 4 * _B              # the arcs held before the next cap, and the least of it
 
@@ -2720,7 +2661,6 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
         g_ = np.empty(m, np.float32)
         dh_ = np.empty(m)
         dv_ = np.empty(m)
-        ds2 = np.empty(m, np.complex128)
 
         # ONE ORIENTATION PER ARC IN THE NODE TABLE. The tree hands pairs
         # over as (min, max) of ITS indices and a caller as it likes; formed
@@ -2738,9 +2678,9 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
             for b0 in range(0, len(sel), step):
                 s_ = sel[b0:min(b0 + step, len(sel))]
                 arc = _1d_arc_product(Un[:, _lo[s_]], Un[:, _hi[s_]])
-                g_[s_], dh_[s_], dv_[s_], ds2[s_] = _1d_arc_fit(
+                g_[s_], dh_[s_], dv_[s_] = _1d_arc_fit(
                     arc, ele2phase, t, meter2rad, max_dh, max_dv, step_dh,
-                    step_dv, budget_, max_seasonal, iterations=iterations,
+                    step_dv, budget_, iterations=iterations,
                     threshold=_thr)
                 _n = s_[_neg[s_]]
                 dh_[_n] = -dh_[_n]
@@ -2756,13 +2696,13 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
                     _1d_budget_mb(budget) / _nth), range(_nth * 4)))
         else:
             _run(np.arange(m), budget)
-        return g_, dh_, dv_, ds2
+        return g_, dh_, dv_
 
     def _batches(a_, b_):
         nonlocal _n_fit, _n_good, _held, _hold
         for b0 in range(0, len(a_), _B):
             sl = slice(b0, min(b0 + _B, len(a_)))
-            g_, dh_, dv_, ds2 = _fit_batch(a_[sl], b_[sl])
+            g_, dh_, dv_ = _fit_batch(a_[sl], b_[sl])
             _n_fit += sl.stop - sl.start
             ok = np.isfinite(g_) & (g_ >= _thr)
             if ok.any():
@@ -2771,7 +2711,6 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
                 _acc['g'].append(g_[ok])
                 _acc['dh'].append(dh_[ok])
                 _acc['dv'].append(dv_[ok])
-                _acc['ds'].append(ds2[ok])
                 _m = len(_acc['g'][-1])
                 _n_good += _m
                 _held += _m
@@ -2845,8 +2784,7 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
         if debug:
             print('DEBUG: fewer than 3 arcs cleared the threshold', flush=True)
         return None
-    ai, aj, gk, dh, dv, ds_ = (np.concatenate(_acc.pop(k)) for k in
-                               ('i', 'j', 'g', 'dh', 'dv', 'ds'))
+    ai, aj, gk, dh, dv = (np.concatenate(_acc.pop(k)) for k in ('i', 'j', 'g', 'dh', 'dv'))
     del _acc
 
     # ---- A NODE'S BEST `_ARC_CAP` ARCS, AND NO MORE ---------------------
@@ -2875,7 +2813,7 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
         _cap_keep = _1d_arc_cap(ai, aj, gk)
         if not _cap_keep.all():
             ai, aj = ai[_cap_keep], aj[_cap_keep]
-            dh, dv, ds_ = dh[_cap_keep], dv[_cap_keep], ds_[_cap_keep]
+            dh, dv = dh[_cap_keep], dv[_cap_keep]
             gk = gk[_cap_keep]
         _lap, _mark = _1d_lap(_mark)
     if debug:
@@ -2893,7 +2831,7 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
     # them over, so the network is a function of the arcs alone.
     if len(ai):
         _o = np.lexsort((aj, ai))
-        ai, aj, dh, dv, ds_, gk = ai[_o], aj[_o], dh[_o], dv[_o], ds_[_o], gk[_o]
+        ai, aj, dh, dv, gk = ai[_o], aj[_o], dh[_o], dv[_o], gk[_o]
     N = len(iy)
     gtake = gk
 
@@ -3082,8 +3020,8 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
     # the arcs as they were, and report both.
     _pre = ((ai.copy(), aj.copy(), dh.copy(), dv.copy(), keep_arc.copy())
             if debug else None)
-    ai, aj, dh, dv, ds_, gtake = (ai[keep_arc], aj[keep_arc], dh[keep_arc],
-                                  dv[keep_arc], ds_[keep_arc], gtake[keep_arc])
+    ai, aj, dh, dv, gtake = (ai[keep_arc], aj[keep_arc], dh[keep_arc],
+                             dv[keep_arc], gtake[keep_arc])
 
     dcount = np.bincount(np.r_[ai, aj], minlength=N)
     # each node's coherence is the mean over the arcs that actually hold it
@@ -3142,16 +3080,10 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
     # consensus, which is strictly more information than coherence alone.
     w_fin = w_[keep_arc]
     hgt, vel = _wsolve2(ai, aj, dh, dv, w_fin)
-    anr, ani = _wsolve2(ai, aj, ds_.real, ds_.imag, w_fin)
     for c in np.unique(lab[live]):
         k = live & (lab == c)
         hgt[k] -= np.median(hgt[k])
         vel[k] -= np.median(vel[k])
-        # the annual datum is a complex MEAN: a componentwise median does not
-        # transform as a complex number, so the gauge it fixes would depend on
-        # which epoch t was measured from
-        anr[k] -= np.mean(anr[k])
-        ani[k] -= np.mean(ani[k])
 
     sel = np.where(live)[0]
     # ---- model parameters at every node ---------------------------------
@@ -3161,8 +3093,8 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
     # throwing them away cost one plane per date per chunk for nothing.
     # TOPOGRAPHY IS THE ONLY THING REMOVED. The height term is the one part
     # of the fitted model that is not ground motion, so taking it out leaves
-    # a DISPLACEMENT series: rate, seasonal and whatever else the scatterer
-    # actually did all stay. Removing rate and seasonal as well would leave a
+    # a DISPLACEMENT series: the rate and whatever else the scatterer
+    # actually did all stay. Removing the rate as well would leave a
     # residual, which is a different product and the one the atmospheric
     # screen used to be built from.
     #
@@ -3249,12 +3181,11 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
         label=lab_all,
         degree=dcount[sel][kk].astype(np.int32),
         # RADIANS, matching `_1d_arc_fit`'s (gamma, height_rad,
-        # velocity_rad_yr, seasonal_rad). Converting to mm or metres in here
+        # velocity_rad_yr). Converting to mm or metres in here
         # would put a second length convention inside the library, when
         # `displacement_los()` is meant to be the only place one appears.
         height_rad=hgt[sel][kk].astype(np.float32),
-        velocity_rad_yr=vel[sel][kk].astype(np.float32),
-        seasonal_rad=(anr[sel][kk] + 1j * ani[sel][kk]).astype(np.complex64))
+        velocity_rad_yr=vel[sel][kk].astype(np.float32))
 
     if debug:
         _dn = dcount[sel][kk]
@@ -3442,7 +3373,6 @@ def _1d_ps_network(U, iy, ix, date_values, *, bperp=None, window=(32, 128),
     return dict(iy=sy_[kk], ix=sx_[kk], label=lab_all,
                 U=np.ascontiguousarray(Un[:, sel][:, kk]),
                 vel=vel[sel][kk], hgt=hgt[sel][kk], coh=gnode[sel][kk],
-                sea=(anr[sel][kk] + 1j * ani[sel][kk]),
                 # WHAT THE SOLVE COUNTED, carried with the table. The stats
                 # holder is per thread, so under `union=True` -- where the
                 # network runs in one process and the attachments in others
@@ -3476,7 +3406,6 @@ def _1d_ps_attach(scenes, q, nodes, date_values, *, spacing, bperp=None,
     vel_out = np.full((ny, nx), np.nan, dtype=np.float32)
     hgt_out = np.full((ny, nx), np.nan, dtype=np.float32)
     coh_out = np.full((ny, nx), np.nan, dtype=np.float32)
-    sea_out = np.full((ny, nx), np.nan + 1j * np.nan, dtype=np.complex64)
     # THE LEVEL THAT PRODUCED EACH PIXEL: 0 for a PS node, 1 for a DS attached
     # to the network, n for one attached to the level n-1 DS. -1 where nothing
     # was measured. Carried so the ladder can be looked at, not just counted.
@@ -3486,8 +3415,8 @@ def _1d_ps_attach(scenes, q, nodes, date_values, *, spacing, bperp=None,
     _fit_stats.reset(nodes=0, arcs=0, dropped=0,
                                  components=[], fill_order=[])
     if nodes is None or len(np.asarray(nodes['iy'])) == 0:
-        return lab_out, vel_out, hgt_out, sea_out, coh_out, lvl_out
-    t, ele2phase, meter2rad, car = _1d_fit_frame(date_values, bperp,
+        return lab_out, vel_out, hgt_out, coh_out, lvl_out
+    t, ele2phase, meter2rad = _1d_fit_frame(date_values, bperp,
                                                  geometry, n)
     # stated in metres and mm/yr, used in radians -- see the network
     _err_h = float(err_dh) * meter2rad
@@ -3499,8 +3428,6 @@ def _1d_ps_attach(scenes, q, nodes, date_values, *, spacing, bperp=None,
     vel = np.asarray(nodes['vel'])
     hgt = np.asarray(nodes['hgt'])
     gnode = np.asarray(nodes['coh'])
-    anr = np.asarray(np.real(nodes['sea']))
-    ani = np.asarray(np.imag(nodes['sea']))
     # the table arrives already reduced to the kept nodes, so the selections
     # the attachment applies are the identity -- kept so the code below reads
     # the same whether it ran here or in a network solved somewhere else
@@ -3526,7 +3453,6 @@ def _1d_ps_attach(scenes, q, nodes, date_values, *, spacing, bperp=None,
     lvl_out[_oy, _ox] = np.where(np.isfinite(vel[_own]), 0, -1)  # PS nodes
     hgt_out[_oy, _ox] = hgt[_own].astype(np.float32)           # rad
     coh_out[_oy, _ox] = gnode[_own].astype(np.float32)
-    sea_out[_oy, _ox] = (anr[_own] + 1j * ani[_own]).astype(np.complex64)
     if q is None:
         q = np.full((ny, nx), np.nan, dtype=np.float32)
     # THE STATS BELONG TO WHOEVER SOLVED, and are REBUILT here for every
@@ -3583,7 +3509,7 @@ def _1d_ps_attach(scenes, q, nodes, date_values, *, spacing, bperp=None,
                 # slots are carried for shape and are not a reach any more
                 _pos = (dy_, dx_, ny_ps, nx_ps, 0, 0, wy, wx)
                 _t_ds = time.monotonic()
-                ksrc, ktgt, ga, dha, dva, dsa, good = _1d_shortlist_ds_ps(
+                ksrc, ktgt, ga, dha, dva, good = _1d_shortlist_ds_ps(
                     Ud_all, Ups, lab_all, len(dy_),
                     ele2phase, t, meter2rad, max_dh, max_dv, step_dh, step_dv,
                     budget, iterations, _ma, threshold,
@@ -3612,7 +3538,7 @@ def _1d_ps_attach(scenes, q, nodes, date_values, *, spacing, bperp=None,
                 # the right one.
                 #
                 # The representative is the best surviving arc, not the fitted
-                # centre: height, seasonal and component label still come from
+                # centre: height and component label still come from
                 # one real partner exactly as before -- only WHICH partner
                 # changes. A fitted centre would sit between partners and be
                 # backed by none of them.
@@ -3816,16 +3742,11 @@ def _1d_ps_attach(scenes, q, nodes, date_values, *, spacing, bperp=None,
                     vel_out[yy2, xx2] = v_ds.astype(np.float32)
                     lvl_out[yy2, xx2] = np.where(_live2, 1, -1)  # DS on the PS
                     hgt_out[yy2, xx2] = h_ds.astype(np.float32)
-                    # coherence and seasonal are part of the answer too: a
+                    # coherence is part of the answer too: a
                     # pixel the solve refused has no measurement, and a finite
-                    # gamma or annual on a NaN velocity reads as one
+                    # gamma on a NaN velocity reads as one
                     coh_out[yy2, xx2] = np.where(
                         _live2, ga[first], np.nan).astype(np.float32)
-                    sea_out[yy2, xx2] = np.where(
-                        _live2,
-                        (anr[sel][kk][ps_i] + dsa[first].real)
-                        + 1j * (ani[sel][kk][ps_i] + dsa[first].imag),
-                        np.nan + 1j * np.nan).astype(np.complex64)
                     # THE NODE TABLE IS A RESULT, so it also goes somewhere
                     # this CALL owns. Level 2 stands on it, and read back from
                     # a process-global dict a block can inherit the nodes of
@@ -3838,14 +3759,7 @@ def _1d_ps_attach(scenes, q, nodes, date_values, *, spacing, bperp=None,
                         ds_votes=np.asarray(votes, dtype=np.int32),
                         ds_iy=yy2.copy(), ds_ix=xx2.copy(), ds_label=lab_ds,
                         ds_height_rad=h_ds.astype(np.float32),
-                        ds_velocity_rad_yr=v_ds.astype(np.float32),
-                        # the annual travels with the DS as well: it is fitted
-                        # on the attaching arc and made absolute by its
-                        # partner's own value, exactly as height and rate are
-                        ds_seasonal_rad=((anr[sel][kk][ps_i] + dsa[first].real)
-                                         + 1j * (ani[sel][kk][ps_i]
-                                                 + dsa[first].imag)
-                                         ).astype(np.complex64))
+                        ds_velocity_rad_yr=v_ds.astype(np.float32))
                     _dsn['lvl_cands'] = int(len(dy_))
                     _dsn['lvl_fixed'] = int(len(np.unique(ktgt)))
                     _dsn['lvl_arcs'] = int(len(ksrc))
@@ -3905,7 +3819,7 @@ def _1d_ps_attach(scenes, q, nodes, date_values, *, spacing, bperp=None,
         if out_stats is not None:
             out_stats.update({k: v for k, v in _s.items()
                               if k.startswith('lvl_')})
-    return lab_out, vel_out, hgt_out, sea_out, coh_out, lvl_out
+    return lab_out, vel_out, hgt_out, coh_out, lvl_out
 
 
 # PASS 1's BLOCKING (`_cascade_count_max`): how many own rows share one
@@ -4502,7 +4416,7 @@ def _cascade_ps(U, has, ele2phase, t, meter2rad, wy, wx, py, px,
     src = np.concatenate(src_l) if src_l else np.empty(0, np.int64)
     tgt = np.concatenate(tgt_l) if tgt_l else np.empty(0, np.int64)
     if len(src):
-        ga, dha, dva, _ = _1d_arc_batch(
+        ga, dha, dva = _1d_arc_batch(
             U, U, src, tgt, ele2phase, t, meter2rad, max_dh, max_dv,
             step_dh, step_dv, _1d_budget_mb(budget), iterations,
             threads=threads, threshold=float(thr))
@@ -4635,7 +4549,7 @@ def _fit1d_select_ps(parts, kw, threads):
     del of, column, cells
 
     wy, wx, pey, pex = kw['window']
-    t, ele2phase, meter2rad, _car = _1d_fit_frame(
+    t, ele2phase, meter2rad = _1d_fit_frame(
         kw['date_values'], kw['bperp'], kw['geometry'], n)
     g, _dh, _dv, _arcs = _cascade_ps(
         U, has, ele2phase, t, meter2rad, wy, wx, pey, pex,
@@ -4721,7 +4635,6 @@ def _fit1d_level1_for_dask(parts, kw, threads):
         budget=kw['budget'], consensus=kw['consensus'],
         iterations=int(kw['iterations']), max_dh=kw['max_dh'],
         max_dv=kw['max_dv'], step_dh=kw['step_dh'], step_dv=kw['step_dv'],
-        max_seasonal=kw['max_seasonal'],
         err_dh=kw.get('err_dh', 5.0), err_dv=kw.get('err_dv', 1.0),
         threads=threads, debug=kw['debug'])
 
@@ -4919,7 +4832,7 @@ def _fit1d_bands(rank, n):
 
 
 def _fit1d_attach_step(source, t, state, attach, net, *ranks):
-    """PASS 2 of fit1d_network(), step t of a burst's sweep (`utils_sweep`, the tile reader): (the six planes (6, y, x)
+    """PASS 2 of fit1d_network(), step t of a burst's sweep (`utils_sweep`, the tile reader): (the five planes (5, y, x)
     complex64 of the step's chunk, the node tables of its bands, the state for step t + 1).
 
     The source has no reach and no lattice, so a step's region is its input chunk: the step asks the cluster for the
@@ -5024,10 +4937,9 @@ def _fit1d_attach_for_dask(block, part, net, kw, origin, threads,
                          label=np.asarray(net['label'])[m],
                          vel=np.asarray(net['vel'])[m],
                          hgt=np.asarray(net['hgt'])[m] * _unit,
-                         coh=np.asarray(net['coh'])[m],
-                         sea=np.asarray(net['sea'])[m])
+                         coh=np.asarray(net['coh'])[m])
     _own = {}
-    l, v, h, sa, cg, lv = _1d_ps_attach(
+    l, v, h, cg, lv = _1d_ps_attach(
         block, q, nodes, kw['date_values'], out_stats=_own,
         spacing=kw['spacing'],
         bperp=kw['bperp'], window=kw['window'], threshold=kw['threshold'],
@@ -5039,10 +4951,9 @@ def _fit1d_attach_for_dask(block, part, net, kw, origin, threads,
         threads=threads, debug=kw['debug'])
     # ONE CONVENTION ACROSS EVERY FIT, whichever driver called this
     v = -v
-    sa = -sa
     out = np.concatenate(
         [l[None].astype(np.complex64), v[None].astype(np.complex64),
-         h[None].astype(np.complex64), sa[None].astype(np.complex64),
+         h[None].astype(np.complex64),
          cg[None].astype(np.complex64), lv[None].astype(np.complex64)],
         axis=0)
     if not emit_nodes:
@@ -5066,7 +4977,6 @@ def _fit1d_attach_for_dask(block, part, net, kw, origin, threads,
             ix=_np.asarray(_st['ds_ix'], _np.int64) + int(origin[1]),
             vel=_np.asarray(_st['ds_velocity_rad_yr'], float),
             hgt=_np.asarray(_st['ds_height_rad'], float) / _unit,
-            sea=_np.asarray(_st['ds_seasonal_rad']),
             label=_np.asarray(_st['ds_label']),
             gamma=(_np.asarray(_st['ds_gamma'], float)
                    if _st.get('ds_gamma') is not None else None),
@@ -5074,7 +4984,6 @@ def _fit1d_attach_for_dask(block, part, net, kw, origin, threads,
     else:
         _nodes = dict(iy=_np.zeros(0, _np.int64), ix=_np.zeros(0, _np.int64),
                       vel=_np.zeros(0), hgt=_np.zeros(0),
-                      sea=_np.zeros(0, _np.complex64),
                       label=_np.zeros(0, _np.int8), gamma=None)
     _nodes['_stats'] = {k: v for k, v in _st.items() if k.startswith('lvl_')}
     if kw['debug'] and net is not None:
@@ -5240,11 +5149,11 @@ def _fit1d_rmse_block(b):
 
 
 def _fit1d_network_model(ds, da_xr, both):
-    """The six planes of one burst as the model dataset, variables named by
-    QUANTITY alone. `both` is (6, y, x) complex64: label, velocity, height,
-    seasonal, coherence, level -- the planes every stage writes.
+    """The five planes of one burst as the model dataset, variables named by
+    QUANTITY alone. `both` is (5, y, x) complex64: label, velocity, height,
+    coherence, level -- the planes every stage writes.
 
-    rmse is sqrt(-2 ln gamma), derived here rather than carried as a seventh
+    rmse is sqrt(-2 ln gamma), derived here rather than carried as a sixth
     plane: the two are exact inverses, so shipping both through the graph
     would move the same information twice. The model carries no epoch:
     predict() finds its origin on the stack it predicts.
@@ -5255,17 +5164,16 @@ def _fit1d_network_model(ds, da_xr, both):
     lb = both[0].real.astype(np.int8)
     vv = both[1].real.astype(np.float32)
     hh_ = both[2].real.astype(np.float32)
-    sa_ = both[3].astype(np.complex64)
-    cg_ = both[4].real.astype(np.float32)
-    lv_ = both[5].real.astype(np.int8)
+    cg_ = both[3].real.astype(np.float32)
+    lv_ = both[4].real.astype(np.int8)
     # rmse reads the plane, not the coherence output: dask's finalize of a Dataset depends on
     # leaf layers only, so an output consumed by another output loses its keys (dask 2026.8.0)
-    rr = da.map_blocks(_fit1d_rmse_block, both[4], dtype=np.float32)
+    rr = da.map_blocks(_fit1d_rmse_block, both[3], dtype=np.float32)
     coords = {k_: v for k_, v in da_xr.coords.items()
               if k_ in ('y', 'x', 'spatial_ref')}
     mvars = {}
     for nm_, arr_ in (('velocity', vv), ('height', hh_),
-                      ('seasonal', sa_), ('coherence', cg_),
+                      ('coherence', cg_),
                       ('rmse', rr), ('conncomp', lb),
                       ('level', lv_)):
         mvars[nm_] = xr.DataArray(arr_, dims=('y', 'x'), coords=coords)
@@ -5299,7 +5207,7 @@ def _fit1d_check_dates(dates):
 
 
 def _fit1d_setup(self, threshold, window, cell, baseline, level,
-                 max_dh, max_dv, step_dh, step_dv, max_seasonal,
+                 max_dh, max_dv, step_dh, step_dv,
                  consensus, err_dh, err_dv, iterations, debug,
                  tag='', ep=None):
     """WHAT EVERY fit1d_network() DRIVER SHARES: the polarisation, the windows,
@@ -5404,7 +5312,6 @@ def _fit1d_setup(self, threshold, window, cell, baseline, level,
         cell=tuple(cell), budget=budget_mb,
         level=int(level), max_dh=float(max_dh), max_dv=float(max_dv),
         step_dh=float(step_dh), step_dv=float(step_dv),
-        max_seasonal=float(max_seasonal),
         consensus=int(_ma_ds),
         err_dh=float(err_dh), err_dv=float(err_dv),
         iterations=int(iterations), debug=bool(debug), tag=str(tag))
@@ -5436,7 +5343,7 @@ def _fit1d_setup(self, threshold, window, cell, baseline, level,
 
 
 def _fit1d_scan(self, threshold, window, cell, baseline, level,
-                max_dh, max_dv, step_dh, step_dv, max_seasonal,
+                max_dh, max_dv, step_dh, step_dv,
                 consensus, err_dh, err_dv, iterations, debug,
                 after=None, tag='', ep=None):
     """PASS 1: every burst swept on the scene lattice, each input chunk read ONCE.
@@ -5462,7 +5369,7 @@ def _fit1d_scan(self, threshold, window, cell, baseline, level,
     from dask._task_spec import Task, TaskRef
     from dask.base import tokenize
     _su = _fit1d_setup(self, threshold, window, cell, baseline, level,
-                            max_dh, max_dv, step_dh, step_dv, max_seasonal,
+                            max_dh, max_dv, step_dh, step_dv,
                             consensus, err_dh, err_dv, iterations, debug,
                             tag=tag, ep=ep)
     pol, _keys, _dss = _su['pol'], _su['keys'], _su['dss']
@@ -5557,7 +5464,7 @@ def _fit1d_scan(self, threshold, window, cell, baseline, level,
 
 
 def _fit1d_union(self, threshold, window, cell, baseline, level,
-                 max_dh, max_dv, step_dh, step_dv, max_seasonal,
+                 max_dh, max_dv, step_dh, step_dv,
                  consensus, err_dh, err_dv, iterations, debug,
                  after=None, tag='', ep=None, union=False):
     """One network over the union of the bursts, returned on the burst grid.
@@ -5603,7 +5510,7 @@ def _fit1d_union(self, threshold, window, cell, baseline, level,
             for _ds in self.values() for _v in _ds.data_vars
             if _ds[_v].dtype.kind == 'c' and 'y' in _ds[_v].dims and 'date' in _ds[_v].dims)
     _s = _fit1d_scan(self, threshold, window, cell, baseline, level,
-                          max_dh, max_dv, step_dh, step_dv, max_seasonal,
+                          max_dh, max_dv, step_dh, step_dv,
                           consensus, err_dh, err_dv, iterations, debug,
                           after=after, tag=tag, ep=ep)
     _keys, _grid, _blocks = _s['keys'], _s['grid'], _s['blocks']
@@ -5668,7 +5575,7 @@ def _fit1d_union(self, threshold, window, cell, baseline, level,
     for (key, _ny, _nx, _i, _j) in _blocks:
         _dly[(key, _i, _j)] = Delayed(_planes[key, _i, _j], _graph, layer=_name)
         _cells[(key, _i, _j)] = da.from_delayed(
-            _dly[(key, _i, _j)], shape=(6, _ny, _nx), dtype=np.complex64)
+            _dly[(key, _i, _j)], shape=(5, _ny, _nx), dtype=np.complex64)
 
     # THE LEVEL-1 REPORT, once every block of it has finished. At
     # level=1 nothing consumes the tables, so the report is hung off a
@@ -5683,7 +5590,7 @@ def _fit1d_union(self, threshold, window, cell, baseline, level,
     # twice per compute
     _cells[_kk0] = da.from_delayed(
         _dask.delayed(keep_after)(_dly[_kk0], _rep1),
-        shape=(6, _ny0, _nx0), dtype=np.complex64)
+        shape=(5, _ny0, _nx0), dtype=np.complex64)
     # THE SCENES OF A union=False CALL RUN ONE AFTER ANOTHER: the next scene
     # waits for the tasks of this one that a compute holds, the network (it
     # waits for the whole scan) and every step of the attach; the last of
@@ -5737,8 +5644,7 @@ def pair_time_origin(ref_days, rep_days):
     ref_days, rep_days: float64[n] acquisition days of each pair's reference and
     repeat. Returns (t0_day, t_ref, t_rep). The master is not recoverable from
     differences, so the median acquisition is the origin of the rate column
-    (t_rep - t_ref, which no origin changes). The annual columns do not use it:
-    they run on calendar_years().
+    (t_rep - t_ref, which no origin changes).
     """
     t0_day = float(np.median(np.unique(np.concatenate([ref_days, rep_days]))))
     t_ref = (ref_days - t0_day) / 365.25
@@ -5755,41 +5661,29 @@ def ele2phase(bp, lam, fac):
     return bp / ((4.0 * np.pi / lam) / fac)
 
 
-def fit1d_pair_design(e2p, t_ref, t_rep, seasonal, cal_ref=None, cal_rep=None):
+def fit1d_pair_design(e2p, t_ref, t_rep):
     """Design matrix of the pair model, float64[n, k].
 
-    Columns: the rate (t_rep - t_ref), the height (-e2p) when e2p is not None,
-    and the annual cos/sin differences when `seasonal` is true. The annual
-    columns run on calendar years, cal_ref and cal_rep (calendar_years() of the
-    pair days), so the fitted seasonal phase is the phase of the calendar year on
-    every stack; None takes t_ref, t_rep, right only where those are calendar
-    years. predict_pairs() builds the same columns.
+    Columns: the rate (t_rep - t_ref) and the height (-e2p) when e2p is not None. predict_pairs() builds the same columns.
     """
-    dt = t_rep - t_ref
-    a_ref = t_ref if cal_ref is None else cal_ref
-    a_rep = t_rep if cal_rep is None else cal_rep
-    cols = [dt]
-    has_h = e2p is not None
-    if has_h:
+    cols = [t_rep - t_ref]
+    if e2p is not None:
         cols.append(-e2p)
-    if seasonal:
-        cols.append(np.cos(2 * np.pi * a_rep) - np.cos(2 * np.pi * a_ref))
-        cols.append(np.sin(2 * np.pi * a_rep) - np.sin(2 * np.pi * a_ref))
     return np.stack(cols, axis=1).astype(np.float64)
 
 
-def fit1d_date_design(e2p, ref_days, rep_days, t0_day, seasonal):
+def fit1d_date_design(e2p, ref_days, rep_days, t0_day):
     """Per-date design of the model, float64[n_dates, k], on the sorted distinct dates of the pairs (fit1d_pair_dates()).
 
-    Columns as fit1d_pair_design()'s, per date: the rate time (days - t0_day) / 365.25, the height -ele2phase of the date, and
-    the annual cos and sin on calendar years when `seasonal` is true; a pair's row of the pair design is the difference of its
+    Columns as fit1d_pair_design()'s, per date: the rate time (days - t0_day) / 365.25, the height -ele2phase of the date;
+    a pair's row of the pair design is the difference of its
     repeat and reference rows. The per-date ele2phase is the least-squares solution of the pairs' ele2phase on their dates
     (exact when the pair baselines are differences of per-date ones, as pairs() forms them); its level per group of dates is
     free and drops out of the fit, which centres every group.
 
     Examples
     --------
-    >>> G = fit1d_date_design(np.array([1.0, 2.0]), np.array([0.0, 12.0]), np.array([12.0, 24.0]), 12.0, False)
+    >>> G = fit1d_date_design(np.array([1.0, 2.0]), np.array([0.0, 12.0]), np.array([12.0, 24.0]), 12.0)
     """
     ref_days = np.asarray(ref_days, np.float64)
     rep_days = np.asarray(rep_days, np.float64)
@@ -5798,19 +5692,14 @@ def fit1d_date_design(e2p, ref_days, rep_days, t0_day, seasonal):
     if e2p is not None:
         D = fit1d_pair_incidence(fit1d_pair_dates(ref_days, rep_days))
         cols.append(-np.linalg.lstsq(D, np.asarray(e2p, np.float64), rcond=None)[0])
-    if seasonal:
-        cal = calendar_years(days)
-        cols.append(np.cos(2 * np.pi * cal))
-        cols.append(np.sin(2 * np.pi * cal))
     return np.stack(cols, axis=1).astype(np.float64)
 
 
-def fit1d_precision(dates, G, has_h, fit_seasonal, meter2rad):
+def fit1d_precision(dates, G, has_h, meter2rad):
     """How well the estimator of fit1d() determines each parameter, decided once for all pixels: equal weights, every pair.
 
-    Returns (s_v, s_h, vif, d_v, d_h): sigma of the velocity in mm/yr and of the height in m per radian of noise independent
-    per PAIR (s_v, s_h; NaN height without one), the factor by which the annual inflates the rate's pair-noise error (1
-    without an annual), and the same two sigmas per radian of noise independent per DATE (d_v, d_h), the noise every pair
+    Returns (s_v, s_h, d_v, d_h): sigma of the velocity in mm/yr and of the height in m per radian of noise independent
+    per PAIR (s_v, s_h; NaN height without one), and the same two sigmas per radian of noise independent per DATE (d_v, d_h), the noise every pair
     of a date shares (atmosphere). The estimator is linear in the pairs, theta = M y with M = (Gc' Gc)^-1 Gc' L+ D' (D the
     pair-date incidence, L+ the pseudo-inverse of its Laplacian, Gc the per-date design centred on each group of connected
     dates). Pair noise of sigma gives Var(theta) = sigma^2 M M'. Date noise e gives y = D e, so L+ D' y is e less its mean
@@ -5819,7 +5708,7 @@ def fit1d_precision(dates, G, has_h, fit_seasonal, meter2rad):
 
     Examples
     --------
-    >>> s_v, s_h, vif, d_v, d_h = fit1d_precision(np.array([[0, 1], [1, 2], [0, 2]]), np.array([[0.0], [1.0], [2.0]]), False, False, 100.0)
+    >>> s_v, s_h, d_v, d_h = fit1d_precision(np.array([[0, 1], [1, 2], [0, 2]]), np.array([[0.0], [1.0], [2.0]]), False, 100.0)
     """
     dates = np.asarray(dates, np.int64)
     G = np.asarray(G, np.float64)
@@ -5857,13 +5746,7 @@ def fit1d_precision(dates, G, has_h, fit_seasonal, meter2rad):
     s_h = (float(sig[1]) / meter2rad) if has_h else float('nan')
     d_v = float(sig_d[0]) / (meter2rad * 1e-3)
     d_h = (float(sig_d[1]) / meter2rad) if has_h else float('nan')
-    # what the annual costs the rate: the same design without it
-    vif = 1.0
-    k0 = 2 if has_h else 1
-    if fit_seasonal and G.shape[1] > k0:
-        s0, _ = sigma(G[:, :k0])
-        vif = float(sig[0]) / max(float(s0[0]), 1e-30)
-    return s_v, s_h, vif, d_v, d_h
+    return s_v, s_h, d_v, d_h
 
 
 def fit1d_pair_dates(ref_days, rep_days):
@@ -6063,32 +5946,31 @@ def fit1d_network_coherence(y, use, D):
     return coh
 
 
-def fit1d_pairs_planes(b, A, G, wb, has_h, fit_seasonal, max_dh, max_seasonal, meter2rad, threshold, dates):
+def fit1d_pairs_planes(b, A, G, wb, has_h, max_dh, meter2rad, threshold, dates):
     """One block of unwrapped pairs fitted per pixel: float32 planes stacked as complex64.
 
     b: (pair, y, x) unwrapped phase (float32 inside), the phase of the fit and of the coherence: one array, or the list of
     its pair blocks as dask hands them (blockwise(concatenate=False)), which are never joined;
     A: the pair design; G: the per-date design (fit1d_date_design()); wb: per-pair weight in the same form, or None;
-    dates: the pairs' date indices, fit1d_pair_dates(). Returns (5, y, x) complex64: velocity, height, seasonal, coherence,
+    dates: the pairs' date indices, fit1d_pair_dates(). Returns (4, y, x) complex64: velocity, height, coherence,
     rmse; the estimator is fit1d_pairs().
 
     coherence is the NETWORK temporal coherence of the pairs a pixel uses (fit1d_network_coherence()), not a function
     of the fitted model's residual: it does not depend on the temporal shape of the motion. rmse is the reported
     model's residual. max_dh GATES THE PRIOR, NOT THE ANSWER: it sets the shrinkage prior on the
     DEM-error column (sigma_dh = max_dh/3), and a height solving beyond it is NaN.
-    max_seasonal=0 leaves the annual out of the design. threshold gates the coherence:
+    threshold gates the coherence:
     a pixel below it is refused like one beyond a bound. A pixel refused
-    by a bound or the threshold keeps its coherence and rmse; only velocity,
-    height and seasonal are NaN. A pixel with no more weighted pairs than
-    parameters is NaN in all five planes. A pixel the cycle check of fit1d_pairs() leaves with no more kept pairs than
-    parameters keeps its coherence; its velocity, height, seasonal and rmse are NaN.
+    by a bound or the threshold keeps its coherence and rmse; only velocity
+    and height are NaN. A pixel with no more weighted pairs than
+    parameters is NaN in all four planes. A pixel the cycle check of fit1d_pairs() leaves with no more kept pairs than
+    parameters keeps its coherence; its velocity, height and rmse are NaN.
     """
     from .utils_dask import get_dask_chunk_size_mb
     blocks = _blocks_of(b)
     wblocks = None if wb is None else _blocks_of(wb)
     n_p = sum(x.shape[0] for x in blocks)
     _mh = float(max_dh)
-    _ms = float(max_seasonal)
     _dh_prior = meter2rad * _mh / 3.0 if has_h else None
     shp = blocks[0].shape[1:]
     npix = int(np.prod(shp))
@@ -6110,7 +5992,7 @@ def fit1d_pairs_planes(b, A, G, wb, has_h, fit_seasonal, max_dh, max_seasonal, m
                                         dh_col=(1 if has_h else None))
         # the network coherence on every pixel with a fit to attempt, as fit1d_pairs() counts them: every pair finite and
         # more pairs of positive base weight w0 = min(g, 0.999)^2 than parameters. A pixel the cycle check left with no more
-        # kept pairs than parameters keeps it (its velocity, height, seasonal and rmse are NaN); a pixel without a fit to
+        # kept pairs than parameters keeps it (its velocity, height and rmse are NaN); a pixel without a fit to
         # attempt is NaN in every plane. The pairs a pixel uses are those of positive w0, as in the fit
         use = None
         if g is None:
@@ -6128,15 +6010,6 @@ def fit1d_pairs_planes(b, A, G, wb, has_h, fit_seasonal, max_dh, max_seasonal, m
     nanp = np.full(shp, np.nan, np.float32)
     vel = th[0].reshape(shp).astype(np.float32)
     hgt = th[1].reshape(shp).astype(np.float32) if has_h else nanp
-    if fit_seasonal:
-        j = 2 if has_h else 1
-        sea = (th[j].reshape(shp)
-               + 1j * th[j + 1].reshape(shp)).astype(np.complex64)
-    else:
-        # zero, not NaN: the model holds no annual, and that is a
-        # value rather than an absence -- the same convention fit1d_network
-        # uses at max_seasonal=0
-        sea = np.zeros(shp, np.complex64)
     rms = rms.reshape(shp).astype(np.float32)
     gam = gam.reshape(shp).astype(np.float32)
     # THE BOUNDS ARE THE GUARANTEE, not a hint: outside them the
@@ -6147,14 +6020,10 @@ def fit1d_pairs_planes(b, A, G, wb, has_h, fit_seasonal, max_dh, max_seasonal, m
     bad |= gam < threshold
     if has_h:
         bad |= np.abs(hgt) > _mh * meter2rad
-    if fit_seasonal:
-        bad |= np.abs(sea) > _ms * meter2rad * 1e-3
     vel = np.where(bad, np.nan, vel).astype(np.float32)
     hgt = np.where(bad, np.nan, hgt).astype(np.float32)
-    sea = np.where(bad, np.nan + 0j, sea).astype(np.complex64)
     return np.stack([vel.astype(np.complex64),
                      hgt.astype(np.complex64),
-                     sea,
                      gam.astype(np.complex64),
                      rms.astype(np.complex64)], axis=0)
 
@@ -6327,7 +6196,7 @@ def fit1d_dates_block(block, ele2phase, tyr, meter2rad, max_dh, max_dv,
         _Ur = normalised_phasors(_block_series(blocks, _ref, order='F'), slice(None))[0]
         _, _hr, _vr = _1d_arc_fit(
             _Ur, _h, _t, _m, max_dh=_mh, max_dv=_mv, step_dh=_sh,
-            step_dv=_sv, budget=_budget, max_seasonal=0.0)[:3]
+            step_dv=_sv, budget=_budget)
         _fok = np.isfinite(_vr)
         if not _fok.any():
             _finite[:] = False
@@ -6357,8 +6226,8 @@ def fit1d_dates_block(block, ele2phase, tyr, meter2rad, max_dh, max_dv,
         # is the dask chunk size
         g_, h_, v_ = _1d_arc_fit(
             Us, _h, _t, _m, max_dh=_mh, max_dv=_mv, step_dh=_sh,
-            step_dv=_sv, budget=_budget, max_seasonal=0.0,
-            threshold=_thr)[:3]
+            step_dv=_sv, budget=_budget,
+            threshold=_thr)
         # gate on the fitted coherence: below the threshold NaN in
         # every output
         _keep = np.isfinite(v_) & (g_ >= _thr)

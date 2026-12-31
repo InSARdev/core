@@ -619,14 +619,14 @@ def incidence_from_sine(sin_inc):
 
 
 def _single(data):
-    """The single-precision dtype of a result: complex64 for complex data (a fit's `seasonal`, one complex number per pixel:
-    a real scale keeps both its parts), float32 for the rest."""
+    """The single-precision dtype of a result: complex64 for complex data (a real scale keeps both its
+    parts), float32 for the rest."""
     return 'complex64' if np.iscomplexobj(data) else 'float32'
 
 
 def phase_to_los(phase, wavelength, units='m'):
     """Line-of-sight displacement (float32, metres or millimetres by units 'm' or 'mm') of unwrapped phase (radians). The
-    constant is negative to make LOS = -1 * range change. A complex plane (a fit's `seasonal`, complex radians) gives
+    constant is negative to make LOS = -1 * range change. A complex plane gives
     complex64: the scale is real, so its real and imaginary parts are scaled as two real planes.
 
     >>> phase_to_los(np.array([-12.566370614]), 0.05, units='mm').round(3)

@@ -90,9 +90,8 @@ class BatchComplex(BatchCore):
         non-zero dates (p = 2, or 3 with a baseline; that fit is exact), and
         its `coherence` says what the rest is worth.
 
-        No annual term (the kernel refuses one). For evenly spread dates, an
-        annual amplitude above 1.435 rad lets a sideband one cycle/yr away
-        outscore the true rate.
+        The model is a line: a yearly swing of evenly spread dates above 1.435 rad
+        lets a sideband one cycle/yr away outscore the true rate.
 
         Parameters
         ----------
@@ -133,8 +132,7 @@ class BatchComplex(BatchCore):
         Batch
             `velocity` rad/yr, `height` rad per unit ele2phase, `coherence` the
             resultant length maximised, `rmse` sqrt(-2 ln gamma * n/(n-p)) with
-            p = 2, or 3 with a baseline. No `conncomp` or `seasonal`; predict()
-            treats a missing `seasonal` as none.
+            p = 2, or 3 with a baseline. No `conncomp`.
 
         Notes
         -----
@@ -266,17 +264,15 @@ class BatchComplex(BatchCore):
     def predict(self, model, baseline: 'str | None' = 'BPR',
                 ref=None, vars=None, strict: bool = True) -> 'Batch':
         """
-        Predicted per-date phase from a fit1d_network() or fit1d() model.
+        Predicted per-date phase from a fit3d_network(), fit1d_network() or fit1d() model.
 
         Reconstructs, for every date in this stack,
 
-            phi_d = velocity * t_d + height * ele2phase_d + Re(car_d * conj(seasonal)) + acceleration / 2 * q_d
+            phi_d = velocity * t_d - height * ele2phase_d + path_d
 
         with `t_d` in years from the stack's origin date (the date of the
         smallest |BPR| of THIS stack, whatever `baseline` says, the first date
-        without BPR), `car_d = exp(2j*pi*tc_d)` on CALENDAR years `tc_d` (days
-        since 1970-01-01 / 365.25, so the seasonal phase is the phase of the
-        calendar year and does not depend on the stack's start) and
+        without BPR) and
         `ele2phase_d = BPR_d / median(R sin(incidence))` -- the same geometry
         fit1d_network() fitted against, so the two are exact inverses.
 
@@ -286,13 +282,10 @@ class BatchComplex(BatchCore):
         older stored model with a scalar `date` coordinate predicts as without
         it: the value is ignored.
 
-        The acceleration term is there when the model has the variable (a
-        fit3d_network() model). `q_d` is the fit's curve at the date, rebuilt
-        on any stack's dates from the two attributes the fit wrote on the
-        variable, `centre` and `slope` (utils_fit1d.acceleration_curve); it is
-        zero at the centre of the fit's dates, which sets the level of an
-        unreferenced series only. A model without the variable predicts as
-        before.
+        `path_d` is the movement around the mean rate
+        that the model's `fit` holds, at the date (utils_fit1d.movement_path):
+        flat outside the fit's own dates. A model without `fit` predicts
+        without it.
 
         The scatterer's constant phase is NOT part of the model: fit1d_network() profiles
         it out by rotation rather than gauging it to an epoch, so the prediction
@@ -310,17 +303,16 @@ class BatchComplex(BatchCore):
         Parameters
         ----------
         model : Batch
-            Output of fit1d_network() or fit1d(): variables `velocity`, `height`,
-            `seasonal`
+            Output of fit1d_network() or fit1d(): variables `velocity`, `height`
             (unprefixed, one polarisation). Also a trend2d() model, and an
             insardev_polsar trend3d() field, which its predict3d() evaluates.
         baseline : str or None
             Per-date perpendicular baseline variable. DEFAULT 'BPR', i.e. the
             topographic term is projected onto dates and the prediction is the
-            raw phase. Pass None to leave it out: the prediction is then rate +
-            seasonal only -- the object that matches phase which has already had
+            raw phase. Pass None to leave it out: the prediction is then the rate and the
+            path only -- the object that matches phase which has already had
             topography removed. Verified: predict('BPR') / predict(None) is
-            exactly exp(1j*ele2phase*height) to 4e-07 rad.
+            exactly exp(-1j*ele2phase*height) to 4e-07 rad.
         ref : int, str, datetime or None
             The acquisition the prediction is zero at: its predicted plane is
             subtracted from every date's. An int is a position in this stack
@@ -449,9 +441,7 @@ class BatchComplex(BatchCore):
             # (a scalar `date` of an older stored model is not read). The origin
             # sets the level of an unreferenced series only: the velocity term is
             # one constant per pixel and every difference is independent of it.
-            # The ANNUAL term does not use it: it runs on calendar years, the time
-            # of the fit's annual columns (utils_calendar.calendar_years), so its
-            # phase does not depend on this stack's start. Days, as the kernel
+            # The path does not use it: it is read on calendar years. Days, as the kernel
             # uses, not seconds.
             dday = (np.asarray(ds.coords['date'].values)
                     .astype('datetime64[D]').astype(np.float64))
@@ -486,16 +476,9 @@ class BatchComplex(BatchCore):
 
             vel = mds['velocity'].data
             hgt = mds['height'].data
-            # OPTIONAL: fit1d_network() fits an annual term and fit1d() does not, and
-            # a model without the variable HAS none rather than an unknown one.
-            sea = mds['seasonal'].data if 'seasonal' in mds else None
-            if 'acceleration' in mds:
-                # OPTIONAL as the annual: only fit3d_network() fits an acceleration, on a curve its two attributes rebuild
-                _acc = mds['acceleration']
-                pred = utils_fit1d.predict_dates(vel, hgt, sea, t, ele2phase, t_cal, acc=_acc.data,
-                                                 q=utils_fit1d.acceleration_curve(t_cal, _acc.attrs['centre'], _acc.attrs['slope']))
-            else:
-                pred = utils_fit1d.predict_dates(vel, hgt, sea, t, ele2phase, t_cal)
+            # OPTIONAL: the movement around the rate
+            path = dict(fit=mds['fit'].data, at=utils_fit1d.movement_dates(mds['fit'])) if 'fit' in mds else {}
+            pred = utils_fit1d.predict_dates(vel, hgt, t, ele2phase, t_cal, **path)
             if ref is not None:
                 # WHICH ACQUISITION READS ZERO -- see the docstring. Every
                 # difference is invariant to this, so it cannot change a
@@ -534,7 +517,7 @@ class BatchComplex(BatchCore):
 
     def mix(self, model, baseline: 'str | None' = 'BPR', ref=None) -> 'Batch':
         """
-        Per-date displacement from a fit1d()/fit1d_network() model MIXED with the raw signal.
+        Per-date displacement from a fit3d_network(), fit1d_network() or fit1d() model MIXED with the raw signal.
 
         Returns the model's displacement carrying the residual the data actually
         has, instead of the smooth curve predict() draws through it:
@@ -570,8 +553,8 @@ class BatchComplex(BatchCore):
         Parameters
         ----------
         model : Batch
-            Output of fit1d() or fit1d_network(): variables `velocity`, `height`,
-            `seasonal` (unprefixed, one polarisation).
+            Output of fit3d_network(), fit1d_network() or fit1d(): variables `velocity`, `height`, `fit`
+            (unprefixed, one polarisation).
         baseline : str or None
             Per-date perpendicular baseline variable carrying the height term.
             Default 'BPR'. Pass None when topography has already been removed from
@@ -599,7 +582,7 @@ class BatchComplex(BatchCore):
         """
         import os
         import warnings
-        warnings.warn('mix() of a date stack is deprecated: use stack.to_table(model, dates=True)', DeprecationWarning,
+        warnings.warn('mix() of a date stack is deprecated: use fit3d_network() and stack.to_table(model, dates=True)', DeprecationWarning,
                       skip_file_prefixes=(os.path.dirname(__file__),))
         if baseline:
             # the height term reads the Dataset's baselines and radar geometry; a
@@ -1617,14 +1600,13 @@ class BatchComplex(BatchCore):
                 level: int = 1,
                 max_dh: float = 25.0, max_dv: float = 25.0,
                 step_dh: float = 8.0, step_dv: float = 2.0,
-                max_seasonal: float = 0.0,
                 consensus: int = 3,
                 err_dh: float = 4.0, err_dv: float = 1.0,
                 union: bool = False,
                 iterations: int = 8,
                 debug: bool = False) -> 'Batch':
         """
-        Fit a per-pixel (height, velocity, seasonal) model on a PS network.
+        Fit a per-pixel (height, velocity) model on a PS network.
 
         Returns the MODEL ONLY -- one dataset of named parameters, no phase.
         Use predict(model=...) to reconstruct phase from it, and subtract
@@ -1668,10 +1650,8 @@ class BatchComplex(BatchCore):
           `height`     rad per unit ele2phase, each burst in its own factor
                        (union=True too: the joint network is solved in the
                        earliest burst's and scaled per burst)
-          `seasonal`   complex rad, 0 where solved: the annual is not fitted
           `coherence`  arc coherence tying the pixel to the network
-          `rmse`       sqrt(-2 ln coherence), rad; the scatter of a pixel's own
-                       series is the `rmse` of stack.to_table(model, dates=True)
+          `rmse`       sqrt(-2 ln coherence), rad
           `conncomp`   int8, -1 nodata, 0 the largest component
           `level`      int8, WHICH CASCADE STEP PLACED THE PIXEL: 0 a PS
                        network node, 1 a DS attached to that network, -1 nothing
@@ -1884,22 +1864,12 @@ class BatchComplex(BatchCore):
             carry different amounts of phase; tied 4:1 as above so the two
             are one bound. Tightening err_dh from 5 to 4 m drops about 4% of
             the marginal DS at the gate and leaves the rest untouched.
-        max_seasonal : float
-            Must be 0, the default: the annual term is not fitted by the arc
-            kernel and a positive value raises ValueError. The physics has not
-            changed -- an annual of amplitude A radians leaves coherence
-            |J0(A)| at the true rate and |J1(A)| one cycle/yr away, crossing at
-            A = 1.435 rad, above which a {height, rate} fit returns the
-            sideband -- but on the arcs fitted here the term read as noise and
-            the freedom to fit it cost the rate more than it returned. It
-            comes back when a stack with a real annual signal exists to design
-            it against.
 
         Returns
         -------
         Batch
             One lazy dataset per burst on the burst's own grid, with the variables
-            `velocity`, `height`, `seasonal`, `coherence`, `rmse`, `conncomp` and
+            `velocity`, `height`, `coherence`, `rmse`, `conncomp` and
             `level` described above. Pixels are comparable only within one
             `conncomp`: each component carries its own free datum.
 
@@ -1948,7 +1918,7 @@ class BatchComplex(BatchCore):
         _kw = dict(threshold=threshold, window=window, cell=cell,
                    baseline=baseline, level=level,
                    max_dh=max_dh, max_dv=max_dv, step_dh=step_dh,
-                   step_dv=step_dv, max_seasonal=max_seasonal,
+                   step_dv=step_dv,
                    consensus=consensus, err_dh=err_dh, err_dv=err_dv,
                    iterations=iterations, debug=debug)
         if union or len(self) == 1:
